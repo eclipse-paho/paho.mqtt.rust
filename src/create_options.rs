@@ -184,6 +184,12 @@ pub enum RuntimeMode {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 #[derive(Debug)]
+///
+/// The type is `#[non_exhaustive]`, so that a field can be added without a
+/// breaking change: outside this crate, start from the builder or
+/// [`Default`] and set the public fields, rather than writing a struct
+/// literal.
+#[non_exhaustive]
 pub struct CreateOptions {
     /// The URI of the remote MQTT broker.
     /// This can be used when there's a single server URI.

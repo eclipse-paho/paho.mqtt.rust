@@ -93,6 +93,12 @@ impl TryFrom<i32> for RetainHandling {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 #[derive(Debug, Default, Copy, Clone)]
+///
+/// The type is `#[non_exhaustive]`, so that a field can be added without a
+/// breaking change: outside this crate, start from the builder or
+/// [`Default`] and set the public fields, rather than writing a struct
+/// literal.
+#[non_exhaustive]
 pub struct SubscribeOptions {
     /// Whether the client should receive its own published messages.
     /// Set to `true` to prevent this from happening.

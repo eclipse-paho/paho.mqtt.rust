@@ -47,6 +47,12 @@ const DEFAULT_KEEP_ALIVE_INTERVAL_WS: Duration = Duration::from_secs(45);
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 #[derive(Debug, Clone)]
+///
+/// The type is `#[non_exhaustive]`, so that a field can be added without a
+/// breaking change: outside this crate, start from the builder or
+/// [`Default`] and set the public fields, rather than writing a struct
+/// literal.
+#[non_exhaustive]
 pub struct ConnectOptions {
     /// The maximum time that should pass without communications between
     /// the client and server. Resolution in sec.

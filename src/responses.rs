@@ -32,6 +32,11 @@ use serde::{Deserialize, Serialize};
 /// Response data from a CONNECT → CONNACK exchange.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Clone, Default, Debug)]
+///
+/// The type is `#[non_exhaustive]`, so that a field can be added without a
+/// breaking change: outside this crate, start from [`Default`] and set the public
+/// fields, rather than writing a struct literal.
+#[non_exhaustive]
 pub struct ConnectResponse {
     /// The URI of the server.
     pub server_uri: String,
@@ -153,6 +158,11 @@ impl ConnectResponse {
 /// code (`Success` or `NoMatchingSubscribers`).
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Clone, Default, Debug)]
+///
+/// The type is `#[non_exhaustive]`, so that a field can be added without a
+/// breaking change: outside this crate, start from [`new`](Self::new) or [`Default`] and set the public
+/// fields, rather than writing a struct literal.
+#[non_exhaustive]
 pub struct PublishResponse {
     /// Reason code from PUBACK or PUBCOMP (MQTT v5 only). `Success` on v3.
     pub reason_code: ReasonCode,
@@ -182,6 +192,11 @@ impl PublishResponse {
 /// with `ReasonCode::is_err()`.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Clone, Default, Debug)]
+///
+/// The type is `#[non_exhaustive]`, so that a field can be added without a
+/// breaking change: outside this crate, start from [`new`](Self::new) or [`Default`] and set the public
+/// fields, rather than writing a struct literal.
+#[non_exhaustive]
 pub struct SubscribeResponse {
     /// Per-topic reason codes from the SUBACK.
     ///
@@ -211,6 +226,11 @@ impl SubscribeResponse {
 /// unsubscribe never fails once acknowledged.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Clone, Default, Debug)]
+///
+/// The type is `#[non_exhaustive]`, so that a field can be added without a
+/// breaking change: outside this crate, start from [`new`](Self::new) or [`Default`] and set the public
+/// fields, rather than writing a struct literal.
+#[non_exhaustive]
 pub struct UnsubscribeResponse {
     /// Per-topic reason codes from the UNSUBACK (MQTT v5 only). Empty on v3.
     pub reason_codes: Vec<ReasonCode>,
