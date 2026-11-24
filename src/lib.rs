@@ -268,6 +268,53 @@ pub use crate::{
 #[cfg(any(feature = "tokio", feature = "smol"))]
 pub use crate::topic::{SyncTopic, Topic};
 
+// The v1.x names of the TLS types, deprecated.
+#[allow(deprecated)]
+pub use crate::tls_options::{SslOptions, SslOptionsBuilder, SslVersion};
+
+// The v1.x module paths, kept (hidden) so code written against them still
+// compiles. Each re-exports the module that replaced it; everything in them
+// is also at the crate root, which is the path to use.
+
+#[doc(hidden)]
+/// The v1.x name of [`error`](mod@crate::error).
+pub mod errors {
+    pub use crate::error::*;
+}
+
+#[doc(hidden)]
+/// The v1.x name of [`persistence`].
+pub mod client_persistence {
+    pub use crate::persistence::*;
+}
+
+#[doc(hidden)]
+/// The v1.x name of [`tls_options`].
+pub mod ssl_options {
+    pub use crate::tls_options::*;
+}
+
+#[doc(hidden)]
+/// The v1.x name of [`responses`].
+pub mod server_response {
+    pub use crate::responses::*;
+}
+
+#[doc(hidden)]
+/// The v1.x home of the version and QoS types, now from the codec.
+pub mod types {
+    pub use paho_mqtt_codec::{
+        MQTT_VERSION_3_1, MQTT_VERSION_3_1_1, MQTT_VERSION_5, MQTT_VERSION_DEFAULT, MqttVersion,
+        QOS_0, QOS_1, QOS_2, QoS,
+    };
+}
+
+#[doc(hidden)]
+/// The v1.x home of [`ReasonCode`], now from the codec.
+pub mod reason_code {
+    pub use paho_mqtt_codec::ReasonCode;
+}
+
 use std::any::Any;
 
 mod macros;
@@ -340,4 +387,45 @@ pub fn is_secure_uri(uri: &str) -> bool {
         }
     }
     false
+}
+
+/////////////////////////////////////////////////////////////////////////////
+//                              Unit Tests
+/////////////////////////////////////////////////////////////////////////////
+
+#[cfg(test)]
+mod tests {
+    // The v1.x module paths and TLS names still resolve, to the v2 items.
+    #[test]
+    #[allow(deprecated)]
+    fn test_v1_paths_and_names() {
+        use crate::{
+            client_persistence::{ClientPersistence, MemPersistence},
+            errors::{Error, Result},
+            reason_code::ReasonCode,
+            server_response::ConnectResponse,
+            ssl_options::{SslOptions, SslOptionsBuilder, SslVersion},
+            types::{MQTT_VERSION_5, MqttVersion, QOS_1, QoS},
+        };
+
+        let res: Result<()> = Err(Error::Disconnected);
+        assert!(res.is_err());
+        let _store: Box<dyn ClientPersistence> = Box::new(MemPersistence::new());
+        assert_eq!(ConnectResponse::default().reason_code, ReasonCode::Success);
+        assert_eq!(QOS_1, QoS::QoS1);
+        assert_eq!(MQTT_VERSION_5, MqttVersion::V5);
+
+        let tls: SslOptions = SslOptionsBuilder::new()
+            .ssl_version(SslVersion::Tls_1_2)
+            .finalize();
+        assert_eq!(tls.version, crate::TlsVersion::Tls1_2);
+
+        let opts = crate::ConnectOptionsBuilder::new()
+            .ssl_options(tls)
+            .finalize();
+        assert!(opts.has_tls_options());
+
+        // And at the root, as in v1.x.
+        let _: crate::SslOptions = crate::SslOptionsBuilder::new().finalize();
+    }
 }

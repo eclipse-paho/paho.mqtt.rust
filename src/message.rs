@@ -24,7 +24,12 @@ use bytes::{Bytes, BytesMut};
 use paho_mqtt_codec::Publish as PublishPacket;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, fmt};
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    ffi::{CStr, CString},
+    fmt,
+};
 
 /////////////////////////////////////////////////////////////////////////////
 
@@ -38,10 +43,16 @@ use std::{borrow::Cow, fmt};
 /// from an owned `String`.
 ///
 /// The impls for the owning types — [`Bytes`], `BytesMut`, `Vec<u8>`,
-/// `String`, `Box<[u8]>` and an owned [`Cow`] — move the buffer and do not
-/// copy it. The impls for borrowed data necessarily copy, including for a
+/// `String`, `Box<[u8]>`, `VecDeque<u8>`, `CString` and an owned [`Cow`] —
+/// move the buffer and do not copy it. The impls for borrowed data necessarily copy, including for a
 /// `&'static` slice, which `Bytes::from_static` could have aliased. Pass an
 /// owned value where that copy would matter.
+///
+/// The v1.x payload bound was `Into<Vec<u8>>`. Every standard-library type
+/// it accepted is covered here, but a type of the application's own that
+/// implements `Into<Vec<u8>>` (or `Into<Bytes>`) is not, since a blanket impl
+/// would conflict with the ones above. Convert it first:
+/// `Message::new(topic, Vec::<u8>::from(value), qos)`.
 ///
 /// # Examples
 ///
@@ -128,6 +139,35 @@ impl IntoPayload for Cow<'_, [u8]> {
             Cow::Borrowed(v) => Bytes::copy_from_slice(v),
             Cow::Owned(v) => Bytes::from(v),
         }
+    }
+}
+
+impl<const N: usize> IntoPayload for &mut [u8; N] {
+    fn into_payload(self) -> Bytes {
+        Bytes::copy_from_slice(self)
+    }
+}
+
+/// Moves the deque's buffer into the payload, rearranging it in place if
+/// its contents wrap around, as `Vec::from` does.
+impl IntoPayload for VecDeque<u8> {
+    fn into_payload(self) -> Bytes {
+        Bytes::from(Vec::from(self))
+    }
+}
+
+/// The string's bytes, without the trailing NUL, as `Vec::<u8>::from(CString)`
+/// gives them. The buffer is moved, not copied.
+impl IntoPayload for CString {
+    fn into_payload(self) -> Bytes {
+        Bytes::from(self.into_bytes())
+    }
+}
+
+/// The string's bytes, without the trailing NUL.
+impl IntoPayload for &CStr {
+    fn into_payload(self) -> Bytes {
+        Bytes::copy_from_slice(self.to_bytes())
     }
 }
 
@@ -501,6 +541,10 @@ mod tests {
         assert_eq!(payload_of("abc"), abc);
         assert_eq!(payload_of(Cow::Borrowed("abc")), abc);
         assert_eq!(payload_of(Cow::Borrowed(num)), num);
+        let scratch_arr: &mut [u8; 3] = &mut scratch;
+        assert_eq!(payload_of(scratch_arr), num);
+        let cstr = CString::new("abc").unwrap();
+        assert_eq!(payload_of(cstr.as_c_str()), abc);
 
         // Owning.
         assert_eq!(payload_of(Cow::<[u8]>::Owned(owned.clone())), num);
@@ -509,6 +553,8 @@ mod tests {
         assert_eq!(payload_of(text.clone()), abc);
         assert_eq!(payload_of(Bytes::from_static(b"abc")), abc);
         assert_eq!(payload_of(BytesMut::from(abc)), abc);
+        assert_eq!(payload_of(VecDeque::from(owned.clone())), num);
+        assert_eq!(payload_of(cstr), abc);
         assert_eq!(payload_of(owned), num);
 
         // The builder and the retained constructor take the same set.

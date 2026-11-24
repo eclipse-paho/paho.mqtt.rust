@@ -577,6 +577,14 @@ impl ConnectOptionsBuilder {
         self
     }
 
+    /// Sets the TLS options for the connection.
+    ///
+    /// The v1.x name of [`tls_options()`](Self::tls_options).
+    #[deprecated(since = "2.0.0", note = "renamed to `tls_options`")]
+    pub fn ssl_options(&mut self, ssl: TlsOptions) -> &mut Self {
+        self.tls_options(ssl)
+    }
+
     /// Sets the user name for authentication with the broker.
     /// This works with the password.
     ///

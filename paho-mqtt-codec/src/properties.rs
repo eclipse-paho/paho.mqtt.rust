@@ -284,6 +284,36 @@ impl TryFrom<u8> for PropertyId {
     }
 }
 
+impl TryFrom<u32> for PropertyId {
+    type Error = Error;
+
+    /// Converts an integer into a property identifier.
+    ///
+    /// Fails, as for a byte, with [`Error::MalformedPacket`] for an
+    /// identifier the specification does not define, including one that
+    /// doesn't fit in a byte.
+    fn try_from(id: u32) -> Result<Self> {
+        u8::try_from(id)
+            .map_err(|_| Error::MalformedPacket)
+            .and_then(Self::try_from)
+    }
+}
+
+impl TryFrom<i32> for PropertyId {
+    type Error = Error;
+
+    /// Converts an integer into a property identifier.
+    ///
+    /// Fails, as for a byte, with [`Error::MalformedPacket`] for an
+    /// identifier the specification does not define, including a negative
+    /// one.
+    fn try_from(id: i32) -> Result<Self> {
+        u8::try_from(id)
+            .map_err(|_| Error::MalformedPacket)
+            .and_then(Self::try_from)
+    }
+}
+
 /////////////////////////////////////////////////////////////////////////////
 
 /// The typed value of an MQTT v5 property, independent of which property
@@ -1845,6 +1875,19 @@ mod tests {
     use crate::types::MQTT_VERSION_5;
     use alloc::{string::ToString, vec};
     use bytes::BytesMut;
+
+    #[test]
+    fn test_property_id_try_from_wider_ints() {
+        assert_eq!(
+            PropertyId::try_from(0x02_u32),
+            Ok(PropertyId::MessageExpiryInterval)
+        );
+        assert_eq!(PropertyId::try_from(0x26_i32), Ok(PropertyId::UserProperty));
+        // Undefined, out of a byte's range, or negative: all MalformedPacket.
+        assert_eq!(PropertyId::try_from(0x04_u32), Err(Error::MalformedPacket));
+        assert_eq!(PropertyId::try_from(0x102_u32), Err(Error::MalformedPacket));
+        assert_eq!(PropertyId::try_from(-1_i32), Err(Error::MalformedPacket));
+    }
 
     fn v5() -> MqttVersion {
         MQTT_VERSION_5

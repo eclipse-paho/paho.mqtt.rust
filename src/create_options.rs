@@ -712,17 +712,29 @@ impl CreateOptionsBuilder {
 
     /// Finalize the builder and create an asynchronous client.
     ///
+    /// This is the same as [`create_async_client()`](Self::create_async_client),
+    /// and returns an [`AsyncClient`] as it did in v1.x. For the blocking
+    /// [`Client`], use [`create_sync_client()`](Self::create_sync_client).
+    ///
+    /// Needs a runtime feature (`tokio` or `smol`) to drive the client.
+    #[cfg(any(feature = "tokio", feature = "smol"))]
+    pub fn create_client(self) -> Result<AsyncClient> {
+        self.create_async_client()
+    }
+
+    /// Finalize the builder and create an asynchronous client.
+    ///
     /// Needs a runtime feature (`tokio` or `smol`) to drive the client.
     #[cfg(any(feature = "tokio", feature = "smol"))]
     pub fn create_async_client(self) -> Result<AsyncClient> {
         AsyncClient::new(self.finalize())
     }
 
-    /// Finalize the builder and create a synchronous client.
+    /// Finalize the builder and create a synchronous (blocking) client.
     ///
     /// Needs a runtime feature (`tokio` or `smol`) to drive the client.
     #[cfg(any(feature = "tokio", feature = "smol"))]
-    pub fn create_client(self) -> Result<Client> {
+    pub fn create_sync_client(self) -> Result<Client> {
         Client::new(self.finalize())
     }
 }
@@ -861,7 +873,11 @@ mod tests {
         let acli: crate::AsyncClient = opts().create_async_client().unwrap();
         assert_eq!(acli.client_id(), "ctor-test");
 
-        let scli: crate::Client = opts().create_client().unwrap();
+        // As in v1.x, `create_client()` makes the async client.
+        let acli2: crate::AsyncClient = opts().create_client().unwrap();
+        assert_eq!(acli2.client_id(), "ctor-test");
+
+        let scli: crate::Client = opts().create_sync_client().unwrap();
         assert_eq!(scli.client_id(), "ctor-test");
 
         let direct = crate::Client::new(opts().finalize()).unwrap();

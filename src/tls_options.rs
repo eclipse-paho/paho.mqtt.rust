@@ -46,6 +46,32 @@ pub enum TlsVersion {
     Tls1_2,
 }
 
+// The v1.x spellings of the version variants.
+#[allow(non_upper_case_globals)]
+impl TlsVersion {
+    /// TLS version 1.0
+    #[deprecated(since = "2.0.0", note = "renamed to `TlsVersion::Tls1_0`")]
+    pub const Tls_1_0: Self = Self::Tls1_0;
+    /// TLS version 1.1
+    #[deprecated(since = "2.0.0", note = "renamed to `TlsVersion::Tls1_1`")]
+    pub const Tls_1_1: Self = Self::Tls1_1;
+    /// TLS version 1.2
+    #[deprecated(since = "2.0.0", note = "renamed to `TlsVersion::Tls1_2`")]
+    pub const Tls_1_2: Self = Self::Tls1_2;
+}
+
+/// The v1.x name of [`TlsOptions`].
+#[deprecated(since = "2.0.0", note = "renamed to `TlsOptions`")]
+pub type SslOptions = TlsOptions;
+
+/// The v1.x name of [`TlsOptionsBuilder`].
+#[deprecated(since = "2.0.0", note = "renamed to `TlsOptionsBuilder`")]
+pub type SslOptionsBuilder = TlsOptionsBuilder;
+
+/// The v1.x name of [`TlsVersion`].
+#[deprecated(since = "2.0.0", note = "renamed to `TlsVersion`")]
+pub type SslVersion = TlsVersion;
+
 /////////////////////////////////////////////////////////////////////////////
 //                              TlsOptions
 /////////////////////////////////////////////////////////////////////////////
@@ -54,7 +80,8 @@ pub enum TlsVersion {
 ///
 /// [`TlsOptions::default()`](Self::default) verifies the broker: both
 /// [`enable_server_cert_auth`](Self::enable_server_cert_auth) and
-/// [`verify`](Self::verify) start `true`, as they did in the v1.x client.
+/// [`verify`](Self::verify) start `true`. The v1.x client checked the
+/// chain by default but not the host name; `verify(false)` restores that.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 #[derive(Clone)]
@@ -356,6 +383,14 @@ impl TlsOptionsBuilder {
     pub fn version(&mut self, ver: TlsVersion) -> &mut Self {
         self.0.version = ver;
         self
+    }
+
+    /// The TLS version to use.
+    ///
+    /// The v1.x name of [`version()`](Self::version).
+    #[deprecated(since = "2.0.0", note = "renamed to `version`")]
+    pub fn ssl_version(&mut self, ver: TlsVersion) -> &mut Self {
+        self.version(ver)
     }
 
     /// Whether the broker's certificate must name the host connected to.
