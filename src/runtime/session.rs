@@ -463,7 +463,7 @@ fn read_store(store: &mut dyn ClientPersistence) -> Result<Vec<StoredEntry>> {
     let keys = store.keys().map_err(|e| {
         Error::Persistence(format!(
             "could not list the store to restore its messages ({e}); \
-             fix the store, or turn off `restore_messages` to connect without them"
+             fix the store, or turn off `restore_messages` to connect and discard them"
         ))
     })?;
     Ok(keys
@@ -731,8 +731,9 @@ struct SessionState {
     next_id: u16,
     /// Counter behind [`InflightPublish::seq`] and [`PendingAck::seq`].
     next_seq: u64,
-    /// Whether a persistence store has already been read into this state;
-    /// only the first connection of a session needs to.
+    /// Whether a persistence store has already been read into this state
+    /// (or, with restoring off, cleared); only the first connection of a
+    /// session needs to.
     loaded: bool,
     /// The client's own outbound topic aliases. Not session state in the
     /// specification's sense — an alias lasts one connection — but kept
@@ -3177,12 +3178,41 @@ struct Connected<B: Backend> {
     stored: Vec<StoredEntry>,
 }
 
+/// What a connect does with the persistence store once it has opened it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreOnOpen {
+    /// Nothing: the session state in memory is the authority.
+    Keep,
+    /// Read it back, to restore the session a previous run left there.
+    Restore,
+    /// Clear it: the first connection with `restore_messages` off, which
+    /// starts afresh, as v1.x did when the client was created.
+    Discard,
+}
+
+impl StoreOnOpen {
+    /// The action for the next connection: only the first of a client's
+    /// lifetime (`loaded` still `false`) does anything with what an earlier
+    /// run left in the store.
+    fn new(restore_msgs: bool, loaded: bool) -> Self {
+        match (loaded, restore_msgs) {
+            (true, _) => Self::Keep,
+            (false, true) => Self::Restore,
+            (false, false) => Self::Discard,
+        }
+    }
+}
+
 /// Opens persistence and the transport, sends CONNECT, waits for CONNACK.
 ///
-/// With `restore` set, the store is listed before anything goes to the
-/// server, so that one that cannot be read fails the connect while the
-/// broker has yet to hear from this client. A clean start has nothing to
-/// restore, so it never depends on the store being readable.
+/// With [`StoreOnOpen::Restore`], the store is listed before anything goes
+/// to the server, so that one that cannot be read fails the connect while
+/// the broker has yet to hear from this client. A clean start has nothing to
+/// restore, so it never depends on the store being readable. With
+/// [`StoreOnOpen::Discard`], the store is cleared at the same point. A store
+/// that cannot be cleared is logged and the connect carries on, as for a
+/// clean start: not restoring is the way to connect past a broken store,
+/// and its entries are left where they are, unread.
 ///
 /// The store is used through [`store_op`], each call bounded by
 /// `persist_timeout`.
@@ -3190,7 +3220,7 @@ async fn do_connect<B: Backend>(
     job: &ConnectJob,
     persist: &Persist,
     persist_timeout: Duration,
-    restore: bool,
+    on_open: StoreOnOpen,
 ) -> Result<Connected<B>> {
     let p = &job.params;
     let (addr, _) = &p.servers[job.server_idx];
@@ -3203,8 +3233,19 @@ async fn do_connect<B: Backend>(
     if persist.is_some() {
         let (id, uri) = (p.client_id.clone(), p.persist_uri.clone());
         store_op::<B, _, _>(persist, persist_timeout, move |s| s.open(&id, &uri)).await?;
-        if restore && !p.clean_start {
-            stored = store_op::<B, _, _>(persist, persist_timeout, read_store).await?;
+        match on_open {
+            StoreOnOpen::Restore if !p.clean_start => {
+                stored = store_op::<B, _, _>(persist, persist_timeout, read_store).await?;
+            }
+            StoreOnOpen::Discard => {
+                if let Err(e) = store_op::<B, _, _>(persist, persist_timeout, |s| s.clear()).await {
+                    warn!(
+                        "Could not clear the persistence store, with restoring turned off \
+                         ({e}); what it holds is left unread"
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3316,8 +3357,8 @@ enum Offline {
 
 /// Disposes of a command received while disconnected.
 ///
-/// `Publish` is buffered when `should_buf` allows it (QoS 0 is dropped as
-/// `Ok` when `persist_qos0` is off); otherwise it, `Subscribe`, and
+/// `Publish` is buffered when `should_buf` allows it, whatever its QoS;
+/// otherwise it, `Subscribe`, and
 /// `Unsubscribe` fail with [`Error::Disconnected`]. `Connect` and
 /// `Disconnect` are handed back to the caller: a disconnect stops whatever
 /// the caller was doing, and the caller resolves its token once it has
@@ -3357,12 +3398,6 @@ fn handle_offline_command(
             tx,
         ),
         Command::Disconnect { tx, .. } => Offline::Disconnect(tx),
-        Command::Publish {
-            qos: QoS::QoS0, tx, ..
-        } if should_buf && !cfg.persist_qos0 => {
-            tx.complete(Ok(PublishResponse::default()));
-            Offline::Handled
-        }
         cmd @ Command::Publish { .. } if should_buf => {
             buf_push(buf, cmd, cfg);
             Offline::Handled
@@ -3407,7 +3442,7 @@ async fn attempt_connect<B: Backend>(
     buf: &mut VecDeque<Command>,
     offline_cfg: &OfflineConfig,
     should_buf: bool,
-    restore: bool,
+    on_open: StoreOnOpen,
     sinks: &mut Sinks,
 ) -> Attempt<B> {
     let timeout = job.params.connect_timeout;
@@ -3416,7 +3451,7 @@ async fn attempt_connect<B: Backend>(
     } else {
         B::Sleep::new(timeout)
     };
-    let mut conn = pin!(do_connect::<B>(job, persist, offline_cfg.persist_timeout, restore).fuse());
+    let mut conn = pin!(do_connect::<B>(job, persist, offline_cfg.persist_timeout, on_open).fuse());
 
     loop {
         let cmd = select! {
@@ -3461,18 +3496,21 @@ async fn report_tls_error(event_tx: &async_channel::Sender<Event>, err: &Error) 
 /// the token, so that the state has changed by the time the caller sees it
 /// complete. `tx` is `None` when the API was dropped instead.
 ///
-/// A `disconnect()` gets its [`Event::DisconnectDone`]; with no session,
-/// there are no messages for it to wait behind. Without one (`tx` is
-/// `None`: the API was dropped) there is no one to tell.
-fn finish_disconnect(
+/// A `disconnect()` gets its [`Event::DisconnectDone`], and the message
+/// streams their `None`; with no session, there are no messages for either
+/// to wait behind. Without one (`tx` is `None`: the API was dropped) there
+/// is no one to tell.
+async fn finish_disconnect<B: Backend>(
     conn_state: &StateCell,
     event_tx: &async_channel::Sender<Event>,
+    sinks: &mut Sinks,
     tx: Option<Completer<()>>,
 ) {
     conn_state.set(ConnectionState::Disconnected);
     if let Some(tx) = tx {
         tx.complete(Ok(()));
         let _ = event_tx.try_send(Event::DisconnectDone);
+        deliver_offline::<B>(sinks.deliver_disconnect_done()).await;
     }
 }
 
@@ -3677,7 +3715,9 @@ pub(crate) async fn run_event_loop<B: Backend>(
             let should_buf = offline_cfg.buffers(ever_connected);
             match handle_offline_command(cmd, &mut buf, &offline_cfg, should_buf, &mut sinks) {
                 Offline::Handled => {}
-                Offline::Disconnect(tx) => finish_disconnect(&conn_state, &event_tx, Some(tx)),
+                Offline::Disconnect(tx) => {
+                    finish_disconnect::<B>(&conn_state, &event_tx, &mut sinks, Some(tx)).await
+                }
                 Offline::Connect(job, tx) => break (job, Some(tx)),
             }
         };
@@ -3691,9 +3731,10 @@ pub(crate) async fn run_event_loop<B: Backend>(
 
         'retry: loop {
             let should_buf = offline_cfg.buffers(ever_connected);
-            // Only the first connection reads the store: from then on the
-            // in-memory state is the authority and the store mirrors it.
-            let restore = offline_cfg.restore_msgs && !state.loaded;
+            // Only the first connection reads (or, with `restore_messages`
+            // off, clears) the store: from then on the in-memory state is the
+            // authority and the store mirrors it.
+            let on_open = StoreOnOpen::new(offline_cfg.restore_msgs, state.loaded);
 
             if !persist.is_some()
                 && let Some(store) = &job.persist
@@ -3738,7 +3779,7 @@ pub(crate) async fn run_event_loop<B: Backend>(
                         &mut buf,
                         &offline_cfg,
                         should_buf,
-                        restore,
+                        on_open,
                         &mut sinks,
                     )
                     .await
@@ -3760,7 +3801,7 @@ pub(crate) async fn run_event_loop<B: Backend>(
                             last_err = Some(e);
                         }
                         Attempt::Aborted(tx) => {
-                            finish_disconnect(&conn_state, &event_tx, tx);
+                            finish_disconnect::<B>(&conn_state, &event_tx, &mut sinks, tx).await;
                             continue 'outer;
                         }
                     }
@@ -3776,7 +3817,7 @@ pub(crate) async fn run_event_loop<B: Backend>(
                     .await
                 {
                     WaitOutcome::Abort(tx) => {
-                        finish_disconnect(&conn_state, &event_tx, tx);
+                        finish_disconnect::<B>(&conn_state, &event_tx, &mut sinks, tx).await;
                         break 'retry;
                     }
                     WaitOutcome::Retry => {
@@ -3801,7 +3842,7 @@ pub(crate) async fn run_event_loop<B: Backend>(
                     &mut buf,
                     &offline_cfg,
                     should_buf,
-                    restore,
+                    on_open,
                     &mut sinks,
                 )
                 .await
@@ -3825,7 +3866,7 @@ pub(crate) async fn run_event_loop<B: Backend>(
                 stored,
             } = match attempt {
                 Attempt::Aborted(tx) => {
-                    finish_disconnect(&conn_state, &event_tx, tx);
+                    finish_disconnect::<B>(&conn_state, &event_tx, &mut sinks, tx).await;
                     break 'retry;
                 }
                 // A TLS failure was reported as it happened, above. A failed
@@ -3965,8 +4006,11 @@ pub(crate) async fn run_event_loop<B: Backend>(
             held_connect = session.held_connect;
             deliver_offline::<B>(flushed).await;
             // After the messages held back, so as not to overtake them.
+            // The message callback hears of each completed `disconnect()`
+            // through `DisconnectDone`, and the message streams by a `None`.
             for _ in 0..disconnects_done {
                 let _ = event_tx.send(Event::DisconnectDone).await;
+                deliver_offline::<B>(sinks.deliver_disconnect_done()).await;
             }
 
             match result {

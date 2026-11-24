@@ -156,11 +156,6 @@ pub(crate) struct OfflineConfig {
     /// the store: outbound QoS 1/2 messages to re-send with DUP=true, and
     /// inbound QoS 2 state.
     pub restore_msgs: bool,
-    /// Buffer QoS 0 publishes in the send-while-disconnected buffer.
-    ///
-    /// When `false`, QoS 0 publishes received while disconnected are completed
-    /// immediately with `Ok` (silently dropped) rather than queued.
-    pub persist_qos0: bool,
     /// How long a session waits for a blocking persistence store before
     /// ending the connection; zero means forever. See
     /// [`CreateOptions::persist_timeout`](crate::CreateOptions::persist_timeout).
@@ -185,7 +180,6 @@ impl From<&CreateOptions> for OfflineConfig {
             allow_send_any_time: opts.allow_send_any_time,
             delete_oldest: opts.delete_oldest,
             restore_msgs: opts.restore_msgs,
-            persist_qos0: opts.persist_qos0,
             persist_timeout: opts.persist_timeout,
         }
     }

@@ -271,6 +271,19 @@ impl SyncSinks {
         dead
     }
 
+    /// Tells the message consumers that a `disconnect()` has completed,
+    /// with `None`, as the message callback is told. The event consumers
+    /// are not told, as in v1.x.
+    fn send_disconnect_done(&self) -> DeadSinks {
+        let mut dead = DeadSinks::default();
+        for tx in &self.msgs {
+            if tx.send(None).is_err() {
+                dead.msgs.push(tx.clone());
+            }
+        }
+        dead
+    }
+
     /// Tells every consumer the connection ended: `None` to the message
     /// consumers, as the message callback is given, and `ev` to the event
     /// consumers.
@@ -423,6 +436,14 @@ impl AsyncClient {
     /// named after the ID. v1.x switched such a client to no persistence
     /// without saying so.
     ///
+    /// [`Error::InvalidArgument`] if the server URI cannot be parsed or has a
+    /// scheme the client does not know, as in v1.x;
+    /// [`Error::TlsNotSupported`] or [`Error::WebSocketNotSupported`] if it
+    /// names a transport this build does not include. An empty URI is
+    /// allowed, for a client whose servers are given to
+    /// [`connect`](Self::connect) in
+    /// [`ConnectOptions::server_uris`](crate::ConnectOptions::server_uris).
+    ///
     /// [`Error::InvalidArgument`] for
     /// [`RuntimeMode::ApplicationRuntime`](crate::RuntimeMode::ApplicationRuntime)
     /// when there is no runtime to borrow: with the tokio backend, when the
@@ -453,6 +474,12 @@ impl AsyncClient {
             return Err(Error::InvalidArgument(
                 "file persistence needs a client ID".into(),
             ));
+        }
+
+        // Checked now, as v1.x did, rather than on every connect: a URI
+        // that cannot work fails the call that gave it.
+        if !opts.server_uri.is_empty() {
+            parse_server_uri(&opts.server_uri)?;
         }
 
         let offline_cfg = OfflineConfig::from(&opts);
@@ -724,11 +751,13 @@ impl AsyncClient {
             tx: comp,
         };
 
-        // The message callback gets its `None` from the dispatcher thread,
-        // when the event loop reports the disconnect done
-        // (`Event::DisconnectDone`): after every message the connection
-        // delivered, and never alongside one. It used to be called here, on
-        // the caller's thread, where it raced the dispatcher.
+        // The message callback and the synchronous consumers get their
+        // `None` from the dispatcher thread, when the event loop reports the
+        // disconnect done (`Event::DisconnectDone`), and the async streams
+        // get theirs from the event loop at the same point: after every
+        // message the connection delivered, and never alongside one. The
+        // callback used to be called here, on the caller's thread, where it
+        // raced the dispatcher.
         if self.inner.cmd_tx.send_blocking(cmd).is_err() {
             return Err(Error::Disconnected);
         }
@@ -760,6 +789,14 @@ impl AsyncClient {
     ///
     /// Dropping the client fails whatever is left with
     /// [`Error::Disconnected`].
+    ///
+    /// Once the disconnect has completed, after every message the connection
+    /// delivered, the message callback is called with `None`, and every
+    /// message stream ([`get_stream`](Self::get_stream)) and consumer
+    /// ([`start_consuming`](Self::start_consuming)) is sent a `None`, so a
+    /// loop that reads until `None` ends. The streams stay open: one that
+    /// carries on reading is fed again by the next connection. Event streams
+    /// are not told, since the application made the disconnect itself.
     ///
     /// # Arguments
     ///
@@ -2078,8 +2115,10 @@ impl AsyncClient {
                         .restore(cb, generation);
                 }
             }
-            // A `disconnect()` has completed: the end of the message stream.
+            // A `disconnect()` has completed: the end of the message stream,
+            // for the consumers as for the callback.
             Ev::DisconnectDone => {
+                self.to_sync_sinks(|sinks| sinks.send_disconnect_done());
                 let taken = self
                     .inner
                     .callback_context
@@ -2530,6 +2569,7 @@ mod tests {
     /// A client created with a secure URI needs TLS options to connect, as
     /// one given secure URIs in its connect options already did. It used
     /// to get no further than the transport, on every attempt.
+    #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
     #[test]
     fn test_secure_creation_uri_needs_tls_options() {
         for uri in [
@@ -2539,11 +2579,7 @@ mod tests {
         ] {
             let cli = AsyncClient::new(uri).unwrap();
             let res = cli.try_connect(None);
-            #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
             assert!(matches!(res, Err(Error::MissingTlsOptions)), "{uri}");
-            // Without a TLS backend, that is the problem to report.
-            #[cfg(not(any(feature = "tls", feature = "openssl", feature = "smol-tls")))]
-            assert!(matches!(res, Err(Error::TlsNotSupported)), "{uri}");
             // Refused before anything changed.
             assert!(!cli.connect_options().has_tls_options());
         }
@@ -2556,7 +2592,6 @@ mod tests {
             .finalize();
         assert!(cli.try_connect(opts).is_ok());
 
-        #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
         {
             let cli = AsyncClient::new("ssl://localhost:1").unwrap();
             let opts = crate::ConnectOptionsBuilder::new()
@@ -2566,6 +2601,24 @@ mod tests {
             assert!(
                 cli.try_connect(opts).is_ok(),
                 "with TLS options it goes ahead"
+            );
+        }
+    }
+
+    /// Without a TLS backend a secure creation URI cannot work, and the
+    /// client is refused at creation, as v1.x's was by a C library built
+    /// without SSL.
+    #[cfg(not(any(feature = "tls", feature = "openssl", feature = "smol-tls")))]
+    #[test]
+    fn test_secure_creation_uri_needs_a_tls_build() {
+        for uri in [
+            "ssl://localhost:8883",
+            "mqtts://localhost",
+            "tls://localhost",
+        ] {
+            assert!(
+                matches!(AsyncClient::new(uri), Err(Error::TlsNotSupported)),
+                "{uri}"
             );
         }
     }
@@ -2971,6 +3024,25 @@ mod tests {
             cli.try_connect(opts),
             Err(Error::InvalidArgument(msg)) if msg.contains("notaport")
         ));
+    }
+
+    /// A creation URI that can't work fails `new`, as in v1.x, rather than
+    /// every connect. An empty one is allowed: the servers may come with
+    /// the connect options instead.
+    #[test]
+    fn test_new_rejects_a_bad_creation_uri() {
+        for uri in [
+            "tcp://localhost:notaport",
+            "bogus://localhost",
+            "tcp://user@localhost",
+        ] {
+            assert!(
+                matches!(AsyncClient::new(uri), Err(Error::InvalidArgument(_))),
+                "{uri}"
+            );
+        }
+        assert!(AsyncClient::new("").is_ok());
+        assert!(AsyncClient::new("tcp://localhost:1883").is_ok());
     }
 
     /// With the command channel closed the connect can't be queued.
@@ -3682,6 +3754,34 @@ mod tests {
             assert_eq!(*count.lock().unwrap(), 0, "callback {i}");
         }
         assert!(!rx.is_closed(), "the stream was closed with the callbacks");
+    }
+
+    /// A completed `disconnect()` ends the message stream on the callback
+    /// route and for the synchronous message consumers, as v1.x did; the
+    /// event consumers are not told. (The async streams are fed by the event
+    /// loop's sinks; see
+    /// `runtime::sinks::tests::test_disconnect_done_ends_only_the_message_streams`.)
+    #[test]
+    fn test_disconnect_done_ends_the_message_consumers() {
+        use crate::runtime::Event as Ev;
+
+        let cli = test_client();
+        let counts = count_all_callbacks(&cli);
+        let sync_msgs = cli.start_consuming();
+        let sync_events = cli.start_consuming_events(10);
+
+        cli.dispatch_event(Ev::DisconnectDone);
+
+        assert_eq!(*counts[3].lock().unwrap(), 1, "message callback given None");
+        assert!(
+            matches!(sync_msgs.try_recv(), Ok(None)),
+            "a sync consumer ends with None"
+        );
+        assert!(sync_msgs.try_recv().is_err());
+        assert!(
+            sync_events.try_recv().is_err(),
+            "event consumers are not told"
+        );
     }
 
     /// A server DISCONNECT ends the connection on the callback route and

@@ -218,33 +218,32 @@ pub struct CreateOptions {
     /// [`CreateOptionsBuilder::max_held_qos0_bytes`].
     pub max_held_qos0_bytes: usize,
     /// Whether the first connection restores the messages in the persistence
-    /// store. When `false`, the store is not read, and what it holds stays
-    /// there; only a clean start clears it. Defaults to `true`.
+    /// store. Defaults to `true`.
+    ///
+    /// When `false`, the first connection clears the store instead of
+    /// reading it, as v1.x did when the client was created, so the client
+    /// starts afresh and an earlier run's messages are never sent. A store
+    /// that cannot be cleared is logged, left unread, and does not stop the
+    /// connect.
     ///
     /// With this set, a store that cannot be listed fails the connect with
     /// [`Error::Persistence`](crate::Error::Persistence). An entry that cannot
     /// be used does not: it is skipped and logged.
     pub restore_msgs: bool,
-    /// Whether a QoS 0 publish made while disconnected is queued for the
-    /// next connection. Defaults to `true`.
+    /// Whether QoS 0 messages are written to the persistence store, as in
+    /// v1.x. Defaults to `true`.
     ///
-    /// Only meaningful together with
-    /// [`send_while_disconnected`](Self::send_while_disconnected): it decides
-    /// what that buffer does with a QoS 0 message. `true` queues it like any
-    /// other, to go out on the next connection; `false` drops it, completing
-    /// its token with `Ok` as though it had been sent — which is all QoS 0
-    /// ever promises, since a message delivered at most once may be
-    /// delivered not at all.
+    /// This does not decide whether a QoS 0 publish made while disconnected
+    /// is buffered: with
+    /// [`send_while_disconnected`](Self::send_while_disconnected) on, it is
+    /// queued for the next connection either way, as in v1.x.
     ///
-    /// Set it to `false` for data that is only worth sending while it is
-    /// fresh — a periodic reading, say, where the value that arrives after a
-    /// long outage is of no use and would only crowd out a current one.
-    ///
-    /// The name comes from the v1.x API, where the buffer and the
-    /// persistence store were the same mechanism. QoS 0 messages are never
-    /// written to a [`ClientPersistence`] store by
-    /// this client: with nothing to acknowledge, there is no state to
-    /// recover.
+    /// **It currently has no effect.** This client does not yet write
+    /// messages buffered while disconnected to the store, and a QoS 0
+    /// message in flight has nothing to acknowledge and so no state to
+    /// recover; QoS 0 messages are never written to a
+    /// [`ClientPersistence`] store. The option is kept for v1.x
+    /// compatibility, and for when the offline buffer is persisted.
     pub persist_qos0: bool,
     /// Whether the file persistence store flushes each batch to the disk
     /// before the client treats a message as stored. Defaults to `false`.
@@ -640,11 +639,10 @@ impl CreateOptionsBuilder {
         self
     }
 
-    /// Whether a QoS 0 publish made while disconnected is queued for the
-    /// next connection, or dropped. Defaults to `true`.
+    /// Whether QoS 0 messages are written to the persistence store, as in
+    /// v1.x. Defaults to `true`.
     ///
-    /// See [`CreateOptions::persist_qos0`] for what this does and when to
-    /// turn it off.
+    /// See [`CreateOptions::persist_qos0`]: it currently has no effect.
     pub fn persist_qos0(mut self, persist: bool) -> Self {
         self.opts.persist_qos0 = persist;
         self

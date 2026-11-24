@@ -194,6 +194,24 @@ impl Sinks {
         blocked.into_parked()
     }
 
+    /// Tells the message streams that a `disconnect()` has completed, with
+    /// `None`, as the message callback is told.
+    ///
+    /// The event streams are not told: they hear of connection changes
+    /// through events, and a `disconnect()` the application made itself is
+    /// not one, as in v1.x. Nor is any stream closed, so a stream that
+    /// carries on after the `None` is fed again by the next connection.
+    pub(crate) fn deliver_disconnect_done(&mut self) -> Option<Parked> {
+        self.prune();
+        let mut blocked = Blocked::default();
+        for sink in &self.list {
+            if let Sink::Messages(tx) = sink {
+                blocked.push_msg(tx, None);
+            }
+        }
+        blocked.into_parked()
+    }
+
     /// Ends the connection on every sink, unexpectedly: `None` to the
     /// message streams and [`Event::ConnectionLost`] to the event streams.
     pub(crate) fn deliver_connection_lost(&mut self) -> Option<Parked> {
@@ -411,6 +429,27 @@ mod tests {
         // And nothing more on either.
         assert!(mrx.try_recv().is_err());
         assert!(erx.try_recv().is_err());
+    }
+
+    /// A completed `disconnect()` gives the message streams their `None`,
+    /// as v1.x did, and tells the event streams nothing. Neither is closed.
+    #[test]
+    fn test_disconnect_done_ends_only_the_message_streams() {
+        let (mtx, mrx) = async_channel::unbounded();
+        let (etx, erx) = async_channel::unbounded::<Event>();
+        let mut sinks = Sinks::default();
+        sinks.add(Sink::Messages(mtx));
+        sinks.add(Sink::Events(etx));
+
+        assert!(sinks.deliver_disconnect_done().is_none());
+
+        assert!(
+            mrx.try_recv().unwrap().is_none(),
+            "end of the message stream"
+        );
+        assert!(mrx.try_recv().is_err());
+        assert!(erx.try_recv().is_err(), "event streams are not told");
+        assert!(!mrx.is_closed() && !erx.is_closed());
     }
 
     /// A connection event goes to the event streams only.

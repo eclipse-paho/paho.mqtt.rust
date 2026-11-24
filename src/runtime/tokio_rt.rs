@@ -539,7 +539,6 @@ mod tests {
                 allow_send_any_time: false,
                 delete_oldest: false,
                 restore_msgs: false,
-                persist_qos0: true,
                 persist_timeout: std::time::Duration::from_secs(30),
             },
             StateCell::new(),

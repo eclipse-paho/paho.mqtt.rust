@@ -38,7 +38,8 @@ use crate::{Error, ProxyError, Result};
 pub(crate) struct Proxy {
     /// Host name or address of the proxy itself.
     pub host: String,
-    /// Port of the proxy; 3128 if the URI did not say.
+    /// Port of the proxy; 8080 if the URI did not say, as in v1.x (the
+    /// Paho C library's `PROXY_DEFAULT_PORT`).
     pub port: u16,
     /// `Proxy-Authorization` header value, when the URI carried credentials.
     pub auth: Option<String>,
@@ -68,7 +69,7 @@ impl Proxy {
                 "proxy URI has no host: {uri}"
             )));
         }
-        let (host, port) = split_host_port(authority, 3128)
+        let (host, port) = split_host_port(authority, 8080)
             .map_err(|e| Error::InvalidArgument(format!("{e} (proxy URI: {uri})")))?;
 
         Ok(Self { host, port, auth })
@@ -227,7 +228,7 @@ mod tests {
         // No scheme, and the default port.
         let p = Proxy::parse("proxy.example").unwrap();
         assert_eq!(p.host, "proxy.example");
-        assert_eq!(p.port, 3128);
+        assert_eq!(p.port, 8080);
 
         // Credentials become a Basic header.
         let p = Proxy::parse("http://user:pass@proxy.example:3128").unwrap();
@@ -259,7 +260,7 @@ mod tests {
         let p = Proxy::parse("http://user:pass@[::1]:8080").unwrap();
         assert_eq!((p.host.as_str(), p.port), ("::1", 8080));
         let p = Proxy::parse("[2001:db8::1]").unwrap();
-        assert_eq!((p.host.as_str(), p.port), ("2001:db8::1", 3128));
+        assert_eq!((p.host.as_str(), p.port), ("2001:db8::1", 8080));
 
         assert!(matches!(
             Proxy::parse("http://proxy:notaport"),

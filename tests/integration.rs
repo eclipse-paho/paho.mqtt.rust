@@ -3519,7 +3519,8 @@ fn test_unlistable_store_fails_the_connect() {
 }
 
 /// With restoring turned off the store is not read, so one that cannot be
-/// listed does not stop the client connecting, and its entries stay put.
+/// listed does not stop the client connecting. Clearing it fails too, which
+/// is logged, and its entries stay put, unread.
 #[test]
 fn test_unlistable_store_connects_without_restoring() {
     use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode};
@@ -3535,6 +3536,56 @@ fn test_unlistable_store_connects_without_restoring() {
         .wait_for(TIMEOUT)
         .expect("connect failed");
     assert_eq!(store.store.keys(), vec!["s4".to_string()]);
+
+    cli.disconnect(None).wait().ok();
+    broker.join();
+}
+
+/// With restoring turned off, the first connection clears the store, as
+/// v1.x did when the client was created: an earlier run's message is
+/// neither sent nor left behind for a later run to send.
+#[test]
+fn test_no_restore_clears_the_store() {
+    use mqtt::paho_mqtt_codec::{ConnAck, Packet, PubAck, Publish, QoS, ReasonCode};
+
+    let broker = common::spawn_broker(|pkt| match pkt {
+        Packet::Connect(_) => vec![Packet::ConnAck(ConnAck::new(true, ReasonCode::Success))],
+        Packet::Publish(p) => vec![Packet::PubAck(PubAck::new(p.packet_id.unwrap()))],
+        _ => vec![],
+    });
+
+    let store = common::SpyPersistence::new();
+    let mut unacked = Publish::new(topic!("no-restore").to_string(), "a");
+    unacked.qos = QoS::AtLeastOnce;
+    unacked.packet_id = Some(4);
+    store.preload("s4", &Packet::Publish(unacked), mqtt::MqttVersion::V5);
+
+    let cli = mqtt::CreateOptionsBuilder::new()
+        .server_uri(&broker.uri)
+        .mqtt_version(mqtt::MQTT_VERSION_5)
+        .restore_messages(false)
+        .user_persistence(store.clone())
+        .create_async_client()
+        .unwrap();
+
+    cli.connect(resuming_opts())
+        .wait_for(TIMEOUT)
+        .expect("connect failed");
+    assert!(
+        store.keys().is_empty(),
+        "left in the store: {:?}",
+        store.keys()
+    );
+
+    // Give a re-send the time it would take to show up.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !broker
+            .received()
+            .iter()
+            .any(|p| matches!(p, Packet::Publish(_))),
+        "the stored message was sent"
+    );
 
     cli.disconnect(None).wait().ok();
     broker.join();
@@ -4563,6 +4614,88 @@ fn test_get_stream() {
 
     pub_cli.disconnect(None).wait().ok();
     sub.disconnect(None).wait().ok();
+}
+
+/// Waits up to `TIMEOUT` for the next item on an async stream.
+fn stream_recv<T>(stream: &mqtt::AsyncReceiver<T>) -> Option<T> {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if let Ok(item) = stream.try_recv() {
+            return Some(item);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+/// A completed `disconnect()` ends the message streams and consumers with
+/// `None`, as it did in v1.x, after the messages that came before it, so a
+/// loop reading until `None` finishes. The streams stay open, and the next
+/// connection feeds them again. Event streams are not told.
+#[test]
+fn test_disconnect_ends_the_message_streams() {
+    let topic = topic!("stream/disconnect_none");
+
+    let mut cli = mqtt::AsyncClient::new(HOST).unwrap();
+    let stream = cli.get_stream(Some(16));
+    let events = cli.get_event_stream(Some(16));
+    let consumer = cli.start_consuming();
+
+    cli.connect(None).wait().expect("connect failed");
+    cli.subscribe(topic, mqtt::QOS_1)
+        .wait()
+        .expect("subscribe failed");
+    cli.publish(mqtt::Message::new(topic, "before", mqtt::QOS_1))
+        .wait()
+        .expect("publish failed");
+
+    // The message first, on both.
+    let msg = stream_recv(&stream)
+        .expect("stream timed out")
+        .expect("None before the message");
+    assert_eq!(msg.payload_str(), "before");
+    let msg = consumer
+        .recv_timeout(TIMEOUT)
+        .expect("consumer timed out")
+        .expect("None before the message");
+    assert_eq!(msg.payload_str(), "before");
+
+    cli.disconnect(None).wait().expect("disconnect failed");
+
+    // Then the end, on both.
+    assert!(
+        matches!(stream_recv(&stream), Some(None)),
+        "the stream was not ended"
+    );
+    assert!(
+        matches!(consumer.recv_timeout(TIMEOUT), Ok(None)),
+        "the consumer was not ended"
+    );
+
+    // The event stream saw the connection and the message, and nothing for
+    // the disconnect the application made itself.
+    std::thread::sleep(Duration::from_millis(200));
+    let evs: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(
+        evs.iter()
+            .all(|e| matches!(e, mqtt::Event::Connected(_) | mqtt::Event::Message(_))),
+        "unexpected events: {evs:?}"
+    );
+
+    // Still open: a new connection feeds the same stream.
+    cli.connect(None).wait().expect("reconnect failed");
+    cli.subscribe(topic, mqtt::QOS_1)
+        .wait()
+        .expect("subscribe failed");
+    cli.publish(mqtt::Message::new(topic, "after", mqtt::QOS_1))
+        .wait()
+        .expect("publish failed");
+    let msg = stream_recv(&stream)
+        .expect("stream timed out")
+        .expect("unexpected None");
+    assert_eq!(msg.payload_str(), "after");
+
+    cli.disconnect(None).wait().ok();
 }
 
 /// Streams, consumers and a callback all receive every message, and none

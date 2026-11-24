@@ -104,7 +104,7 @@ The URI scheme selects the transport:
 
 A URI naming a transport the build does not support is refused when connecting, rather than quietly falling back to a different one.
 
-`ws://` and `wss://` can be tunnelled through an HTTP proxy with `ConnectOptionsBuilder::http_proxy` / `https_proxy`, which accept `http://proxy:3128` or `http://user:pass@proxy:3128`.
+`ws://` and `wss://` can be tunnelled through an HTTP proxy with `ConnectOptionsBuilder::http_proxy` / `https_proxy`, which accept `http://proxy:3128` or `http://user:pass@proxy:3128`; without a port, a proxy is on port 8080, as in v1.x.
 
 ## Build Features
 
