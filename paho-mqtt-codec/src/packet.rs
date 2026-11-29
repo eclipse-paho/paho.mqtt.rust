@@ -788,6 +788,18 @@ mod tests {
             payload: Bytes::from_static(&[0x00, 0x04, 0x15, 0x00, 0x01, b'x']),
         };
         assert!(matches!(Packet::from_raw(raw, v5()), Ok(Packet::Auth(_))));
+
+        // On v5, an empty AUTH is the shorthand for Success (§3.15.2.1), and
+        // encodes back to the same two bytes.
+        let raw = RawPacket {
+            header: PacketType::Auth.header_byte(),
+            payload: Bytes::new(),
+        };
+        let pkt = Packet::from_raw(raw, v5()).unwrap();
+        assert!(matches!(&pkt, Packet::Auth(a) if a.reason_code == ReasonCode::Success));
+        let mut dst = BytesMut::new();
+        pkt.encode(&mut dst, v5()).unwrap();
+        assert_eq!(&dst[..], &[PacketType::Auth.header_byte(), 0x00]);
     }
 
     // ---- reason codes per packet type (G3) ----
@@ -1158,7 +1170,8 @@ mod tests {
                 "{ty:?}"
             );
         }
-        // AUTH, which has no shorthand at all, fails the same way.
+        // AUTH fails the same way: its shorthand omits the reason code and the
+        // property length together, or neither (§3.15.2.1).
         assert_eq!(
             parse(T::Auth.header_byte(), &[0x18, 0x05], v5()),
             Err(Error::PacketTooShort)

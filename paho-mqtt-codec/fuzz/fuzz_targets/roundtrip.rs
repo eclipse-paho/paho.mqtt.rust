@@ -444,9 +444,11 @@ fn disconnect(u: &mut Unstructured, ver: MqttVersion) -> AResult<Disconnect> {
 fn auth(u: &mut Unstructured) -> AResult<Auth> {
     let rc = reason_code(u, PacketType::Auth)?;
     let mut props = properties(u, MqttVersion::V5, PacketType::Auth)?;
-    // Every AUTH must name its authentication method (§3.15.2.2.2), and AUTH
-    // has no shorthand form, so a generated one without it would not encode.
-    if props.get(PropertyId::AuthenticationMethod).is_none() {
+    // Every AUTH must name its authentication method (§3.15.2.2.2), except
+    // the shorthand, `Success` with no properties at all (§3.15.2.1), which
+    // is left as it is so that it is generated too.
+    let shorthand = rc == ReasonCode::Success && props.is_empty();
+    if !shorthand && props.get(PropertyId::AuthenticationMethod).is_none() {
         props.push(property(u, PropertyId::AuthenticationMethod)?);
     }
     Ok(Auth::new(rc, props))

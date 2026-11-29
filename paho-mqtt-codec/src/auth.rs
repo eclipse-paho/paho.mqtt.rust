@@ -45,16 +45,20 @@ use serde::{Deserialize, Serialize};
 
 /// An AUTH packet (MQTT v5 only).
 ///
-/// Unlike every other packet with a reason code, AUTH has no shorthand form:
-/// §3.15.2 gives no clause letting the Reason Code or the Property Length be
-/// omitted, the way §3.4.2.1 does for PUBACK and §3.14.2.1 for DISCONNECT. It
-/// always encodes to at least the reason code, a property length, and an
-/// `AuthenticationMethod`, which §3.15.2.2.2 requires — receiving an AUTH
-/// without one is a Protocol Error \[MQTT-3.15.2-1\].
+/// # The shorthand form
 ///
-/// [`Auth::default`] therefore names a packet that cannot be sent: it has no
-/// method, so [`encode`](Self::encode) rejects it. It exists because every
-/// packet struct in the crate has a zero value, not because it is useful.
+/// Like PUBACK (§3.4.2.1) and DISCONNECT (§3.14.2.1), AUTH has a shorthand:
+/// "The Reason Code and Property Length can be omitted if the Reason Code is
+/// 0x00 (Success) and there are no Properties. In this case the AUTH has a
+/// Remaining Length of 0" (§3.15.2.1). An AUTH of `Success` with no
+/// properties encodes that way, and an empty body decodes to it.
+///
+/// Every other AUTH must name its `AuthenticationMethod`: §3.15.2.2.2 makes
+/// omitting it a Protocol Error. The shorthand is the one exception, since it
+/// has no properties to carry one; the specification states both rules and
+/// the specific one has to win for the shorthand to be usable at all.
+///
+/// [`Auth::default`] is the shorthand: `Success` with no properties.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Auth {
@@ -94,20 +98,32 @@ impl Auth {
             .is_some()
     }
 
-    /// Returns the remaining-length byte count.
-    ///
-    /// AUTH has no shorthand form — see [`Auth`] — so this is always the
-    /// reason code plus the property list.
-    pub fn encoded_size(&self) -> usize {
-        1 + self.properties.encoded_size(MqttVersion::V5)
+    /// Whether this AUTH takes the shorthand form: `Success` with no
+    /// properties, sent with a Remaining Length of 0 (§3.15.2.1).
+    fn is_shorthand(&self) -> bool {
+        self.reason_code == ReasonCode::Success && self.properties.is_empty()
     }
 
-    /// Encodes the variable header into `dst`.
+    /// Returns the remaining-length byte count: 0 for the shorthand form
+    /// (see [`Auth`]), otherwise the reason code plus the property list.
+    pub fn encoded_size(&self) -> usize {
+        if self.is_shorthand() {
+            0
+        } else {
+            1 + self.properties.encoded_size(MqttVersion::V5)
+        }
+    }
+
+    /// Encodes the variable header into `dst`: nothing at all for the
+    /// shorthand form (see [`Auth`]).
     ///
-    /// Returns [`Error::ProtocolError`] if the properties do not name an
-    /// `AuthenticationMethod` (§3.15.2.2.2), or if any property is not
-    /// allowed in an AUTH.
+    /// Otherwise returns [`Error::ProtocolError`] if the properties do not
+    /// name an `AuthenticationMethod` (§3.15.2.2.2), or if any property is
+    /// not allowed in an AUTH.
     pub fn encode<B: BufMut>(&self, dst: &mut B) -> Result<()> {
+        if self.is_shorthand() {
+            return Ok(());
+        }
         if !self.has_method() {
             return Err(Error::ProtocolError);
         }
@@ -118,13 +134,15 @@ impl Auth {
 
     /// Decodes from the raw `payload` bytes.
     ///
-    /// Returns [`Error::PacketTooShort`] if the reason code or the property
-    /// length is missing — AUTH has no shorthand form that permits either to
-    /// be omitted — and [`Error::ProtocolError`] if the properties do not
-    /// name an `AuthenticationMethod` \[MQTT-3.15.2-1\].
+    /// An empty payload is the shorthand form, `Success` with no properties
+    /// (§3.15.2.1). Otherwise both the reason code and the property length
+    /// must be there — only the shorthand omits them, and only together —
+    /// so a reason code alone is [`Error::PacketTooShort`]; and the
+    /// properties must name an `AuthenticationMethod`, without which it is
+    /// an [`Error::ProtocolError`] (§3.15.2.2.2).
     pub fn decode(mut payload: Bytes) -> Result<Self> {
         if payload.is_empty() {
-            return Err(Error::PacketTooShort);
+            return Ok(Self::default());
         }
         let reason_code = ReasonCode::try_from(payload.get_u8())?;
         let properties = Properties::decode_in(&mut payload, MqttVersion::V5, PacketType::Auth)?;
@@ -164,8 +182,8 @@ mod tests {
         assert_eq!(decoded, a);
     }
 
-    /// AUTH has no clause letting the Property Length be omitted, so a
-    /// reason-code-only body is truncated rather than shorthand.
+    /// The shorthand omits the reason code and the property length together
+    /// (§3.15.2.1); a reason code alone is truncated, not shorthand.
     #[test]
     fn test_auth_decode_reason_code_alone_is_too_short() {
         assert_eq!(
@@ -174,11 +192,52 @@ mod tests {
         );
     }
 
-    /// Nor may the reason code itself be omitted, as it may in a DISCONNECT
-    /// (§3.14.2.1) or a PUBACK (§3.4.2.1).
+    /// An empty body is the shorthand: `Success` with no properties, and no
+    /// Authentication Method required (§3.15.2.1).
     #[test]
-    fn test_auth_decode_empty_body_is_too_short() {
-        assert_eq!(Auth::decode(Bytes::new()), Err(Error::PacketTooShort));
+    fn test_auth_decode_empty_body_is_success_shorthand() {
+        let a = Auth::decode(Bytes::new()).unwrap();
+        assert_eq!(a.reason_code, ReasonCode::Success);
+        assert!(a.properties.is_empty());
+        assert_eq!(a, Auth::default());
+    }
+
+    /// The shorthand encodes to nothing, and back.
+    #[test]
+    fn test_auth_shorthand_round_trip() {
+        let a = Auth::new(ReasonCode::Success, None);
+        let mut dst = BytesMut::new();
+        a.encode(&mut dst).unwrap();
+        assert!(dst.is_empty());
+        assert_eq!(a.encoded_size(), 0);
+        assert_eq!(Auth::decode(dst.freeze()).unwrap(), a);
+    }
+
+    /// Only `Success` with no properties at all has the shorthand: a
+    /// `Success` with properties is written out in full, and needs its
+    /// method like any other.
+    #[test]
+    fn test_auth_success_with_properties_is_not_shorthand() {
+        let a = Auth::new(ReasonCode::Success, method_props("x"));
+        let mut dst = BytesMut::new();
+        a.encode(&mut dst).unwrap();
+        assert_eq!(&dst[..], &[0x00, 0x04, 0x15, 0x00, 0x01, b'x']);
+        assert_eq!(a.encoded_size(), dst.len());
+
+        let mut props = Properties::new();
+        props.push(Property::ReasonString("why".to_string()));
+        let mut dst = BytesMut::new();
+        assert_eq!(
+            Auth::new(ReasonCode::Success, props).encode(&mut dst),
+            Err(Error::ProtocolError)
+        );
+
+        // And on the wire, a Success written in full without a method is
+        // still a Protocol Error: only the empty body is the shorthand.
+        assert_eq!(
+            Auth::decode(Bytes::from_static(&[0x00, 0x00])),
+            Err(Error::ProtocolError)
+        );
     }
 
     /// A well-formed body with no Authentication Method is a Protocol Error
@@ -226,19 +285,19 @@ mod tests {
         );
     }
 
-    // ---- no shorthand: every AUTH names a method (§3.15.2.2.2) ----
+    // ---- apart from the shorthand, every AUTH names a method (§3.15.2.2.2) ----
 
-    /// `Auth::default()` is a value, not a sendable packet.
+    /// `Auth::default()` is the shorthand, so it encodes, to nothing.
     #[test]
-    fn test_auth_default_does_not_encode() {
+    fn test_auth_default_is_the_shorthand() {
         let mut dst = BytesMut::new();
-        assert_eq!(Auth::default().encode(&mut dst), Err(Error::ProtocolError));
+        Auth::default().encode(&mut dst).unwrap();
+        assert!(dst.is_empty());
     }
 
     #[test]
     fn test_auth_without_method_does_not_encode() {
         for rc in [
-            ReasonCode::Success,
             ReasonCode::ContinueAuthentication,
             ReasonCode::ReAuthenticate,
         ] {
