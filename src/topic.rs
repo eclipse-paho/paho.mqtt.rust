@@ -486,11 +486,19 @@ impl TopicFilter {
     /// Creates a new topic filter from the string.
     /// This can fail if the filter is not correct, such as having a '#'
     /// wildcard in anyplace other than the last field, or if
+    ///
+    /// A shared subscription, `$share/{ShareName}/{filter}`, is held as its
+    /// `{filter}`, since that is what topics are matched against: the
+    /// server delivers to it the messages that filter matches.
     pub fn new<S: Into<String>>(filter: S) -> Result<Self> {
-        let filter = filter.into();
+        let mut filter = filter.into();
 
         if !is_topic_filter_valid(&filter) {
             return Err(Error::BadTopicFilter);
+        }
+        let inner = crate::topic_matcher::matching_part(&filter);
+        if inner.len() != filter.len() {
+            filter = inner.to_string();
         }
 
         // If the topic contains any wildcards.
@@ -507,8 +515,15 @@ impl TopicFilter {
     }
 
     /// Creates a new topic filter from the string without checking it.
+    ///
+    /// A shared subscription is held as its `{filter}`, as with
+    /// [`new`](Self::new).
     pub fn new_unchecked<S: Into<String>>(filter: S) -> Self {
-        let filter = filter.into();
+        let mut filter = filter.into();
+        let inner = crate::topic_matcher::matching_part(&filter);
+        if inner.len() != filter.len() {
+            filter = inner.to_string();
+        }
 
         if filter.ends_with('#') || filter.contains('+') {
             Self::Fields(filter.split('/').map(String::from).collect())
@@ -647,6 +662,20 @@ mod tests {
         assert!(filter.has_wildcards());
         assert_eq!(filter.num_fields(), 2);
         assert_eq!(format!("{}", filter), FILTER3);
+    }
+
+    /// A shared subscription filter matches as the filter after its share
+    /// name, which is what the server delivers to it.
+    #[test]
+    fn test_topic_filter_shared_subscription() {
+        let f = TopicFilter::new("$share/group/a/+").unwrap();
+        assert!(f.matches("a/x"));
+        assert!(!f.matches("$share/group/a/x"));
+        let f = TopicFilter::new("$share/group/a/b").unwrap();
+        assert!(!f.has_wildcards());
+        assert!(f.matches("a/b"));
+        assert!(TopicFilter::new_unchecked("$share/g/#").matches("a/b"));
+        assert!(TopicFilter::new("$share/group").is_err());
     }
 
     #[test]

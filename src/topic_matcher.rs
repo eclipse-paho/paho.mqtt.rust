@@ -32,8 +32,19 @@ use std::{collections::HashMap, str::Split};
 // Utility functions
 
 /// Checks if a filter matches a given topic.
+///
+/// A shared subscription, `$share/{ShareName}/{filter}`, matches as its
+/// `{filter}` does: the server delivers messages on topics that filter
+/// matches, and the share name only says which group of subscribers takes
+/// turns at them.
 pub fn topic_matches(filter: &str, topic: &str) -> bool {
-    topic_matches_iter(filter.split('/'), topic.split('/'))
+    topic_matches_iter(matching_part(filter).split('/'), topic.split('/'))
+}
+
+/// The part of `filter` that topics are matched against: all of it, or for
+/// a shared subscription, `$share/{ShareName}/{filter}`, the `{filter}`.
+pub(crate) fn matching_part(filter: &str) -> &str {
+    paho_mqtt_codec::topic::split_shared(filter).map_or(filter, |(_, f)| f)
 }
 
 /// Checks if a split filter matches a given split topic.
@@ -204,6 +215,12 @@ type NodeIterMut<'a, T> = Box<dyn Iterator<Item = (&'a str, &'a mut T)> + 'a>;
 /// Note, however that there might be an issue with overlapped subscriptions
 /// where callbacks are invoked multiple times for a message that matches
 /// more than one subscription.
+///
+/// A shared subscription, `$share/{ShareName}/{filter}`, is kept under its
+/// whole filter, so [`get`](Self::get) and [`remove`](Self::remove) take it
+/// as it was inserted and two groups on one filter are two entries; but it
+/// matches topics as its `{filter}` does, which is how the server delivers
+/// to it.
 ///
 /// When using MQTT v5, subscription identifiers would be more efficient
 /// and solve the problem of multiple overlapped callbacks. See:
@@ -422,9 +439,17 @@ enum Pending<'a, 'b, T> {
 impl<'a, 'b, T> MatchIter<'a, 'b, T> {
     fn new(node: &'a Node<T>, topic: &'b str) -> Self {
         let fields = topic.split('/');
-        Self {
-            remaining: vec![Pending::Search(node, fields, true)],
+        let mut remaining = vec![Pending::Search(node, fields.clone(), true)];
+        // A shared subscription is stored under its whole filter,
+        // `$share/{ShareName}/{filter}`, so that each group keeps its own
+        // entry, but matches as its `{filter}` does: below each share name
+        // the search starts over, at the topic's first field.
+        if let Some(share) = node.children.get("$share") {
+            for group in share.children.values() {
+                remaining.push(Pending::Search(group, fields.clone(), true));
+            }
         }
+        Self { remaining }
     }
 }
 
@@ -502,6 +527,47 @@ macro_rules! topic_matcher {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// A shared subscription matches as the filter after its share name,
+    /// and stays its own entry, under its own key.
+    #[test]
+    fn test_shared_subscriptions_match_their_filter() {
+        let tm: TopicMatcher<i32> = topic_matcher! {
+            "$share/g1/a/+" => 1,
+            "$share/g2/a/+" => 2,
+            "a/+" => 3,
+            "$share/g3/#" => 4
+        };
+        let mut hits: Vec<(&str, i32)> = tm.matches("a/x").map(|(k, v)| (k, *v)).collect();
+        hits.sort_by_key(|&(_, v)| v);
+        assert_eq!(
+            hits,
+            [
+                ("$share/g1/a/+", 1),
+                ("$share/g2/a/+", 2),
+                ("a/+", 3),
+                ("$share/g3/#", 4)
+            ]
+        );
+        let other: Vec<i32> = tm.matches("b/x/y").map(|(_, v)| *v).collect();
+        assert_eq!(other, [4]);
+
+        // Keys are the whole filters.
+        assert_eq!(tm.get("$share/g2/a/+"), Some(&2));
+        assert_eq!(tm.get("a/+"), Some(&3));
+
+        // The inner filter starts at the topic's first field, so a wildcard
+        // there does not match a `$` topic.
+        assert!(tm.matches("$SYS/x").next().is_none());
+
+        let mut tm = tm;
+        assert_eq!(tm.remove("$share/g1/a/+"), Some(1));
+        assert_eq!(tm.matches("a/x").count(), 3);
+
+        assert!(topic_matches("$share/g/a/+", "a/x"));
+        assert!(!topic_matches("$share/g/a/+", "$share/g/a/x"));
+        assert!(topic_matches("$share/g/#", "a/b/c"));
+    }
 
     #[test]
     fn test_basic_topic_matcher() {

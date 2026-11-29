@@ -127,7 +127,7 @@ pub use auth::Auth;
 pub use connect::{ConnAck, Connect, ConnectBuilder, Will};
 pub use disconnect::Disconnect;
 pub use error::{Error, Result};
-pub use packet::{DecodeOptions, MAX_PACKET_SIZE, Packet, PacketType, RawPacket};
+pub use packet::{DecodeOptions, MAX_PACKET_SIZE, Packet, PacketType, RawPacket, Sender};
 pub use properties::{
     Properties, PropertiesBuilder, Property, PropertyContext, PropertyId, PropertyType,
 };

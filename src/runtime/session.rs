@@ -52,9 +52,9 @@ use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, future::pending, select, select_biased, task::AtomicWaker};
 use log::{debug, warn};
 use paho_mqtt_codec::{
-    Auth, ConnAck, Disconnect, MqttVersion, Packet, Properties, Property, PropertyId, PubAck, QoS,
-    RawPacket, ReasonCode, RetainHandling as CodecRetainHandling, Subscribe, Subscription,
-    Unsubscribe,
+    Auth, ConnAck, Disconnect, MqttVersion, Packet, PacketType, Properties, Property, PropertyId,
+    PubAck, QoS, RawPacket, ReasonCode, RetainHandling as CodecRetainHandling, Sender, Subscribe,
+    Subscription, Unsubscribe,
 };
 
 use super::{
@@ -266,11 +266,48 @@ impl InboundGate {
 /// Reads bytes until at least one complete MQTT packet is available, then
 /// returns the decoded CONNACK. Returns an error if any other packet arrives
 /// first or if the connection closes.
+///
+/// `last_sent` is when the CONNECT went out; each AUTH sent in answer to a
+/// challenge moves it on, so that on return it is the client's last write
+/// of the handshake, where the keep-alive interval starts (MQTT-3.1.2-20).
+///
+/// On v5, a handshake that fails because of the server — a packet that
+/// will not decode, or one that breaks the protocol — is answered with a
+/// DISCONNECT saying why before the connection closes (§4.13), and one the
+/// [`AuthHandler`](crate::AuthHandler) abandons with 0x80 Unspecified error
+/// (§4.12: the client may close the connection at any point, and may send
+/// a DISCONNECT first). Best-effort, and bounded by [`CLOSE_CAP`].
 async fn recv_connack<B: Backend>(
     reader: &mut B::Reader,
     writer: &mut B::Writer,
     buf: &mut BytesMut,
     p: &ConnectParams,
+    last_sent: &mut Instant,
+) -> Result<ConnAck> {
+    let mut handler_failed = false;
+    let res = recv_connack_inner::<B>(reader, writer, buf, p, last_sent, &mut handler_failed).await;
+    if let Err(e) = &res
+        && p.ver.is_v5()
+        && let Some(rc) = if handler_failed {
+            Some(ReasonCode::UnspecifiedError)
+        } else {
+            disconnect_reason(e)
+        }
+    {
+        send_disconnect_bounded::<B>(writer, p.ver, rc).await;
+    }
+    res
+}
+
+/// The body of [`recv_connack`]. `handler_failed` is set when the error is
+/// the authentication handler's rather than the server's.
+async fn recv_connack_inner<B: Backend>(
+    reader: &mut B::Reader,
+    writer: &mut B::Writer,
+    buf: &mut BytesMut,
+    p: &ConnectParams,
+    last_sent: &mut Instant,
+    handler_failed: &mut bool,
 ) -> Result<ConnAck> {
     loop {
         if B::read_buf(reader, buf).await? == 0 {
@@ -278,16 +315,50 @@ async fn recv_connack<B: Backend>(
         }
         while let Some(raw) = RawPacket::decode_max(buf, p.max_packet_size())? {
             match Packet::from_raw(raw, p.ver)? {
-                Packet::ConnAck(ack) => return Ok(ack),
+                Packet::ConnAck(ack) => {
+                    if ack.reason_code.is_ok() {
+                        // The server must echo our method, and only ours
+                        // (MQTT-4.12.0-5, MQTT-4.12.0-6).
+                        check_auth_method(p, &ack.properties)?;
+                        // A clean start has nothing to resume, and the
+                        // server must say so (v5 MQTT-3.2.2-2, v3.1.1
+                        // MQTT-3.2.2-1); a client without session state
+                        // that is told otherwise must close the connection
+                        // (v5 MQTT-3.2.2-4).
+                        if p.clean_start && ack.session_present {
+                            return Err(Error::ProtocolViolation(
+                                "Session Present in answer to a clean start",
+                            ));
+                        }
+                    }
+                    return Ok(ack);
+                }
                 // Enhanced authentication: the broker challenges, the
                 // handler answers, and this repeats until a CONNACK
                 // arrives or either side gives up (§4.12).
                 Packet::Auth(auth) if auth.reason_code == ReasonCode::ContinueAuthentication => {
-                    let reply = auth_response(p, &auth.properties)?;
+                    check_auth_method(p, &auth.properties)?;
+                    let Some(handler) = &p.auth else {
+                        // `ConnectOptions::check` pairs a handler with every
+                        // method, so a method-less CONNECT is the case here,
+                        // and `check_auth_method` has refused it already.
+                        return Err(Error::ProtocolViolation(
+                            "broker requested authentication but none was configured",
+                        ));
+                    };
+                    let data = handler
+                        .respond(&crate::AuthChallenge {
+                            method: crate::auth::auth_method(&p.props).unwrap_or_default(),
+                            data: crate::auth::auth_data(&auth.properties),
+                            props: &auth.properties,
+                        })
+                        .inspect_err(|_| *handler_failed = true)?;
+                    let reply = auth_response(p, data);
                     let mut out = BytesMut::with_capacity(64);
                     Packet::Auth(reply).encode(&mut out, p.ver)?;
                     B::write_all(writer, &out).await?;
                     B::flush(writer).await?;
+                    *last_sent = Instant::now();
                 }
                 Packet::Auth(_) => {
                     return Err(Error::ProtocolViolation("unexpected AUTH reason code"));
@@ -298,33 +369,80 @@ async fn recv_connack<B: Backend>(
     }
 }
 
-/// Builds the client's answer to one authentication challenge.
+/// Checks the Authentication Method in an AUTH or a successful CONNACK
+/// against the CONNECT's: the same one if the CONNECT named one
+/// (MQTT-4.12.0-5), and none if it did not (MQTT-4.12.0-6; an AUTH then
+/// has no business arriving at all).
+fn check_auth_method(p: &ConnectParams, props: &Properties) -> Result<()> {
+    let ours = crate::auth::auth_method(&p.props);
+    let theirs = props.get_str(PropertyId::AuthenticationMethod);
+    match (ours, theirs) {
+        (Some(a), Some(b)) if a == b => Ok(()),
+        (None, None) => Ok(()),
+        (Some(_), _) => Err(Error::ProtocolViolation(
+            "the server's authentication method is not the one the CONNECT named",
+        )),
+        (None, Some(_)) => Err(Error::ProtocolViolation(
+            "the server named an authentication method the CONNECT did not",
+        )),
+    }
+}
+
+/// Builds the client's answer to one authentication challenge, carrying the
+/// handler's `data`.
 ///
 /// The method is taken from our own CONNECT properties rather than the
 /// broker's echo of it, and is always included: §3.15.2.2.2 requires every
 /// AUTH to name the method, and it must match the one from CONNECT.
-fn auth_response(p: &ConnectParams, challenge_props: &Properties) -> Result<Auth> {
-    let (Some(handler), Some(method)) = (&p.auth, crate::auth::auth_method(&p.props)) else {
-        // `ConnectOptions::check` rejects this combination before we get
-        // here; a broker that sends AUTH unasked reaches it.
-        return Err(Error::ProtocolViolation(
-            "broker requested authentication but none was configured",
-        ));
-    };
-
-    let data = handler.respond(&crate::AuthChallenge {
-        method,
-        data: crate::auth::auth_data(challenge_props),
-        props: challenge_props,
-    })?;
-
+fn auth_response(p: &ConnectParams, data: Vec<u8>) -> Auth {
     let mut props = Properties::new();
-    props.push(Property::AuthenticationMethod(method.into()));
+    if let Some(method) = crate::auth::auth_method(&p.props) {
+        props.push(Property::AuthenticationMethod(method.into()));
+    }
     if !data.is_empty() {
         props.push(Property::AuthenticationData(data.into()));
     }
+    Auth::new(ReasonCode::ContinueAuthentication, props)
+}
 
-    Ok(Auth::new(ReasonCode::ContinueAuthentication, props))
+/// Writes a DISCONNECT with `rc` on a connection that has no session, giving
+/// up after [`CLOSE_CAP`]: the connection is about to be closed whatever
+/// happens, and the write must not hold that up.
+async fn send_disconnect_bounded<B: Backend>(
+    writer: &mut B::Writer,
+    ver: MqttVersion,
+    rc: ReasonCode,
+) {
+    let mut out = BytesMut::with_capacity(8);
+    if Packet::Disconnect(Disconnect::with_properties(rc, None))
+        .encode(&mut out, ver)
+        .is_err()
+    {
+        return;
+    }
+    let send = async {
+        let _ = B::write_all(writer, &out).await;
+        let _ = B::flush(writer).await;
+    };
+    let mut cap = B::Sleep::new(CLOSE_CAP);
+    select! {
+        _ = pin!(send.fuse()) => {}
+        _ = cap => {}
+    }
+}
+
+const SUBACK_COUNT: &str = "a SUBACK with a reason code count unlike the SUBSCRIBE's filters";
+const UNSUBACK_COUNT: &str =
+    "an UNSUBACK with a reason code count unlike the UNSUBSCRIBE's filters";
+
+/// The number of topic filters in a SUBSCRIBE or UNSUBSCRIBE, which its
+/// acknowledgement must answer one by one.
+fn filter_count(packet: &Packet) -> usize {
+    match packet {
+        Packet::Subscribe(s) => s.subscriptions.len(),
+        Packet::Unsubscribe(u) => u.topic_filters.len(),
+        _ => 0,
+    }
 }
 
 /// What woke the session loop.
@@ -355,14 +473,28 @@ enum LoopEvent {
 /// Only faults we attribute to the peer are reported: a packet that would
 /// not decode or broke a rule ([`Error::Protocol`], carrying the codec's own
 /// classification) and a violation we detected ourselves
-/// ([`Error::ReasonCode`]). An I/O failure, a keep-alive timeout, or a closed
-/// socket leave nothing to send to.
+/// ([`Error::ReasonCode`], [`Error::ProtocolViolation`]). An I/O failure, a
+/// keep-alive timeout, or a closed socket leave nothing to send to.
+///
+/// The code is always one a client may put in a DISCONNECT. A fault whose
+/// own code cannot go there — `UnsupportedProtocolVersion`, a CONNACK
+/// code, from a CONNECT the server should never have sent — is reported as
+/// the Protocol Error it is; otherwise the DISCONNECT would not encode and
+/// nothing would be sent at all.
 fn disconnect_reason(err: &Error) -> Option<ReasonCode> {
-    match err {
-        Error::Protocol(e) => Some(e.reason_code()),
-        Error::ReasonCode(rc, _) => Some(*rc),
-        _ => None,
-    }
+    let rc = match err {
+        Error::Protocol(e) => e.reason_code(),
+        Error::ReasonCode(rc, _) => *rc,
+        Error::ProtocolViolation(_) => ReasonCode::ProtocolError,
+        _ => return None,
+    };
+    Some(
+        if rc.is_allowed_from(PacketType::Disconnect, Sender::Client) {
+            rc
+        } else {
+            ReasonCode::ProtocolError
+        },
+    )
 }
 
 /// Whether the server resumed the session we asked it to.
@@ -412,15 +544,44 @@ fn load_persisted(
     ver: MqttVersion,
 ) -> Restored {
     let mut restored = Restored::default();
+    let mut unordered = Vec::new();
     for entry in entries {
         let key = entry.key.clone();
         match restore_entry(state, entry, ver) {
-            Ok(Restore::Outbound) => restored.outbound += 1,
-            Ok(Restore::Inbound) => restored.inbound += 1,
+            Ok((Restore::Outbound, order)) => {
+                restored.outbound += 1;
+                if order.is_none()
+                    && let Some((_, id)) = parse_persist_key(&key)
+                {
+                    unordered.push(id);
+                }
+            }
+            Ok((Restore::Inbound, _)) => restored.inbound += 1,
             Err(why) => {
                 warn!("Skipped persisted entry {key:?} while restoring the session: {why}");
                 restored.skipped += 1;
             }
+        }
+    }
+
+    // The stored order goes on: new messages are numbered after the last
+    // restored one, so that the next restart puts them after it too.
+    // Entries an earlier version wrote carry no order; they follow the
+    // rest, by packet identifier, which is the best guess left.
+    let last = state
+        .inflight
+        .values()
+        .map(|r| r.seq)
+        .filter(|&s| s != u64::MAX)
+        .max();
+    if let Some(last) = last {
+        state.next_seq = state.next_seq.max(last + 1);
+    }
+    unordered.sort_unstable();
+    for id in unordered {
+        let seq = state.take_seq();
+        if let Some(rec) = state.inflight.get_mut(&id) {
+            rec.seq = seq;
         }
     }
 
@@ -509,7 +670,7 @@ fn restore_entry(
     state: &mut SessionState,
     entry: StoredEntry,
     ver: MqttVersion,
-) -> std::result::Result<Restore, String> {
+) -> std::result::Result<(Restore, Option<u64>), String> {
     let (kind, key_id) = parse_persist_key(&entry.key)
         .ok_or("the key is not one this client writes (`s<id>` or `r<id>`)")?;
 
@@ -525,6 +686,11 @@ fn restore_entry(
     };
     let pkt =
         Packet::from_raw(raw, ver).map_err(|e| format!("it is not a valid {ver} packet ({e})"))?;
+    // Outbound entries are placed in the re-send order by
+    // [`load_persisted`] once all are read; until then one with no stored
+    // order goes last.
+    let order = read_order_trailer(&buf);
+    let seq = order.unwrap_or(u64::MAX);
 
     let check_id = |id: Option<u16>| match id {
         Some(id) if id == key_id => Ok(id),
@@ -546,30 +712,32 @@ fn restore_entry(
             }
             pub_pkt.properties.remove(PropertyId::TopicAlias);
             state.next_id = state.next_id.max(id);
-            state.insert(
+            state.insert_at(
                 id,
                 Completer::orphan(),
                 PublishPhase::AwaitingAck(Box::new(pub_pkt)),
                 false,
+                seq,
             );
-            Ok(Restore::Outbound)
+            Ok((Restore::Outbound, order))
         }
         (b's', Packet::PubRel(rel)) => {
             let id = check_id(Some(rel.packet_id))?;
             state.next_id = state.next_id.max(id);
-            state.insert(
+            state.insert_at(
                 id,
                 Completer::orphan(),
                 PublishPhase::AwaitingPubComp,
                 false,
+                seq,
             );
-            Ok(Restore::Outbound)
+            Ok((Restore::Outbound, order))
         }
         (b'r', Packet::Publish(pub_pkt)) => {
             let id = check_id(pub_pkt.packet_id)?;
             state.next_id = state.next_id.max(id);
             state.pending_pub2_in.insert(id, Message::from(pub_pkt));
-            Ok(Restore::Inbound)
+            Ok((Restore::Inbound, None))
         }
         (b's', pkt) => Err(format!(
             "an outbound entry holds a {}, not a PUBLISH or PUBREL",
@@ -580,6 +748,26 @@ fn restore_entry(
             format!("{:?}", pkt.packet_type()).to_uppercase()
         )),
     }
+}
+
+/// The bytes stored after an outbound message's packet: its place in the
+/// re-send order, as a big-endian `u64`.
+///
+/// MQTT-4.6.0-1 has PUBLISHes re-sent in the order they were first sent,
+/// and MQTT-4.6.0-4 PUBRELs in the order their PUBRECs came. In memory
+/// that is [`InflightPublish::seq`]; a store lists its keys in whatever
+/// order it likes (a directory, a hash map), so the order has to be stored
+/// too. It goes after the packet, where a reader that decodes one packet
+/// and stops — every earlier version of this client — never looks.
+fn order_trailer(order: u64) -> [u8; 8] {
+    order.to_be_bytes()
+}
+
+/// Reads [`order_trailer`] back from what follows the packet in a stored
+/// entry: `None` when there is nothing there, as in an entry written by an
+/// earlier version.
+fn read_order_trailer(rest: &[u8]) -> Option<u64> {
+    rest.try_into().ok().map(u64::from_be_bytes)
 }
 
 /// Splits a persistence key into its kind (`b's'` or `b'r'`) and packet
@@ -771,8 +959,24 @@ impl OutboundAliases {
 
 impl SessionState {
     /// Records `record` under `id`, stamped with the next sequence number.
+    /// The session itself always knows the number to use; see
+    /// [`insert_at`](Self::insert_at).
+    #[cfg(test)]
     fn insert(&mut self, id: u16, tx: Completer<PublishResponse>, phase: PublishPhase, sent: bool) {
         let seq = self.take_seq();
+        self.insert_at(id, tx, phase, sent, seq);
+    }
+
+    /// Records a message under `id` at re-send order `seq`: the number it
+    /// was persisted with, or one read back from the store.
+    fn insert_at(
+        &mut self,
+        id: u16,
+        tx: Completer<PublishResponse>,
+        phase: PublishPhase,
+        sent: bool,
+        seq: u64,
+    ) {
         let rec = InflightPublish {
             tx,
             phase,
@@ -1009,6 +1213,19 @@ struct Negotiated {
     keep_alive: Duration,
     limits: SessionLimits,
     expiry: SessionExpiry,
+    /// When the handshake last wrote (the CONNECT, or the last AUTH) and
+    /// when its CONNACK arrived: the keep-alive runs from these, not from
+    /// when the session is built, which can be much later.
+    handshake: Handshake,
+}
+
+/// The times of the CONNECT exchange that the keep-alive counts from.
+#[derive(Debug, Clone, Copy)]
+struct Handshake {
+    /// The client's last write of the handshake.
+    sent: Instant,
+    /// The CONNACK's arrival.
+    recv: Instant,
 }
 
 /// The keep-alive state of one connection (v3.1.1 §3.1.2.10, v5
@@ -1048,13 +1265,16 @@ enum KeepAliveDue {
 }
 
 impl KeepAlive {
-    /// A connection that, as far as keep-alive is concerned, has just
-    /// exchanged CONNECT and CONNACK at `now`.
-    fn new(period: Duration, now: Instant) -> Self {
+    /// A connection whose handshake last wrote at `sent` and received its
+    /// CONNACK at `recv`. The interval runs from those, not from when the
+    /// session starts (MQTT-3.1.2-20): what the event loop does between the
+    /// CONNACK and the session — clearing the store for a clean start,
+    /// handing the `Connected` event to a full stream — sends nothing.
+    fn new(period: Duration, sent: Instant, recv: Instant) -> Self {
         Self {
             period,
-            last_sent: now,
-            last_recv: now,
+            last_sent: sent,
+            last_recv: recv,
             ping_sent: None,
         }
     }
@@ -1245,6 +1465,7 @@ impl<B: Backend> Session<B> {
             keep_alive,
             limits,
             expiry,
+            handshake,
         } = negotiated;
         let Delivery {
             event_tx,
@@ -1279,7 +1500,8 @@ impl<B: Backend> Session<B> {
             server_disconnect: false,
             pending_ack: None,
             stalled_since: None,
-            ka: (!keep_alive.is_zero()).then(|| KeepAlive::new(keep_alive, Instant::now())),
+            ka: (!keep_alive.is_zero())
+                .then(|| KeepAlive::new(keep_alive, handshake.sent, handshake.recv)),
             persist,
             pending_puts: VecDeque::new(),
             limits,
@@ -1645,33 +1867,37 @@ impl<B: Backend> Session<B> {
     }
 
     /// Persists the frame just queued (see [`Outbox::last_frame`]) under the
-    /// key for `kind` and `id`. Nothing queued is written before the handler
+    /// key for an outbound message, `id`, followed by its re-send `order`
+    /// (see [`order_trailer`]). Nothing queued is written before the handler
     /// returns, so the frame is stored before it is sent.
-    fn persist_last_frame(&mut self, kind: u8, id: u16) {
+    fn persist_last_frame(&mut self, id: u16, order: u64) {
         if !self.persist.is_some() {
             return;
         }
         let gate_at = self.out.last_frame_start();
+        let trailer = order_trailer(order);
         match &mut self.persist {
             // The worker needs data of its own: the header is copied out
             // of the encode buffer, which the outbox goes on using, and a
             // large payload is a `Bytes` clone, which copies nothing.
             Persist::Worker(w) => {
-                let key = PersistKey::new(kind, id);
-                let seq = w.put(key.as_str().to_string(), self.out.last_frame_owned());
+                let key = PersistKey::new(b's', id);
+                let mut parts = self.out.last_frame_owned();
+                parts.push(Bytes::copy_from_slice(&trailer));
+                let seq = w.put(key.as_str().to_string(), parts);
                 self.hold_until_stored(seq, gate_at);
             }
             _ => {
                 let [hdr, payload] = self.out.last_frame();
                 let parts: &[&[u8]] = if payload.is_empty() {
-                    &[hdr]
+                    &[hdr, &trailer]
                 } else {
-                    &[hdr, payload]
+                    &[hdr, payload, &trailer]
                 };
                 // Borrowed from the outbox, so it cannot go through
                 // `persist_put`, which takes `&mut self`.
                 if let Persist::Inline(store) = &self.persist {
-                    let key = PersistKey::new(kind, id);
+                    let key = PersistKey::new(b's', id);
                     let _ = persist::call(store, |s| s.put(key.as_str(), parts.to_vec()));
                 }
             }
@@ -1679,18 +1905,19 @@ impl<B: Backend> Session<B> {
     }
 
     /// Persists `pub_pkt`, which differs from the frame just queued for
-    /// it, as the outbound entry for `id`. The frame is held back until the
+    /// it, as the outbound entry for `id`, with its re-send `order`. The frame is held back until the
     /// store has it, as [`persist_last_frame`](Self::persist_last_frame)
     /// holds it.
-    fn persist_publish(&mut self, id: u16, packet: &Packet) {
+    fn persist_publish(&mut self, id: u16, packet: &Packet, order: u64) {
         if !self.persist.is_some() {
             return;
         }
         let gate_at = self.out.last_frame_start();
         let mut hdr = BytesMut::new();
+        let trailer = order_trailer(order);
         match packet.encode_split(&mut hdr, self.ver) {
-            Ok(Some(payload)) => self.persist_put(b's', id, &[&hdr, &payload], gate_at),
-            Ok(None) => self.persist_put(b's', id, &[&hdr], gate_at),
+            Ok(Some(payload)) => self.persist_put(b's', id, &[&hdr, &payload, &trailer], gate_at),
+            Ok(None) => self.persist_put(b's', id, &[&hdr, &trailer], gate_at),
             Err(e) => warn!("Could not persist outbound message {id}: {e}"),
         }
     }
@@ -1987,8 +2214,13 @@ impl<B: Backend> Session<B> {
         // `KeepAlive`); when the timer fires, the real deadline is worked
         // out from those and the timer re-armed for it if it has not come.
         // So it fires about once an interval, however busy the connection.
+        // The first wait is what is left of the interval since the
+        // handshake, which may already be nothing.
         let mut ka_sleep = match &self.ka {
-            Some(ka) => B::Sleep::new(ka.period),
+            Some(ka) => B::Sleep::new(match ka.due(Instant::now()) {
+                KeepAliveDue::Wait(d) => d,
+                _ => Duration::ZERO,
+            }),
             None => B::Sleep::never(),
         };
 
@@ -2483,6 +2715,16 @@ impl<B: Backend> Session<B> {
 
     /// Handles one inbound packet from the broker. Any reply is queued.
     fn handle_packet(&mut self, packet: Packet) -> Result<()> {
+        // A packet only a client sends (CONNECT, SUBSCRIBE, UNSUBSCRIBE,
+        // PINGREQ), or a DISCONNECT on v3, which only a client sends there,
+        // is the server breaking the protocol (v5 §4.13, v3.1.1
+        // MQTT-4.8.0-1).
+        if !packet.packet_type().is_sent_by(Sender::Server, self.ver) {
+            return Err(Error::ProtocolViolation(
+                "the server sent a packet only a client may send",
+            ));
+        }
+        self.check_problem_info(&packet)?;
         match packet {
             // ---- Publish acknowledgements ----
             // A publish is one operation with one outcome: an error reason
@@ -2490,6 +2732,7 @@ impl<B: Backend> Session<B> {
             // `connect()`. The persisted copy is removed either way — the
             // broker has answered, so there is nothing left to retry.
             Packet::PubAck(ack) => {
+                self.check_publish_ack(PacketType::PubAck, ack.packet_id)?;
                 if let Some(rec) = self.state.remove(ack.packet_id) {
                     self.persist_remove(b's', ack.packet_id);
                     rec.tx
@@ -2500,6 +2743,7 @@ impl<B: Backend> Session<B> {
 
             // ---- QoS 2 outbound: PUBREC → send PUBREL ----
             Packet::PubRec(rec) => {
+                self.check_publish_ack(PacketType::PubRec, rec.packet_id)?;
                 if rec.reason_code.is_err() {
                     if let Some(inflight) = self.state.remove(rec.packet_id) {
                         self.persist_remove(b's', rec.packet_id);
@@ -2516,10 +2760,16 @@ impl<B: Backend> Session<B> {
                 // is what a resumed session must re-send (§4.4). Replacing
                 // the persisted PUBLISH with the PUBREL keeps the store in
                 // step, so a crash now cannot resurrect the message.
+                //
+                // PUBRELs are re-sent in the order their PUBRECs came
+                // (MQTT-4.6.0-4), not that of the original PUBLISHes, so
+                // the message takes its place in the order from here.
+                let order = self.state.take_seq();
                 if let Some(inflight) = self.state.mark_sent(rec.packet_id) {
                     inflight.phase = PublishPhase::AwaitingPubComp;
+                    inflight.seq = order;
                     self.queue_reply(&Packet::PubRel(PubAck::new(rec.packet_id)))?;
-                    self.persist_last_frame(b's', rec.packet_id);
+                    self.persist_last_frame(rec.packet_id, order);
                 } else {
                     // Not one of ours. The server still gets its PUBREL, to
                     // finish its side — in v5 saying the identifier is not
@@ -2537,6 +2787,7 @@ impl<B: Backend> Session<B> {
 
             // ---- QoS 2 outbound: PUBCOMP → resolve token ----
             Packet::PubComp(comp) => {
+                self.check_publish_ack(PacketType::PubComp, comp.packet_id)?;
                 if let Some(rec) = self.state.remove(comp.packet_id) {
                     self.persist_remove(b's', comp.packet_id);
                     rec.tx
@@ -2550,9 +2801,15 @@ impl<B: Backend> Session<B> {
             // outcome. `subscribe_many()` may succeed partially, so it always
             // resolves `Ok` and the caller inspects the per-filter codes.
             Packet::SubAck(ack) => {
-                if let Some(PendingAck { tx, single, .. }) =
-                    self.state.pending_sub.remove(&ack.packet_id)
+                if let Some(PendingAck {
+                    tx, single, packet, ..
+                }) = self.state.pending_sub.remove(&ack.packet_id)
                 {
+                    // One code per filter (MQTT-3.9.3-1).
+                    if ack.reason_codes.len() != filter_count(&packet) {
+                        tx.complete(Err(Error::ProtocolViolation(SUBACK_COUNT)));
+                        return Err(Error::ProtocolViolation(SUBACK_COUNT));
+                    }
                     let rsp = SubscribeResponse::new(ack.reason_codes, ack.properties);
                     tx.complete(single_outcome(
                         single,
@@ -2567,9 +2824,16 @@ impl<B: Backend> Session<B> {
 
             // ---- Unsubscription acknowledgement ----
             Packet::UnsubAck(ack) => {
-                if let Some(PendingAck { tx, single, .. }) =
-                    self.state.pending_unsub.remove(&ack.packet_id)
+                if let Some(PendingAck {
+                    tx, single, packet, ..
+                }) = self.state.pending_unsub.remove(&ack.packet_id)
                 {
+                    // One code per filter in v5 (MQTT-3.11.3-1); a v3
+                    // UNSUBACK carries none.
+                    if self.ver.is_v5() && ack.reason_codes.len() != filter_count(&packet) {
+                        tx.complete(Err(Error::ProtocolViolation(UNSUBACK_COUNT)));
+                        return Err(Error::ProtocolViolation(UNSUBACK_COUNT));
+                    }
                     let rsp = UnsubscribeResponse::new(ack.reason_codes, ack.properties);
                     tx.complete(single_outcome(
                         single,
@@ -2584,6 +2848,7 @@ impl<B: Backend> Session<B> {
 
             // ---- Inbound application message ----
             Packet::Publish(mut pub_pkt) => {
+                self.check_receive_max(&pub_pkt)?;
                 self.resolve_topic_alias(&mut pub_pkt)?;
                 match pub_pkt.qos {
                     QoS::QoS0 => {
@@ -2675,6 +2940,15 @@ impl<B: Backend> Session<B> {
             // matched by one or the other, never both. Auto-reconnect
             // still runs, once the session loop unwinds.
             Packet::Disconnect(disc) => {
+                // 0x04 Disconnect with Will Message is a client's code.
+                if !disc
+                    .reason_code
+                    .is_allowed_from(PacketType::Disconnect, Sender::Server)
+                {
+                    return Err(Error::ProtocolViolation(
+                        "the server sent a DISCONNECT reason code only a client may send",
+                    ));
+                }
                 // Messages received before the DISCONNECT are delivered
                 // before it.
                 let flushed = self.flush_held();
@@ -2696,9 +2970,97 @@ impl<B: Backend> Session<B> {
                 return Err(Error::Disconnected);
             }
 
-            _ => {} // ignore unexpected packets
+            // A server sends one CONNACK, in answer to the CONNECT.
+            Packet::ConnAck(_) => {
+                return Err(Error::ProtocolViolation("a second CONNACK"));
+            }
+
+            // Refused above: only a client sends these.
+            Packet::Connect(_)
+            | Packet::Subscribe(_)
+            | Packet::Unsubscribe(_)
+            | Packet::PingReq => unreachable!("checked against the sender above"),
         }
         Ok(())
+    }
+
+    /// With Request Problem Information 0 in our CONNECT, the server may put
+    /// a Reason String or User Property only on a PUBLISH, CONNACK or
+    /// DISCONNECT; anywhere else it is a Protocol Error (MQTT-3.1.2-29).
+    fn check_problem_info(&self, packet: &Packet) -> Result<()> {
+        if self.limits.problem_info {
+            return Ok(());
+        }
+        let props = match packet {
+            Packet::PubAck(a) | Packet::PubRec(a) | Packet::PubRel(a) | Packet::PubComp(a) => {
+                &a.properties
+            }
+            Packet::SubAck(a) => &a.properties,
+            Packet::UnsubAck(a) => &a.properties,
+            Packet::Auth(a) => &a.properties,
+            _ => return Ok(()),
+        };
+        if props.contains(PropertyId::ReasonString) || props.contains(PropertyId::UserProperty) {
+            return Err(Error::ProtocolViolation(
+                "problem information the CONNECT asked the server not to send",
+            ));
+        }
+        Ok(())
+    }
+
+    /// How many inbound QoS 1/2 messages have not had their PUBACK or
+    /// PUBCOMP: those held for delivery, the one whose acknowledgement
+    /// waits on a full stream, and the QoS 2 ones awaiting their PUBREL.
+    fn inbound_unacked(&self) -> usize {
+        self.held.len() - self.held_qos0.0
+            + usize::from(self.pending_ack.is_some())
+            + self.state.pending_pub2_in.len()
+    }
+
+    /// A server may have no more than our Receive Maximum of QoS 1/2
+    /// PUBLISHes unacknowledged; one more is a DISCONNECT 0x93 (§3.3.4).
+    /// A QoS 2 message sent again under an identifier already awaiting its
+    /// PUBREL is the same message, and adds nothing.
+    fn check_receive_max(&self, p: &paho_mqtt_codec::Publish) -> Result<()> {
+        let new = match (p.qos, p.packet_id) {
+            (QoS::QoS0, _) => false,
+            (QoS::QoS2, Some(id)) => !self.state.pending_pub2_in.contains_key(&id),
+            _ => true,
+        };
+        if new && self.inbound_unacked() >= usize::from(self.limits.receive_max) {
+            return Err(Error::ReasonCode(
+                ReasonCode::ReceiveMaximumExceeded,
+                Properties::new(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks a PUBACK, PUBREC or PUBCOMP against the message it answers:
+    /// a PUBACK answers only QoS 1, a PUBREC only QoS 2, and a PUBCOMP only
+    /// a QoS 2 message whose PUBREC has come (§4.3). An acknowledgement for
+    /// an identifier with no message is left to the handler, which ignores
+    /// it, as one for a message already completed would be.
+    fn check_publish_ack(&self, ty: PacketType, id: u16) -> Result<()> {
+        let Some(rec) = self.state.inflight.get(&id) else {
+            return Ok(());
+        };
+        let ok = match (&rec.phase, ty) {
+            (PublishPhase::AwaitingAck(p), PacketType::PubAck) => p.qos == QoS::QoS1,
+            (PublishPhase::AwaitingAck(p), PacketType::PubRec) => p.qos == QoS::QoS2,
+            // A repeated PUBREC is answered with the PUBREL again.
+            (PublishPhase::AwaitingPubComp, PacketType::PubRec | PacketType::PubComp) => true,
+            _ => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::ProtocolViolation(match ty {
+                PacketType::PubAck => "a PUBACK for a message that is not QoS 1",
+                PacketType::PubRec => "a PUBREC for a message that is not QoS 2",
+                _ => "a PUBCOMP for a message with no PUBREC",
+            }))
+        }
     }
 
     /// Hands an event to the public layer.
@@ -2847,14 +3209,18 @@ impl<B: Backend> Session<B> {
                 // A QoS 1/2 PUBLISH is kept for re-sending, in memory and in
                 // the store (for after a crash): exactly as queued, or, if
                 // it used an alias, with the topic name in its place.
+                //
+                // The re-send order goes into the store with it, so that it
+                // outlives the program (MQTT-4.6.0-1).
+                let order = self.state.take_seq();
                 if let Some(pid) = id {
                     match aliased {
-                        None => self.persist_last_frame(b's', pid),
+                        None => self.persist_last_frame(pid, order),
                         Some((_, name)) => {
                             pub_pkt.topic = name;
                             pub_pkt.properties.remove(PropertyId::TopicAlias);
                             let packet = Packet::Publish(pub_pkt);
-                            self.persist_publish(pid, &packet);
+                            self.persist_publish(pid, &packet, order);
                             let Packet::Publish(p) = packet else {
                                 unreachable!()
                             };
@@ -2870,11 +3236,12 @@ impl<B: Backend> Session<B> {
                     // as sent: if the session ends before the bytes leave,
                     // re-sending it is what a resumed session does anyway.
                     Some(id) => {
-                        self.state.insert(
+                        self.state.insert_at(
                             id,
                             tx,
                             PublishPhase::AwaitingAck(Box::new(pub_pkt)),
                             true,
+                            order,
                         );
                     }
                 }
@@ -3176,6 +3543,8 @@ struct Connected<B: Backend> {
     read_buf: BytesMut,
     /// The persistence entries to restore, from [`read_store`].
     stored: Vec<StoredEntry>,
+    /// When the handshake last wrote and when the CONNACK came.
+    handshake: Handshake,
 }
 
 /// What a connect does with the persistence store once it has opened it.
@@ -3268,10 +3637,15 @@ async fn do_connect<B: Backend>(
     Packet::Connect(Box::new(connect_pkt)).encode(&mut buf, p.ver)?;
     B::write_all(&mut writer, &buf).await?;
     B::flush(&mut writer).await?;
+    let mut sent = Instant::now();
 
     // ---- Wait for CONNACK ----
     let mut read_buf = BytesMut::with_capacity(READ_BUF_CAPACITY);
-    let connack = recv_connack::<B>(&mut reader, &mut writer, &mut read_buf, p).await?;
+    let connack = recv_connack::<B>(&mut reader, &mut writer, &mut read_buf, p, &mut sent).await?;
+    let handshake = Handshake {
+        sent,
+        recv: Instant::now(),
+    };
 
     Ok(Connected {
         reader,
@@ -3279,6 +3653,7 @@ async fn do_connect<B: Backend>(
         connack,
         read_buf,
         stored,
+        handshake,
     })
 }
 
@@ -3864,6 +4239,7 @@ pub(crate) async fn run_event_loop<B: Backend>(
                 connack,
                 read_buf,
                 stored,
+                handshake,
             } = match attempt {
                 Attempt::Aborted(tx) => {
                     finish_disconnect::<B>(&conn_state, &event_tx, &mut sinks, tx).await;
@@ -3956,6 +4332,7 @@ pub(crate) async fn run_event_loop<B: Backend>(
                     keep_alive,
                     limits,
                     expiry,
+                    handshake,
                 },
                 Delivery {
                     event_tx: event_tx.clone(),
@@ -4288,6 +4665,8 @@ mod tests {
             topic_alias_max: 0,
             server_max_qos: QoS::QoS2,
             retain_available: true,
+            receive_max: u16::MAX,
+            problem_info: true,
         }
     }
 
@@ -4315,6 +4694,31 @@ mod tests {
         flush_needed: bool,
         msg_cap: usize,
     ) -> Harness {
+        let now = Instant::now();
+        let handshake = Handshake {
+            sent: now,
+            recv: now,
+        };
+        harness_from(
+            read_buf,
+            keep_alive,
+            state,
+            flush_needed,
+            msg_cap,
+            handshake,
+        )
+    }
+
+    /// [`harness_with`] for a session whose handshake happened at the times
+    /// in `handshake`.
+    fn harness_from(
+        read_buf: BytesMut,
+        keep_alive: Duration,
+        state: SessionState,
+        flush_needed: bool,
+        msg_cap: usize,
+        handshake: Handshake,
+    ) -> Harness {
         let (event_tx, event_rx) = async_channel::unbounded();
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let wire = MockWriter::default();
@@ -4340,6 +4744,7 @@ mod tests {
                     &params(MqttVersion::V3_1_1, false),
                     &ConnAck::new(true, ReasonCode::Success),
                 ),
+                handshake,
             },
             Delivery {
                 event_tx,
@@ -4876,6 +5281,83 @@ mod tests {
         assert_eq!(state.next_id, 7, "only restored identifiers count");
     }
 
+    fn stored(key: &str, mut bytes: Vec<u8>, order: Option<u64>) -> StoredEntry {
+        if let Some(order) = order {
+            bytes.extend_from_slice(&order_trailer(order));
+        }
+        StoredEntry {
+            key: key.into(),
+            data: Some(Ok(bytes)),
+        }
+    }
+
+    /// Restored messages are re-sent in the order stored with them, however
+    /// the store lists its keys: a PUBLISH in the order it was first sent
+    /// (MQTT-4.6.0-1), a PUBREL in the order its PUBREC came (MQTT-4.6.0-4).
+    /// Entries an earlier version wrote, with no order, follow by packet
+    /// identifier, and new messages are numbered after all of them.
+    #[test]
+    fn test_restore_keeps_the_stored_order() {
+        let body = Bytes::from_static(b"x");
+        let entries = vec![
+            stored("s1", wire_publish("t", QoS::QoS1, Some(1), &body), Some(30)),
+            stored("s9", wire_packet(Packet::PubRel(PubAck::new(9))), Some(10)),
+            stored("s4", wire_publish("t", QoS::QoS2, Some(4), &body), None),
+            stored("s7", wire_publish("t", QoS::QoS1, Some(7), &body), Some(20)),
+            stored("s2", wire_publish("t", QoS::QoS1, Some(2), &body), None),
+        ];
+        let mut state = SessionState::default();
+        let restored = load_persisted(&mut state, entries, MqttVersion::V5);
+        assert_eq!(restored.outbound, 5);
+        assert_eq!(
+            state.resend_order(),
+            [9, 7, 1, 2, 4].map(Resend::Publish),
+            "stored order first, then the unordered by identifier"
+        );
+        assert!(state.next_seq > 30);
+        let after = state.take_seq();
+        assert!(state.inflight.values().all(|r| r.seq < after));
+    }
+
+    /// On resume, PUBRELs go out in the order their PUBRECs came, not that
+    /// of the PUBLISHes they followed (MQTT-4.6.0-4), and the store says
+    /// the same, for after a restart.
+    #[test]
+    fn test_pubrel_order_follows_the_pubrecs() {
+        let store: Store = Arc::new(Mutex::new(Box::new(crate::MemPersistence::new())));
+        let mut h = session_with_buffered(BytesMut::new());
+        h.session.persist = Persist::Inline(store.clone());
+        let s = &mut h.session;
+        let mut toks = Vec::new();
+        for t in ["a", "b", "c"] {
+            let (tok, cmd) = publish_cmd(t, QoS::QoS2, Bytes::from_static(b"x"));
+            s.handle_command(cmd).unwrap();
+            toks.push(tok);
+        }
+        let mut ids: Vec<u16> = s.state.inflight.keys().copied().collect();
+        ids.sort();
+        let [a, b, c] = ids[..] else {
+            panic!("three in flight")
+        };
+        assert_eq!(s.state.resend_order(), [a, b, c].map(Resend::Publish));
+
+        // PUBRECs for c, then a: c's PUBREL goes before a's, and both after
+        // b, still awaiting its PUBREC.
+        s.handle_packet(Packet::PubRec(PubAck::new(c))).unwrap();
+        s.handle_packet(Packet::PubRec(PubAck::new(a))).unwrap();
+        assert_eq!(s.state.resend_order(), [b, c, a].map(Resend::Publish));
+
+        // A restart reads the same order back from the store.
+        let entries = persist::call(&store, read_store).unwrap();
+        let mut state = SessionState::default();
+        load_persisted(&mut state, entries, MqttVersion::V5);
+        assert_eq!(state.resend_order(), [b, c, a].map(Resend::Publish));
+        assert!(matches!(
+            state.inflight[&c].phase,
+            PublishPhase::AwaitingPubComp
+        ));
+    }
+
     /// A store that cannot be listed is an error, not an empty store, while
     /// one that cannot give up its entries costs only those entries.
     #[test]
@@ -4967,6 +5449,299 @@ mod tests {
         assert_eq!(state.sent_count(), 0);
     }
 
+    /// A session whose one outbound message, packet ID 1, is at `phase`.
+    fn session_with_inflight(phase: PublishPhase) -> (Harness, Token<PublishResponse>) {
+        let mut state = SessionState::default();
+        let (tok, tx) = Token::new();
+        state.insert(1, tx, phase, true);
+        (harness(BytesMut::new(), Duration::ZERO, state), tok)
+    }
+
+    fn awaiting_ack(qos: QoS) -> PublishPhase {
+        PublishPhase::AwaitingAck(Box::new(
+            paho_mqtt_codec::Publish::builder()
+                .topic("t")
+                .qos_with_id(qos, 1)
+                .finalize(),
+        ))
+    }
+
+    fn is_violation(res: Result<()>) -> bool {
+        matches!(&res, Err(e @ Error::ProtocolViolation(_))
+            if disconnect_reason(e) == Some(ReasonCode::ProtocolError))
+    }
+
+    /// An acknowledgement must fit the message's QoS and where its exchange
+    /// has got to (§4.3): a PUBACK answers QoS 1, a PUBREC QoS 2, and a
+    /// PUBCOMP only a QoS 2 message whose PUBREC has come. Anything else is
+    /// the server breaking the protocol, and leaves the message in flight.
+    #[test]
+    fn test_acks_are_checked_against_qos_and_phase() {
+        let cases = [
+            (awaiting_ack(QoS::QoS2), Packet::PubAck(PubAck::new(1))),
+            (awaiting_ack(QoS::QoS1), Packet::PubRec(PubAck::new(1))),
+            (awaiting_ack(QoS::QoS1), Packet::PubComp(PubAck::new(1))),
+            (awaiting_ack(QoS::QoS2), Packet::PubComp(PubAck::new(1))),
+            (
+                PublishPhase::AwaitingPubComp,
+                Packet::PubAck(PubAck::new(1)),
+            ),
+        ];
+        for (phase, ack) in cases {
+            let name = format!("{ack:?}");
+            let (mut h, mut tok) = session_with_inflight(phase);
+            assert!(is_violation(h.session.handle_packet(ack)), "{name}");
+            assert!(h.session.state.inflight.contains_key(&1), "{name}");
+            assert!(tok.try_wait().is_none(), "{name}");
+        }
+
+        // The right ones complete.
+        let (mut h, mut tok) = session_with_inflight(awaiting_ack(QoS::QoS1));
+        h.session
+            .handle_packet(Packet::PubAck(PubAck::new(1)))
+            .unwrap();
+        assert!(matches!(tok.try_wait(), Some(Ok(_))));
+
+        let (mut h, mut tok) = session_with_inflight(awaiting_ack(QoS::QoS2));
+        h.session
+            .handle_packet(Packet::PubRec(PubAck::new(1)))
+            .unwrap();
+        // A repeated PUBREC is answered again, not refused.
+        h.session
+            .handle_packet(Packet::PubRec(PubAck::new(1)))
+            .unwrap();
+        h.session
+            .handle_packet(Packet::PubComp(PubAck::new(1)))
+            .unwrap();
+        assert!(matches!(tok.try_wait(), Some(Ok(_))));
+
+        // An acknowledgement for no message is still ignored.
+        let mut h = session_with_buffered(BytesMut::new());
+        h.session
+            .handle_packet(Packet::PubAck(PubAck::new(9)))
+            .unwrap();
+        h.session
+            .handle_packet(Packet::PubComp(PubAck::new(9)))
+            .unwrap();
+    }
+
+    /// A SUBACK answers each filter of its SUBSCRIBE with one code, and a v5
+    /// UNSUBACK each filter of its UNSUBSCRIBE (MQTT-3.9.3-1,
+    /// MQTT-3.11.3-1). A count that differs fails the token and the
+    /// connection.
+    #[test]
+    fn test_ack_code_count_must_match_the_filters() {
+        let filters = |n: usize| -> Vec<(String, QoS, crate::SubscribeOptions)> {
+            (0..n)
+                .map(|i| (format!("f/{i}"), QoS::QoS1, Default::default()))
+                .collect()
+        };
+
+        let mut h = session_with_buffered(BytesMut::new());
+        let (mut tok, tx) = Token::<SubscribeResponse>::new();
+        let cmd = Command::Subscribe {
+            single: false,
+            filters: filters(3),
+            props: Properties::new(),
+            tx,
+        };
+        assert!(matches!(h.session.handle_command(cmd), Ok(Flow::Continue)));
+        let id = *h.session.state.pending_sub.keys().next().unwrap();
+        let ack = paho_mqtt_codec::SubAck::new(id, vec![ReasonCode::GrantedQos1]);
+        assert!(is_violation(h.session.handle_packet(Packet::SubAck(ack))));
+        assert!(matches!(
+            tok.try_wait(),
+            Some(Err(Error::ProtocolViolation(_)))
+        ));
+
+        let mut h = session_with_buffered(BytesMut::new());
+        let (mut tok, tx) = Token::<UnsubscribeResponse>::new();
+        let cmd = Command::Unsubscribe {
+            single: false,
+            filters: vec!["a".into(), "b".into()],
+            props: Properties::new(),
+            tx,
+        };
+        assert!(matches!(h.session.handle_command(cmd), Ok(Flow::Continue)));
+        let id = *h.session.state.pending_unsub.keys().next().unwrap();
+        let ack =
+            paho_mqtt_codec::UnsubAck::with_properties(id, vec![ReasonCode::Success; 3], None);
+        assert!(is_violation(h.session.handle_packet(Packet::UnsubAck(ack))));
+        assert!(matches!(
+            tok.try_wait(),
+            Some(Err(Error::ProtocolViolation(_)))
+        ));
+
+        // The right count resolves as before.
+        let mut h = session_with_buffered(BytesMut::new());
+        let (mut tok, tx) = Token::<SubscribeResponse>::new();
+        let cmd = Command::Subscribe {
+            single: false,
+            filters: filters(2),
+            props: Properties::new(),
+            tx,
+        };
+        h.session.handle_command(cmd).unwrap();
+        let id = *h.session.state.pending_sub.keys().next().unwrap();
+        let ack = paho_mqtt_codec::SubAck::new(id, vec![ReasonCode::GrantedQos1; 2]);
+        h.session.handle_packet(Packet::SubAck(ack)).unwrap();
+        assert!(matches!(tok.try_wait(), Some(Ok(r)) if r.reason_codes.len() == 2));
+    }
+
+    /// A packet only a client sends, a second CONNACK, a DISCONNECT on v3,
+    /// and a DISCONNECT with a client's reason code are all the server
+    /// breaking the protocol.
+    #[test]
+    fn test_packets_the_server_may_not_send() {
+        let packets = [
+            Packet::PingReq,
+            Packet::Subscribe(Subscribe::new(1, vec![Subscription::new("a", QoS::QoS0)])),
+            Packet::Unsubscribe(Unsubscribe::new(1, vec!["a".into()])),
+            Packet::ConnAck(ConnAck::new(false, ReasonCode::Success)),
+            Packet::Disconnect(Disconnect::with_properties(
+                ReasonCode::DisconnectWithWillMessage,
+                None,
+            )),
+        ];
+        for pkt in packets {
+            let name = format!("{pkt:?}");
+            let mut h = session_with_buffered(BytesMut::new());
+            assert!(is_violation(h.session.handle_packet(pkt)), "{name}");
+            assert!(!h.session.server_disconnect, "{name}");
+        }
+
+        // v3 has no server DISCONNECT.
+        let mut h = session_with_buffered(BytesMut::new());
+        h.session.ver = MqttVersion::V3_1_1;
+        assert!(is_violation(
+            h.session
+                .handle_packet(Packet::Disconnect(Disconnect::new()))
+        ));
+        assert!(!h.session.server_disconnect);
+
+        // A v5 server's own codes are taken as a disconnect.
+        let mut h = session_with_buffered(BytesMut::new());
+        let res = h
+            .session
+            .handle_packet(Packet::Disconnect(Disconnect::with_properties(
+                ReasonCode::ServerShuttingDown,
+                None,
+            )));
+        assert!(matches!(res, Err(Error::Disconnected)));
+        assert!(h.session.server_disconnect);
+    }
+
+    fn inbound(qos: QoS, id: Option<u16>) -> Packet {
+        let b = paho_mqtt_codec::Publish::builder().topic("in");
+        Packet::Publish(match id {
+            Some(id) => b.qos_with_id(qos, id).finalize(),
+            None => b.qos(qos).finalize(),
+        })
+    }
+
+    /// The server may have no more QoS 1/2 messages unacknowledged than our
+    /// Receive Maximum (§3.3.4). QoS 2 messages count until their PUBCOMP,
+    /// a repeat of one awaiting its PUBREL is not a new one, and QoS 0 is
+    /// never counted.
+    #[test]
+    fn test_inbound_receive_maximum() {
+        let mut h = session_with_buffered(BytesMut::new());
+        h.session.limits.receive_max = 2;
+        let s = &mut h.session;
+        s.handle_packet(inbound(QoS::QoS2, Some(1))).unwrap();
+        s.handle_packet(inbound(QoS::QoS2, Some(2))).unwrap();
+        s.handle_packet(inbound(QoS::QoS2, Some(1))).unwrap();
+        s.handle_packet(inbound(QoS::QoS0, None)).unwrap();
+        for p in [inbound(QoS::QoS1, Some(3)), inbound(QoS::QoS2, Some(3))] {
+            let res = s.handle_packet(p);
+            assert!(
+                matches!(&res, Err(e) if disconnect_reason(e) == Some(ReasonCode::ReceiveMaximumExceeded)),
+                "{res:?}"
+            );
+        }
+        // A PUBREL releases one, and makes room.
+        s.handle_packet(Packet::PubRel(PubAck::new(1))).unwrap();
+        s.handle_packet(inbound(QoS::QoS1, Some(3))).unwrap();
+    }
+
+    /// With Request Problem Information 0, a Reason String or User Property
+    /// may come only on a PUBLISH, CONNACK or DISCONNECT (MQTT-3.1.2-29).
+    #[test]
+    fn test_problem_information_not_requested() {
+        let reason = |id: u16| {
+            let mut props = Properties::new();
+            props.push(Property::ReasonString("why".into()));
+            PubAck::with_properties(id, ReasonCode::Success, props)
+        };
+        let mut h = session_with_buffered(BytesMut::new());
+        h.session.limits.problem_info = false;
+        assert!(is_violation(
+            h.session.handle_packet(Packet::PubAck(reason(1)))
+        ));
+        let mut user = Properties::new();
+        user.push(Property::UserProperty("k".into(), "v".into()));
+        let ack = paho_mqtt_codec::SubAck::with_properties(1, vec![ReasonCode::Success], user);
+        assert!(is_violation(h.session.handle_packet(Packet::SubAck(ack))));
+
+        // A PUBLISH may carry them, and so may anything when we asked.
+        let mut props = Properties::new();
+        props.push(Property::UserProperty("k".into(), "v".into()));
+        let publish = paho_mqtt_codec::Publish::builder()
+            .topic("in")
+            .properties(props)
+            .finalize();
+        h.session.handle_packet(Packet::Publish(publish)).unwrap();
+        let mut h = session_with_buffered(BytesMut::new());
+        h.session.handle_packet(Packet::PubAck(reason(1))).unwrap();
+    }
+
+    /// Whatever went wrong, the DISCONNECT the client sends carries a code a
+    /// client may send in one. A CONNACK-only code such as Unsupported
+    /// Protocol Version used to be put there, which does not encode, so
+    /// nothing was sent at all.
+    #[test]
+    fn test_disconnect_reason_is_always_a_clients() {
+        use paho_mqtt_codec::Error as CodecError;
+        assert_eq!(
+            disconnect_reason(&Error::Protocol(CodecError::UnsupportedProtocolVersion)),
+            Some(ReasonCode::ProtocolError)
+        );
+        assert_eq!(
+            disconnect_reason(&Error::Protocol(CodecError::MalformedPacket)),
+            Some(ReasonCode::MalformedPacket)
+        );
+        assert_eq!(
+            disconnect_reason(&Error::ReasonCode(
+                ReasonCode::TopicAliasInvalid,
+                Properties::new()
+            )),
+            Some(ReasonCode::TopicAliasInvalid)
+        );
+        assert_eq!(
+            disconnect_reason(&Error::ReasonCode(
+                ReasonCode::SessionTakenOver,
+                Properties::new()
+            )),
+            Some(ReasonCode::ProtocolError)
+        );
+        assert_eq!(
+            disconnect_reason(&Error::ProtocolViolation("x")),
+            Some(ReasonCode::ProtocolError)
+        );
+        assert_eq!(disconnect_reason(&Error::Timeout), None);
+
+        // Every code the codec can report is sendable once mapped.
+        for b in 0..=255u8 {
+            if let Ok(rc) = ReasonCode::try_from(b) {
+                let mapped = disconnect_reason(&Error::ReasonCode(rc, Properties::new())).unwrap();
+                assert!(
+                    mapped.is_allowed_from(PacketType::Disconnect, Sender::Client),
+                    "{rc:?} -> {mapped:?}"
+                );
+            }
+        }
+    }
+
     /// Every outstanding exchange holds a 16-bit packet identifier, and there
     /// are only 65 535. With all of them in use, a QoS 1 publish and a
     /// subscribe wait for one to be freed, rather than searching forever, and
@@ -4985,7 +5760,10 @@ mod tests {
         s.state.pending_sub.insert(
             u16::MAX,
             PendingAck {
-                packet: Packet::PingReq,
+                packet: Packet::Subscribe(Subscribe::new(
+                    u16::MAX,
+                    vec![Subscription::new("held", QoS::QoS1)],
+                )),
                 tx: sub_tx,
                 single: true,
                 seq: 0,
@@ -6153,10 +6931,11 @@ mod tests {
     #[test]
     fn test_keep_alive_ping_and_timeout() {
         let ka = Duration::from_millis(30);
+        // The interval runs from the handshake, which the harness sets.
+        let start = Instant::now();
         let mut h = harness(BytesMut::new(), ka, SessionState::default());
         let mut reader = MockReader::open_with([]);
 
-        let start = Instant::now();
         let res = {
             let run = pin!(h.session.run(&mut reader, &h.cmd_rx));
             poll_until(run, Duration::from_secs(5)).expect("no keep-alive timeout")
@@ -6164,6 +6943,42 @@ mod tests {
         assert!(matches!(res, Err(Error::Timeout)), "{res:?}");
         assert!(start.elapsed() >= 2 * ka);
         assert_eq!(h.wire.wire().bytes, wire_packet(Packet::PingReq));
+    }
+
+    /// The keep-alive interval runs from the handshake, not from when the
+    /// session starts. The event loop can spend a long time between the two
+    /// (clearing the store for a clean start, handing the `Connected` event
+    /// to a full stream) and sends nothing meanwhile, so a session built an
+    /// interval after its CONNECT pings at once.
+    #[test]
+    fn test_keep_alive_runs_from_the_handshake() {
+        let ka = Duration::from_millis(200);
+        let then = Instant::now() - ka;
+        let mut h = harness_from(
+            BytesMut::new(),
+            ka,
+            SessionState::default(),
+            true,
+            INBOUND_MSG_CAP,
+            Handshake {
+                sent: then,
+                recv: then,
+            },
+        );
+        let mut reader = MockReader::open_with([]);
+        let start = Instant::now();
+        let mut run = pin!(h.session.run(&mut reader, &h.cmd_rx));
+        // Long enough for the PINGREQ, well short of a fresh interval.
+        let _ = poll_until(run.as_mut(), ka / 4);
+        assert_eq!(h.wire.wire().bytes, wire_packet(Packet::PingReq));
+        assert!(start.elapsed() < ka);
+
+        // And the handshake times reach the keep-alive as given: the
+        // later of the two does not stand in for the earlier.
+        let t0 = Instant::now();
+        let p = Duration::from_secs(10);
+        let ka = KeepAlive::new(p, t0, t0 + Duration::from_secs(3));
+        assert_eq!(ka.due(t0), KeepAliveDue::Wait(p));
     }
 
     /// The keep-alive rules, on synthetic times: a PINGREQ is due once
@@ -6175,7 +6990,7 @@ mod tests {
         let p = Duration::from_secs(10);
         let t0 = Instant::now();
         let at = |secs: u64| t0 + Duration::from_secs(secs);
-        let mut ka = KeepAlive::new(p, t0);
+        let mut ka = KeepAlive::new(p, t0, t0);
 
         assert_eq!(ka.due(t0), KeepAliveDue::Wait(p));
         assert_eq!(ka.due(at(4)), KeepAliveDue::Wait(Duration::from_secs(6)));
@@ -6185,7 +7000,7 @@ mod tests {
         ka.sent(at(9));
         assert_eq!(ka.due(at(10)), KeepAliveDue::Ping, "nothing received");
         // Nor does receiving alone: the obligation is to send.
-        let mut rx_only = KeepAlive::new(p, t0);
+        let mut rx_only = KeepAlive::new(p, t0, t0);
         rx_only.received(at(9));
         assert_eq!(rx_only.due(at(10)), KeepAliveDue::Ping, "nothing sent");
         // Both directions busy: the earlier of the two decides.
@@ -6209,6 +7024,8 @@ mod tests {
     #[test]
     fn test_keep_alive_times_out_while_writing() {
         let ka = Duration::from_millis(30);
+        // The interval runs from the handshake, which the harness sets.
+        let start = Instant::now();
         let mut h = harness(BytesMut::new(), ka, SessionState::default());
         let mut reader = MockReader::open_with([]);
 
@@ -6225,7 +7042,6 @@ mod tests {
             }
         });
 
-        let start = Instant::now();
         let res = {
             let run = pin!(h.session.run(&mut reader, &h.cmd_rx));
             poll_until(run, Duration::from_secs(2)).expect("no keep-alive timeout")

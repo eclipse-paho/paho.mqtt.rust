@@ -431,6 +431,15 @@ pub(crate) struct SessionLimits {
     /// Whether the server accepts retained messages (CONNACK
     /// `RetainAvailable`, `true` when absent) [MQTT-3.2.2-14].
     pub retain_available: bool,
+    /// How many inbound QoS 1/2 PUBLISHes we accept unacknowledged: our own
+    /// CONNECT `ReceiveMaximum`, 65 535 when absent (§3.1.2.11.3). One more
+    /// is a DISCONNECT 0x93 (§3.3.4).
+    pub receive_max: u16,
+    /// Whether we asked for problem information (CONNECT
+    /// `RequestProblemInformation`, `true` when absent). When we asked for
+    /// none, a Reason String or User Property on anything but a PUBLISH,
+    /// CONNACK or DISCONNECT is a Protocol Error [MQTT-3.1.2-29].
+    pub problem_info: bool,
 }
 
 impl SessionLimits {
@@ -451,6 +460,11 @@ impl SessionLimits {
             retain_available: connack
                 .properties
                 .get_byte(PropertyId::RetainAvailable)
+                .is_none_or(|b| b != 0),
+            receive_max: u16_prop(&params.props, PropertyId::ReceiveMaximum).unwrap_or(u16::MAX),
+            problem_info: params
+                .props
+                .get_byte(PropertyId::RequestProblemInformation)
                 .is_none_or(|b| b != 0),
         }
     }
@@ -911,6 +925,21 @@ mod tests {
             qos1.publish_refusal(QoS::QoS2, false),
             Some(ReasonCode::QosNotSupported)
         );
+    }
+
+    /// Our own Receive Maximum and Request Problem Information come from
+    /// the CONNECT, with the specification's defaults when absent.
+    #[test]
+    fn test_inbound_limits_from_the_connect() {
+        let ack = connack_with(vec![]);
+        let open = SessionLimits::new(&params_with(CodecProperties::new()), &ack);
+        assert_eq!((open.receive_max, open.problem_info), (u16::MAX, true));
+
+        let mut props = CodecProperties::new();
+        props.push(Property::ReceiveMaximum(10));
+        props.push(Property::RequestProblemInformation(0));
+        let tight = SessionLimits::new(&params_with(props), &ack);
+        assert_eq!((tight.receive_max, tight.problem_info), (10, false));
     }
 
     fn connack_with(props: Vec<Property>) -> ConnAck {

@@ -20,7 +20,7 @@
 
 //! MQTT v5 reason codes.
 
-use crate::{PacketType, error::Error};
+use crate::{PacketType, Sender, error::Error};
 use core::fmt;
 
 #[cfg(feature = "serde")]
@@ -171,11 +171,63 @@ impl ReasonCode {
     /// The sets are compile-time bitsets; this is one load and one shift.
     #[inline]
     pub fn is_allowed_in(self, ty: PacketType) -> bool {
-        let code = self as u8;
-        let set = &ALLOWED[ty as usize];
-        (set[(code >> 6) as usize] >> (code & 63)) & 1 != 0
+        in_set(&ALLOWED[ty as usize], self)
+    }
+
+    /// Returns `true` if `sender` may send this code in a packet of type
+    /// `ty`: [`is_allowed_in`](Self::is_allowed_in), and also the side the
+    /// specification says sends it.
+    ///
+    /// Only two packets that either side sends have codes for one side
+    /// alone. In a DISCONNECT (§3.14.2.1), 0x04 Disconnect with Will Message
+    /// is a client's, and fifteen codes are a server's — 0x87 Not
+    /// authorized, 0x89 Server busy, 0x8B Server shutting down, 0x8E
+    /// Session taken over, 0x9C Use another server and the rest. In an AUTH
+    /// (§3.15.2.1), 0x00 Success is a server's and 0x19 Re-authenticate a
+    /// client's. Every other code is either side's wherever it is allowed.
+    ///
+    /// This does not ask whether `sender` may send `ty` at all (a CONNACK
+    /// from a client); see [`PacketType::is_sent_by`].
+    pub fn is_allowed_from(self, ty: PacketType, sender: Sender) -> bool {
+        use ReasonCode::*;
+        self.is_allowed_in(ty)
+            && match (ty, sender) {
+                (PacketType::Disconnect, Sender::Client) => !in_set(&SERVER_ONLY_DISCONNECT, self),
+                (PacketType::Disconnect, Sender::Server) => self != DisconnectWithWillMessage,
+                (PacketType::Auth, Sender::Client) => self != Success,
+                (PacketType::Auth, Sender::Server) => self != ReAuthenticate,
+                _ => true,
+            }
     }
 }
+
+#[inline]
+fn in_set(set: &CodeSet, rc: ReasonCode) -> bool {
+    let code = rc as u8;
+    (set[(code >> 6) as usize] >> (code & 63)) & 1 != 0
+}
+
+/// The DISCONNECT codes only a server sends (§3.14.2.1, "Sent by").
+const SERVER_ONLY_DISCONNECT: CodeSet = {
+    use ReasonCode::*;
+    code_set(&[
+        NotAuthorized,
+        ServerBusy,
+        ServerShuttingDown,
+        KeepAliveTimeout,
+        SessionTakenOver,
+        TopicFilterInvalid,
+        RetainNotSupported,
+        QosNotSupported,
+        UseAnotherServer,
+        ServerMoved,
+        SharedSubscriptionsNotSupported,
+        ConnectionRateExceeded,
+        MaximumConnectTime,
+        SubscriptionIdentifiersNotSupported,
+        WildcardSubscriptionsNotSupported,
+    ])
+};
 
 /// A 256-bit set of reason-code values.
 type CodeSet = [u64; 4];
@@ -461,6 +513,66 @@ impl fmt::Display for ReasonCode {
 mod tests {
     use super::*;
     use alloc::string::ToString;
+
+    /// The "Sent by" column of the DISCONNECT and AUTH tables: a code one
+    /// side alone may send is refused for the other, and every other code
+    /// allowed in the packet is either side's.
+    #[test]
+    fn test_is_allowed_from() {
+        use ReasonCode::*;
+        let (c, s) = (Sender::Client, Sender::Server);
+        let disc = PacketType::Disconnect;
+
+        assert!(DisconnectWithWillMessage.is_allowed_from(disc, c));
+        assert!(!DisconnectWithWillMessage.is_allowed_from(disc, s));
+        for rc in [
+            ServerShuttingDown,
+            SessionTakenOver,
+            UseAnotherServer,
+            NotAuthorized,
+        ] {
+            assert!(rc.is_allowed_from(disc, s), "{rc:?}");
+            assert!(!rc.is_allowed_from(disc, c), "{rc:?}");
+        }
+        for rc in [
+            Success,
+            ProtocolError,
+            ReceiveMaximumExceeded,
+            PacketTooLarge,
+        ] {
+            assert!(rc.is_allowed_from(disc, c), "{rc:?}");
+            assert!(rc.is_allowed_from(disc, s), "{rc:?}");
+        }
+        // Fifteen server-only codes and one client-only one, of 29.
+        let all: alloc::vec::Vec<ReasonCode> = (0..=255u8)
+            .filter_map(|b| ReasonCode::try_from(b).ok())
+            .filter(|rc| rc.is_allowed_in(disc))
+            .collect();
+        assert_eq!(all.len(), 29);
+        assert_eq!(
+            all.iter().filter(|rc| rc.is_allowed_from(disc, c)).count(),
+            14
+        );
+        assert_eq!(
+            all.iter().filter(|rc| rc.is_allowed_from(disc, s)).count(),
+            28
+        );
+
+        let auth = PacketType::Auth;
+        assert!(Success.is_allowed_from(auth, s));
+        assert!(!Success.is_allowed_from(auth, c));
+        assert!(ReAuthenticate.is_allowed_from(auth, c));
+        assert!(!ReAuthenticate.is_allowed_from(auth, s));
+        assert!(ContinueAuthentication.is_allowed_from(auth, c));
+        assert!(ContinueAuthentication.is_allowed_from(auth, s));
+
+        // Still bounded by the packet's own set.
+        assert!(!UnsupportedProtocolVersion.is_allowed_from(disc, c));
+        assert!(!UnsupportedProtocolVersion.is_allowed_from(disc, s));
+        // Other packets have no side-specific codes.
+        assert!(NoMatchingSubscribers.is_allowed_from(PacketType::PubAck, c));
+        assert!(NoMatchingSubscribers.is_allowed_from(PacketType::PubAck, s));
+    }
 
     #[test]
     fn test_try_from_wider_ints() {

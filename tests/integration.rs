@@ -2059,7 +2059,14 @@ fn test_v5_auth_exchange() {
             if step == 1 {
                 vec![challenge("server-2")]
             } else {
-                vec![Packet::ConnAck(ConnAck::new(false, ReasonCode::Success))]
+                // A successful CONNACK names the method too (MQTT-4.12.0-5).
+                let mut props = mqtt::Properties::new();
+                props.push(Property::AuthenticationMethod("SCRAM-TEST".into()));
+                vec![Packet::ConnAck(ConnAck::with_properties(
+                    false,
+                    ReasonCode::Success,
+                    props,
+                ))]
             }
         }
         _ => vec![],
@@ -2139,7 +2146,144 @@ fn test_v5_auth_handler_failure_fails_connect() {
         "got {res:?}"
     );
     assert!(!cli.is_connected());
+    // The broker is told, with the one code a client has for this.
+    assert!(
+        broker.wait_until(TIMEOUT, |pkts| pkts.iter().any(|p| matches!(
+            p,
+            Packet::Disconnect(d) if d.reason_code == ReasonCode::UnspecifiedError
+        )))
+    );
     broker.join();
+}
+
+/// The DISCONNECT reason codes a broker received, in order.
+#[cfg(test)]
+fn disconnect_codes(broker: &common::ScriptedBroker) -> Vec<mqtt::ReasonCode> {
+    use mqtt::paho_mqtt_codec::Packet;
+    broker.received_matching(|p| match p {
+        Packet::Disconnect(d) => Some(d.reason_code),
+        _ => None,
+    })
+}
+
+/// A packet only a client sends, arriving from the server, ends the
+/// connection, and a v5 server is told it broke the protocol.
+#[test]
+fn test_v5_client_only_packet_from_the_server_ends_the_connection() {
+    use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode, Subscribe, Subscription};
+
+    let broker = common::spawn_broker(move |pkt| match pkt {
+        Packet::Connect(_) => vec![
+            Packet::ConnAck(ConnAck::new(false, ReasonCode::Success)),
+            Packet::Subscribe(Subscribe::new(
+                1,
+                vec![Subscription::new("a", mqtt::QoS::QoS0)],
+            )),
+        ],
+        _ => vec![],
+    });
+    let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+    cli.connect(mqtt::ConnectOptionsBuilder::new_v5().finalize())
+        .wait()
+        .unwrap();
+    assert!(broker.wait_until(TIMEOUT, |_| !disconnect_codes(&broker).is_empty()));
+    assert_eq!(disconnect_codes(&broker), [ReasonCode::ProtocolError]);
+    broker.join();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while cli.is_connected() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!cli.is_connected());
+}
+
+/// The server must echo the CONNECT's Authentication Method in every AUTH
+/// and in a successful CONNACK, and name none if the CONNECT named none
+/// (MQTT-4.12.0-5, -6). Otherwise the connect fails, and the broker is told
+/// why with a Protocol Error.
+#[test]
+fn test_v5_auth_method_must_match() {
+    use mqtt::paho_mqtt_codec::{Auth, ConnAck, Packet, Property, ReasonCode};
+
+    let with_method = |m: &str| {
+        let mut props = mqtt::Properties::new();
+        props.push(Property::AuthenticationMethod(m.into()));
+        props
+    };
+
+    // An AUTH naming another method.
+    let broker = common::spawn_broker(move |pkt| match pkt {
+        Packet::Connect(_) => vec![Packet::Auth(Auth::new(
+            ReasonCode::ContinueAuthentication,
+            with_method("OTHER"),
+        ))],
+        _ => vec![],
+    });
+    let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+    let opts = mqtt::ConnectOptionsBuilder::new_v5()
+        .properties(auth_method_props("SCRAM-TEST"))
+        .auth_handler(|_| panic!("the handler is not asked about another method"))
+        .finalize();
+    let res = cli.connect(opts).wait();
+    assert!(
+        matches!(res, Err(mqtt::Error::ProtocolViolation(_))),
+        "{res:?}"
+    );
+    assert!(broker.wait_until(TIMEOUT, |_| !disconnect_codes(&broker).is_empty()));
+    assert_eq!(disconnect_codes(&broker), [ReasonCode::ProtocolError]);
+    broker.join();
+
+    // A CONNACK naming a method the CONNECT did not.
+    let broker = common::spawn_broker(move |pkt| match pkt {
+        Packet::Connect(_) => vec![Packet::ConnAck(ConnAck::with_properties(
+            false,
+            ReasonCode::Success,
+            with_method("SCRAM-TEST"),
+        ))],
+        _ => vec![],
+    });
+    let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+    let res = cli
+        .connect(mqtt::ConnectOptionsBuilder::new_v5().finalize())
+        .wait();
+    assert!(
+        matches!(res, Err(mqtt::Error::ProtocolViolation(_))),
+        "{res:?}"
+    );
+    assert!(broker.wait_until(TIMEOUT, |_| !disconnect_codes(&broker).is_empty()));
+    assert_eq!(disconnect_codes(&broker), [ReasonCode::ProtocolError]);
+    broker.join();
+}
+
+/// A server must answer a clean start with Session Present 0 (v5
+/// MQTT-3.2.2-2, v3.1.1 MQTT-3.2.2-1). One that says it resumed a session
+/// the client asked to discard fails the connect; on v5 the broker hears
+/// why.
+#[test]
+fn test_session_present_after_a_clean_start_fails_the_connect() {
+    use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode};
+
+    for ver in [mqtt::MQTT_VERSION_3_1_1, mqtt::MQTT_VERSION_5] {
+        let broker = common::spawn_broker(move |pkt| match pkt {
+            Packet::Connect(_) => vec![Packet::ConnAck(ConnAck::new(true, ReasonCode::Success))],
+            _ => vec![],
+        });
+        let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+        let opts = mqtt::ConnectOptionsBuilder::with_mqtt_version(ver)
+            .clean_start(true)
+            .finalize();
+        let res = cli.connect(opts).wait();
+        assert!(
+            matches!(res, Err(mqtt::Error::ProtocolViolation(_))),
+            "v{ver}: {res:?}"
+        );
+        assert!(!cli.is_connected());
+        // v3.1.1 has no DISCONNECT for a client to give a reason in.
+        if ver == mqtt::MQTT_VERSION_5 {
+            assert!(broker.wait_until(TIMEOUT, |_| !disconnect_codes(&broker).is_empty()));
+            assert_eq!(disconnect_codes(&broker), [ReasonCode::ProtocolError]);
+        }
+        broker.join();
+    }
 }
 
 /// The two halves of enhanced authentication must be configured together.
@@ -2893,7 +3037,14 @@ fn test_session_that_ends_with_its_connection_is_discarded() {
             _ => common::Reply::none(),
         });
 
-        let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+        // v3.1 needs a client ID (it has no assigned ones).
+        let cli = mqtt::AsyncClient::new(
+            mqtt::CreateOptionsBuilder::new()
+                .server_uri(broker.uri.clone())
+                .client_id("session-ends")
+                .finalize(),
+        )
+        .unwrap();
         let opts = |clean: bool| {
             let mut b = mqtt::ConnectOptionsBuilder::with_mqtt_version(ver);
             if ver == mqtt::MQTT_VERSION_5 {

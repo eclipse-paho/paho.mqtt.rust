@@ -81,7 +81,57 @@ pub enum PacketType {
     Auth = 15,
 }
 
+/// Which side of a connection sends a packet.
+///
+/// Some packets, and some reason codes, may come from only one side: a
+/// CONNACK only from a server, a DISCONNECT saying "with Will Message" only
+/// from a client. The codec decodes and encodes them all, since it does not
+/// know which side it is on; [`PacketType::is_sent_by`] and
+/// [`ReasonCode::is_allowed_from`](crate::ReasonCode::is_allowed_from) let a
+/// client or a server check what it receives, and what it is about to
+/// send, against its own role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum Sender {
+    /// The client side.
+    Client,
+    /// The server side.
+    Server,
+}
+
+impl Sender {
+    /// The other side.
+    pub fn peer(self) -> Self {
+        match self {
+            Self::Client => Self::Server,
+            Self::Server => Self::Client,
+        }
+    }
+}
+
 impl PacketType {
+    /// Returns `true` if `sender` may send a packet of this type on a
+    /// connection using `ver`.
+    ///
+    /// CONNECT, SUBSCRIBE, UNSUBSCRIBE and PINGREQ come only from a client;
+    /// CONNACK, SUBACK, UNSUBACK and PINGRESP only from a server; PUBLISH
+    /// and its acknowledgements from either. DISCONNECT is a client's only
+    /// in v3.1 and v3.1.1, and either side's in v5 (§3.14). AUTH exists
+    /// only in v5, where either side sends it (§3.15).
+    ///
+    /// A packet from a side that may not send it is a Protocol Error
+    /// (v5 §4.13; v3.1.1 MQTT-4.8.0-1 has the connection closed).
+    pub fn is_sent_by(self, sender: Sender, ver: MqttVersion) -> bool {
+        use PacketType::*;
+        match self {
+            Connect | Subscribe | Unsubscribe | PingReq => sender == Sender::Client,
+            ConnAck | SubAck | UnsubAck | PingResp => sender == Sender::Server,
+            Publish | PubAck | PubRec | PubRel | PubComp => true,
+            Disconnect => ver == MqttVersion::V5 || sender == Sender::Client,
+            Auth => ver == MqttVersion::V5,
+        }
+    }
+
     /// The fixed-header flag bits every packet of this type must carry, or
     /// `None` for PUBLISH, whose flags are data (DUP, QoS, RETAIN).
     #[inline]
@@ -775,6 +825,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Which side sends which packet, by version.
+    #[test]
+    fn test_packet_type_is_sent_by() {
+        use PacketType::*;
+        let (c, s) = (Sender::Client, Sender::Server);
+        for ver in [MqttVersion::V3_1, MqttVersion::V3_1_1, MqttVersion::V5] {
+            for ty in [Connect, Subscribe, Unsubscribe, PingReq] {
+                assert!(ty.is_sent_by(c, ver) && !ty.is_sent_by(s, ver), "{ty:?}");
+            }
+            for ty in [ConnAck, SubAck, UnsubAck, PingResp] {
+                assert!(!ty.is_sent_by(c, ver) && ty.is_sent_by(s, ver), "{ty:?}");
+            }
+            for ty in [Publish, PubAck, PubRec, PubRel, PubComp] {
+                assert!(ty.is_sent_by(c, ver) && ty.is_sent_by(s, ver), "{ty:?}");
+            }
+            assert!(Disconnect.is_sent_by(c, ver));
+            assert_eq!(Disconnect.is_sent_by(s, ver), ver == MqttVersion::V5);
+            assert_eq!(Auth.is_sent_by(c, ver), ver == MqttVersion::V5);
+            assert_eq!(Auth.is_sent_by(s, ver), ver == MqttVersion::V5);
+        }
+        assert_eq!(c.peer(), s);
+        assert_eq!(s.peer(), c);
     }
 
     #[test]

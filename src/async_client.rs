@@ -418,6 +418,40 @@ impl InnerAsyncClient {
     }
 }
 
+/// Checks that a client may send `rc` in a DISCONNECT (§3.14.2.1): the
+/// packet's own set, less the codes only a server sends.
+fn check_disconnect_reason(rc: ReasonCode) -> Result<()> {
+    use paho_mqtt_codec::{PacketType, Sender};
+    if rc.is_allowed_from(PacketType::Disconnect, Sender::Client) {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "a client cannot send {rc:?} in a DISCONNECT (MQTT v5 3.14.2.1)"
+        )))
+    }
+}
+
+/// Checks the client identifier against what the protocol version allows.
+///
+/// An empty identifier asks the server to assign one, which it does only
+/// for a session that starts clean: on v3.1.1 an empty identifier with
+/// Clean Session 0 is refused by the server (MQTT-3.1.3-7, return code
+/// 0x02). v3.1 has no assigned identifiers at all, so it needs one in every
+/// case. v5 leaves the decision to the server, which may assign one either
+/// way. Refusing here gives the reason before anything is sent.
+fn check_client_id(client_id: &str, ver: MqttVersion, clean_start: bool) -> Result<()> {
+    if !client_id.is_empty() {
+        return Ok(());
+    }
+    match ver {
+        MqttVersion::V3_1 => Err(Error::InvalidArgument("MQTT v3.1 needs a client ID".into())),
+        MqttVersion::V3_1_1 if !clean_start => Err(Error::InvalidArgument(
+            "MQTT v3.1.1 needs a client ID to resume a session (clean_session(false))".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 impl AsyncClient {
     // ----- Creation -----
 
@@ -580,6 +614,7 @@ impl AsyncClient {
 
         debug!("Connecting with opts: {:?}", opts);
         opts.check()?;
+        check_client_id(&self.inner.opts.client_id, ver, opts.clean_start)?;
 
         // Build the ordered server list: explicit list from connect opts, or
         // fall back to the URI given at client creation time.
@@ -711,9 +746,11 @@ impl AsyncClient {
     ///
     /// That is a failure found before anything goes on the wire: a v5
     /// reason code or v5 properties on a connection of an earlier version
-    /// ([`Error::WrongMqttVersion`]); a property a DISCONNECT cannot carry,
-    /// or a non-zero Session Expiry Interval when the CONNECT asked for 0
-    /// ([`Error::InvalidArgument`]); or a client whose background session
+    /// ([`Error::WrongMqttVersion`]); a reason code a client may not send in
+    /// a DISCONNECT — one only a server sends, such as `ServerShuttingDown`
+    /// or `SessionTakenOver`, or one a DISCONNECT cannot carry at all — a
+    /// property a DISCONNECT cannot carry, or a non-zero Session Expiry
+    /// Interval when the CONNECT asked for 0 ([`Error::InvalidArgument`]); or a client whose background session
     /// has shut down ([`Error::Disconnected`]). Either way the message
     /// stream is left open.
     ///
@@ -740,6 +777,7 @@ impl AsyncClient {
         // be sent.
         self.require_v5_for_props(&opts.props)?;
         self.require_v5_for_disconnect_reason(opts.reason_code)?;
+        check_disconnect_reason(opts.reason_code)?;
         self.check_disconnect_props(&opts.props)?;
 
         let (tok, comp) = Token::<()>::new();
@@ -3026,6 +3064,34 @@ mod tests {
         ));
     }
 
+    /// An empty client ID is refused where the version cannot use one:
+    /// always on v3.1, and on v3.1.1 unless the session starts clean
+    /// (MQTT-3.1.3-7). v5 leaves it to the server.
+    #[test]
+    fn test_try_connect_checks_an_empty_client_id() {
+        let cli = AsyncClient::new("tcp://localhost:1883").unwrap();
+        assert!(cli.client_id().is_empty());
+        let refused = |ver, clean| {
+            let opts = crate::ConnectOptionsBuilder::with_mqtt_version(ver)
+                .clean_session(clean)
+                .finalize();
+            matches!(
+                cli.try_connect(opts),
+                Err(Error::InvalidArgument(msg)) if msg.contains("client ID")
+            )
+        };
+        assert!(refused(MqttVersion::V3_1, true));
+        assert!(refused(MqttVersion::V3_1, false));
+        assert!(refused(MqttVersion::V3_1_1, false));
+
+        assert!(check_client_id("", MqttVersion::V3_1_1, true).is_ok());
+        assert!(check_client_id("", MqttVersion::V5, false).is_ok());
+        assert!(check_client_id("", MqttVersion::V5, true).is_ok());
+        for ver in [MqttVersion::V3_1, MqttVersion::V3_1_1, MqttVersion::V5] {
+            assert!(check_client_id("me", ver, false).is_ok());
+        }
+    }
+
     /// A creation URI that can't work fails `new`, as in v1.x, rather than
     /// every connect. An empty one is allowed: the servers may come with
     /// the connect options instead.
@@ -3449,6 +3515,28 @@ mod tests {
         assert!(invalid(cli.try_disconnect(with(vec![
             Property::SessionExpiryInterval(60)
         ]))));
+        // A reason code only a server sends (§3.14.2.1), or one a
+        // DISCONNECT cannot carry at all, is refused; a client's are fine.
+        let code = |rc| DisconnectOptionsBuilder::new().reason_code(rc).finalize();
+        for rc in [
+            ReasonCode::ServerShuttingDown,
+            ReasonCode::SessionTakenOver,
+            ReasonCode::UseAnotherServer,
+            ReasonCode::NotAuthorized,
+            ReasonCode::BadAuthenticationMethod,
+            ReasonCode::GrantedQos1,
+        ] {
+            assert!(invalid(cli.try_disconnect(code(rc))), "{rc:?}");
+        }
+        for rc in [
+            ReasonCode::NormalDisconnection,
+            ReasonCode::DisconnectWithWillMessage,
+            ReasonCode::UnspecifiedError,
+            ReasonCode::AdministrativeAction,
+        ] {
+            assert!(cli.try_disconnect(code(rc)).is_ok(), "{rc:?}");
+        }
+
         // Shortening to 0, and the other properties a DISCONNECT may carry,
         // are fine.
         assert!(

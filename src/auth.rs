@@ -54,7 +54,9 @@ pub struct AuthChallenge<'a> {
 /// Answers an [`AuthChallenge`] with the client's next authentication data.
 ///
 /// Returning `Err` abandons the connection attempt with that error; the
-/// broker is told with a DISCONNECT carrying `BadAuthenticationMethod`.
+/// broker is told with a DISCONNECT carrying `UnspecifiedError` (0x80).
+/// (`BadAuthenticationMethod` is a server's code, for a CONNACK; a client
+/// may not put it in a DISCONNECT.)
 ///
 /// Called on the client's internal event-loop task, so it must not block.
 pub type AuthCallback = dyn Fn(&AuthChallenge<'_>) -> Result<Vec<u8>> + Send + Sync + 'static;
