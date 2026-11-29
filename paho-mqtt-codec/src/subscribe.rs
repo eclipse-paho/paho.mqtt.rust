@@ -23,8 +23,9 @@
 //! SUBSCRIBE carries per-subscription options in a single byte. In v3
 //! that byte is just the requested QoS; in v5 it also carries `no_local`,
 //! `retain_as_published`, and `retain_handling` flags. The unified
-//! [`Subscription`] struct carries all fields; v3 encode writes only
-//! the QoS bits and v3 decode leaves the v5 fields at their defaults.
+//! [`Subscription`] struct carries all fields; v3 decode leaves the v5
+//! fields at their defaults, and v3 encode refuses a subscription that sets
+//! any of them rather than drop it silently.
 
 use crate::{
     Error, MqttVersion, PacketType, Properties, QoS, ReasonCode, Result, String, Vec, topic,
@@ -58,8 +59,14 @@ pub enum RetainHandling {
 /// A single topic-filter entry inside a SUBSCRIBE packet.
 ///
 /// On v3 connections the v5-only fields (`no_local`,
-/// `retain_as_published`, `retain_handling`) are ignored during encode and
-/// left at their defaults during decode.
+/// `retain_as_published`, `retain_handling`) must be left at their
+/// defaults: encode returns [`Error::ProtocolError`] otherwise, rather than
+/// drop an option the caller asked for. Decode leaves them at their
+/// defaults.
+///
+/// On v5, `no_local` may not be set on a shared subscription
+/// (`$share/...`, [MQTT-3.8.3-4]); encode and decode both return
+/// [`Error::ProtocolError`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Subscription {
@@ -84,6 +91,23 @@ impl Subscription {
             no_local: false,
             retain_as_published: false,
             retain_handling: RetainHandling::default(),
+        }
+    }
+
+    /// Checks the options against the version, `ver`: no v5-only option on
+    /// v3, and no No Local on a v5 shared subscription.
+    fn check_options(&self, ver: MqttVersion) -> Result<()> {
+        let ok = if ver == MqttVersion::V5 {
+            !(self.no_local && topic::split_shared(&self.topic_filter).is_some())
+        } else {
+            !self.no_local
+                && !self.retain_as_published
+                && self.retain_handling == RetainHandling::SendOnSubscribe
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::ProtocolError)
         }
     }
 
@@ -170,7 +194,8 @@ impl Subscribe {
         self.properties.check_context(PacketType::Subscribe)?;
         self.properties.encode(dst, ver)?;
         for sub in &self.subscriptions {
-            topic::validate_filter(&sub.topic_filter)?;
+            topic::validate_filter(&sub.topic_filter, ver)?;
+            sub.check_options(ver)?;
             put_utf8(&sub.topic_filter, dst)?;
             dst.put_u8(sub.options_byte(ver));
         }
@@ -187,12 +212,17 @@ impl Subscribe {
         let mut subscriptions = Vec::new();
         while payload.has_remaining() {
             let topic_filter = get_utf8(&mut payload)?;
-            topic::validate_filter(&topic_filter)?;
+            topic::validate_filter(&topic_filter, ver)?;
             if !payload.has_remaining() {
                 return Err(Error::PacketTooShort);
             }
             let options = payload.get_u8();
-            let qos = QoS::try_from(options & 0x03)?;
+            // QoS 3 is Malformed in v3.1.1 (§3.8.3.1) but a Protocol Error
+            // in v5 (§3.8.3.1).
+            let qos = QoS::try_from(options & 0x03).map_err(|e| match ver {
+                MqttVersion::V5 => Error::ProtocolError,
+                _ => e,
+            })?;
 
             let (no_local, retain_as_published, retain_handling) = match ver {
                 MqttVersion::V5 => {
@@ -215,13 +245,15 @@ impl Subscribe {
                 }
             };
 
-            subscriptions.push(Subscription {
+            let sub = Subscription {
                 topic_filter,
                 qos,
                 no_local,
                 retain_as_published,
                 retain_handling,
-            });
+            };
+            sub.check_options(ver)?;
+            subscriptions.push(sub);
         }
 
         if subscriptions.is_empty() {
@@ -490,17 +522,74 @@ mod tests {
         assert_eq!(sub_rh.options_byte(v5()), 0x20);
     }
 
+    // A v5-only option set on a v3 subscription is refused, not dropped
+    // (a v5-only field on v3 is a Protocol Error).
     #[test]
-    fn test_subscribe_v5_options_not_written_for_v311() {
-        // v3.1.1 encode must write only the QoS byte, even if v5 fields are set.
-        let sub_full = Subscription {
-            topic_filter: "t".into(),
-            qos: QoS::AtLeastOnce,
-            no_local: true,
-            retain_as_published: true,
-            retain_handling: RetainHandling::DoNotSend,
-        };
-        assert_eq!(sub_full.options_byte(v311()), 0x01); // only QoS=1
+    fn test_subscribe_v5_options_on_v3_are_an_error() {
+        let mut no_local = sub("t", QoS::AtLeastOnce);
+        no_local.no_local = true;
+        let mut rap = sub("t", QoS::AtLeastOnce);
+        rap.retain_as_published = true;
+        let mut rh = sub("t", QoS::AtLeastOnce);
+        rh.retain_handling = RetainHandling::DoNotSend;
+
+        for s in [no_local, rap, rh] {
+            for ver in [MqttVersion::V3_1, v311()] {
+                let mut dst = BytesMut::new();
+                assert_eq!(
+                    Subscribe::new(1, vec![s.clone()]).encode(&mut dst, ver),
+                    Err(Error::ProtocolError),
+                    "{s:?} {ver:?}"
+                );
+            }
+            round_trip_subscribe(Subscribe::new(1, vec![s]), v5());
+        }
+        // The defaults are fine, and only the QoS is written.
+        assert_eq!(sub("t", QoS::AtLeastOnce).options_byte(v311()), 0x01);
+    }
+
+    // No Local on a shared subscription is a Protocol Error
+    // ([MQTT-3.8.3-4]).
+    #[test]
+    fn test_subscribe_no_local_on_shared_is_protocol_error() {
+        let mut s = sub("$share/g/a/b", QoS::AtLeastOnce);
+        s.no_local = true;
+        let mut dst = BytesMut::new();
+        assert_eq!(
+            Subscribe::new(1, vec![s]).encode(&mut dst, v5()),
+            Err(Error::ProtocolError)
+        );
+
+        // Decode: build it without No Local, then set the bit.
+        let s = Subscribe::new(1, vec![sub("$share/g/a/b", QoS::AtLeastOnce)]);
+        let mut dst = BytesMut::new();
+        s.encode(&mut dst, v5()).unwrap();
+        let last = dst.len() - 1;
+        dst[last] |= 0x04;
+        assert_eq!(
+            Subscribe::decode(dst.freeze(), v5()),
+            Err(Error::ProtocolError)
+        );
+
+        // Not shared: fine.
+        let mut s = sub("a/b", QoS::AtLeastOnce);
+        s.no_local = true;
+        round_trip_subscribe(Subscribe::new(1, vec![s]), v5());
+    }
+
+    // A subscription QoS of 3 is Malformed in v3.1.1 but a Protocol Error in
+    // v5 (§3.8.3.1).
+    #[test]
+    fn test_subscribe_qos_3_classification_by_version() {
+        let s = Subscribe::new(1, vec![sub("t", QoS::AtMostOnce)]);
+        for (ver, err) in [(v311(), Error::BadQoS), (v5(), Error::ProtocolError)] {
+            let mut dst = BytesMut::new();
+            s.encode(&mut dst, ver).unwrap();
+            let last = dst.len() - 1;
+            dst[last] |= 0x03;
+            let got = Subscribe::decode(dst.freeze(), ver);
+            assert_eq!(got, Err(err), "{ver:?}");
+        }
     }
 
     // ---- encoded_size ----
@@ -925,7 +1014,7 @@ mod tests {
         let sub =
             Subscribe::with_properties(1, vec![Subscription::new("a", QoS::AtMostOnce)], props);
         let mut dst = BytesMut::new();
-        assert_eq!(sub.encode(&mut dst, v5()), Err(Error::ProtocolError));
+        assert_eq!(sub.encode(&mut dst, v5()), Err(Error::MalformedPacket));
     }
 
     fn reason_props(text: &str) -> Properties {
@@ -984,6 +1073,6 @@ mod tests {
         props.push(Property::SubscriptionIdentifier(1));
         let ack = SubAck::with_properties(1, vec![ReasonCode::GrantedQos0], props);
         let mut dst = BytesMut::new();
-        assert_eq!(ack.encode(&mut dst, v5()), Err(Error::ProtocolError));
+        assert_eq!(ack.encode(&mut dst, v5()), Err(Error::MalformedPacket));
     }
 }

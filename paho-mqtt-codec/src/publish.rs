@@ -124,12 +124,11 @@ impl Publish {
             return Err(Error::ProtocolError);
         }
         // Same rules as decode: no wildcards; empty only with a v5 alias.
-        if topic::has_wildcards(&self.topic)
-            || (self.topic.is_empty()
-                && (ver != MqttVersion::V5
-                    || self.properties.get(PropertyId::TopicAlias).is_none()))
-        {
+        if topic::has_wildcards(&self.topic) {
             return Err(Error::TopicNameInvalid);
+        }
+        if self.topic.is_empty() {
+            check_empty_topic(&self.properties, ver)?;
         }
         put_utf8(&self.topic, dst)?;
         match (self.qos, self.packet_id) {
@@ -176,12 +175,8 @@ impl Publish {
         // v5 properties
         let properties = Properties::decode_in(&mut payload, ver, PacketType::Publish)?;
 
-        // An empty topic name is only allowed in v5, and only when a topic
-        // alias supplies the topic instead (MQTT-3.3.2-1, §3.3.2.3.4).
-        if topic.is_empty()
-            && (ver != MqttVersion::V5 || properties.get(PropertyId::TopicAlias).is_none())
-        {
-            return Err(Error::TopicNameInvalid);
+        if topic.is_empty() {
+            check_empty_topic(&properties, ver)?;
         }
 
         // What's left in `payload` is the application payload
@@ -195,6 +190,18 @@ impl Publish {
             payload,
             properties,
         })
+    }
+}
+
+/// An empty topic name is allowed only in v5, and only when a Topic Alias
+/// supplies the topic instead (§3.3.2.3.4). Without the alias it is a
+/// Protocol Error in v5 (§3.3.2.1); in v3 a topic name must simply be at
+/// least one character ([MQTT-4.7.3-1]).
+fn check_empty_topic(properties: &Properties, ver: MqttVersion) -> Result<()> {
+    match ver {
+        MqttVersion::V5 if properties.get(PropertyId::TopicAlias).is_some() => Ok(()),
+        MqttVersion::V5 => Err(Error::ProtocolError),
+        _ => Err(Error::TopicNameInvalid),
     }
 }
 
@@ -695,9 +702,20 @@ mod tests {
             Publish::decode(0x00, Bytes::from_static(&[0x00, 0x00]), v311()),
             Err(Error::TopicNameInvalid)
         );
-        // In v5 only with a topic alias: empty topic, empty properties -> error
+        // In v5 only with a topic alias: without one it is a Protocol Error
+        // (§3.3.2.1), both ways.
         assert_eq!(
             Publish::decode(0x00, Bytes::from_static(&[0x00, 0x00, 0x00]), v5()),
+            Err(Error::ProtocolError)
+        );
+        let mut dst = BytesMut::new();
+        assert_eq!(
+            Publish::new("", Bytes::new()).encode(&mut dst, v5()),
+            Err(Error::ProtocolError)
+        );
+        let mut dst = BytesMut::new();
+        assert_eq!(
+            Publish::new("", Bytes::new()).encode(&mut dst, v311()),
             Err(Error::TopicNameInvalid)
         );
         // ... but with TopicAlias(7) present it is accepted.
@@ -978,7 +996,7 @@ mod tests {
             .properties(props)
             .finalize();
         let mut dst = BytesMut::new();
-        assert_eq!(p.encode(&mut dst, v5()), Err(Error::ProtocolError));
+        assert_eq!(p.encode(&mut dst, v5()), Err(Error::MalformedPacket));
     }
 
     fn round_trip_puback(ack: PubAck, ver: MqttVersion) {
@@ -1309,7 +1327,7 @@ mod tests {
         props.push(Property::SubscriptionIdentifier(1));
         let ack = PubAck::with_properties(1, ReasonCode::Success, props);
         let mut dst = BytesMut::new();
-        assert_eq!(ack.encode(&mut dst, v5()), Err(Error::ProtocolError));
+        assert_eq!(ack.encode(&mut dst, v5()), Err(Error::MalformedPacket));
     }
 
     /// The reason code is still checked against the packet type: `new` takes

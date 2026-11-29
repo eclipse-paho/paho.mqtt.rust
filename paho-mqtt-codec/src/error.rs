@@ -73,7 +73,8 @@ pub enum Error {
     /// missing, an empty subscription list, and so on.
     #[error("protocol error")]
     ProtocolError,
-    /// A topic name was empty where one is required, or contained a wildcard.
+    /// A topic name contained a wildcard, or was empty in v3 (in a v5
+    /// PUBLISH an empty topic without a Topic Alias is a [`ProtocolError`](Self::ProtocolError)).
     #[error("topic name invalid")]
     TopicNameInvalid,
     /// A topic filter was empty, misplaced a wildcard, or had a malformed

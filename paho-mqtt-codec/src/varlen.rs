@@ -44,9 +44,10 @@ pub const MAX_VARLEN: u32 = 268_435_455;
 /// Returns the number of bytes required to encode `value` as a
 /// variable-byte integer.
 ///
-/// Panics in debug builds if `value` exceeds [`MAX_VARLEN`].
+/// A `value` above [`MAX_VARLEN`] cannot be encoded ([`encode`] refuses it);
+/// its size is reported as 4, the largest there is, so that a size computed
+/// before the value is checked is never a panic.
 pub fn encoded_size(value: u32) -> usize {
-    debug_assert!(value <= MAX_VARLEN, "varlen value out of range");
     match value {
         0..=127 => 1,
         128..=16_383 => 2,
@@ -146,6 +147,9 @@ mod tests {
         assert_eq!(encoded_size(2_097_151), 3);
         assert_eq!(encoded_size(2_097_152), 4);
         assert_eq!(encoded_size(MAX_VARLEN), 4);
+        // Out of range: saturates rather than panicking.
+        assert_eq!(encoded_size(MAX_VARLEN + 1), 4);
+        assert_eq!(encoded_size(u32::MAX), 4);
     }
 
     // ---- encode ----

@@ -453,12 +453,15 @@ impl<'a> SyncTopic<'a> {
 ///   well formed: a non-empty share name containing no `/`, `+`, or `#`,
 ///   followed by a filter obeying the rules above.
 ///
-/// This is the same check the codec applies when a SUBSCRIBE or UNSUBSCRIBE
-/// is encoded, so a filter accepted here will not be rejected on the way
-/// out. See [`paho_mqtt_codec::topic`] for the underlying functions,
+/// This is the check the codec applies when an MQTT v5 SUBSCRIBE or
+/// UNSUBSCRIBE is encoded, so a filter accepted here will not be rejected
+/// on the way out. On v3.1 and v3.1.1, where `$share` has no special
+/// meaning, the codec also accepts filters such as `$share/x` that this
+/// function refuses. See [`paho_mqtt_codec::topic`] for the underlying functions,
 /// including `split_shared` for taking a shared subscription apart.
 pub fn is_topic_filter_valid(filter: &str) -> bool {
-    !filter.contains('\0') && paho_mqtt_codec::topic::validate_filter(filter).is_ok()
+    !filter.contains('\0')
+        && paho_mqtt_codec::topic::validate_filter(filter, crate::MqttVersion::V5).is_ok()
 }
 
 /// A topic filter.

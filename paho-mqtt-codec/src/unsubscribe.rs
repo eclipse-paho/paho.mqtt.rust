@@ -101,7 +101,7 @@ impl Unsubscribe {
         self.properties.check_context(PacketType::Unsubscribe)?;
         self.properties.encode(dst, ver)?;
         for filter in &self.topic_filters {
-            topic::validate_filter(filter)?;
+            topic::validate_filter(filter, ver)?;
             put_utf8(filter, dst)?;
         }
         Ok(())
@@ -117,7 +117,7 @@ impl Unsubscribe {
         let mut topic_filters = Vec::new();
         while payload.has_remaining() {
             let filter = get_utf8(&mut payload)?;
-            topic::validate_filter(&filter)?;
+            topic::validate_filter(&filter, ver)?;
             topic_filters.push(filter);
         }
 
@@ -647,7 +647,7 @@ mod tests {
         props.push(Property::ReasonString("why".into()));
         let unsub = Unsubscribe::with_properties(1, vec!["a".to_string()], props);
         let mut dst = BytesMut::new();
-        assert_eq!(unsub.encode(&mut dst, v5()), Err(Error::ProtocolError));
+        assert_eq!(unsub.encode(&mut dst, v5()), Err(Error::MalformedPacket));
     }
 
     #[test]
@@ -738,6 +738,6 @@ mod tests {
         props.push(Property::SubscriptionIdentifier(1));
         let ack = UnsubAck::with_properties(1, vec![ReasonCode::Success], props);
         let mut dst = BytesMut::new();
-        assert_eq!(ack.encode(&mut dst, v5()), Err(Error::ProtocolError));
+        assert_eq!(ack.encode(&mut dst, v5()), Err(Error::MalformedPacket));
     }
 }

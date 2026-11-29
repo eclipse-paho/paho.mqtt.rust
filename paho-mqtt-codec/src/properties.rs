@@ -591,8 +591,11 @@ impl Property {
             | SharedSubscriptionAvailable(v) => matches!(v, 0 | 1),
             ReceiveMaximum(n) | TopicAlias(n) => *n > 0,
             MaximumPacketSize(n) => *n > 0,
-            SubscriptionIdentifier(n) => *n > 0,
-            ResponseTopic(t) => !t.bytes().any(|b| b == b'+' || b == b'#'),
+            // A Variable Byte Integer from 1 to 268,435,455 (§3.3.2.3.8).
+            SubscriptionIdentifier(n) => (1..=varlen::MAX_VARLEN).contains(n),
+            // A Topic Name: at least one character, no wildcards
+            // ([MQTT-4.7.3-1], §3.3.2.3.5).
+            ResponseTopic(t) => !t.is_empty() && !t.bytes().any(|b| b == b'+' || b == b'#'),
             _ => true,
         };
         if ok {
@@ -1363,7 +1366,12 @@ impl Properties {
     /// that none repeats where `ctx` forbids it — in practice, that a
     /// `SubscriptionIdentifier` appears at most once outside a PUBLISH
     /// (§3.8.2.1.2) — and that Authentication Data is accompanied by an
-    /// Authentication Method. Returns [`Error::ProtocolError`] otherwise.
+    /// Authentication Method.
+    ///
+    /// A property not allowed in `ctx` is [`Error::MalformedPacket`]: §2.2.2.2
+    /// says *"A Control Packet which contains an Identifier which is not valid
+    /// for its packet type … is a Malformed Packet"*. The other two rules are
+    /// [`Error::ProtocolError`], as their own sections say.
     ///
     /// Packet encoders call this; use it directly when assembling properties
     /// for a packet to catch a misplaced one early.
@@ -1375,7 +1383,7 @@ impl Properties {
         let mut sub_ids = 0usize;
         for p in &self.props {
             if allowed & (1 << (p.property_id() as u8)) == 0 {
-                return Err(Error::ProtocolError);
+                return Err(Error::MalformedPacket); // §2.2.2.2
             }
             if p.property_id() == PropertyId::SubscriptionIdentifier {
                 sub_ids += 1;
@@ -1403,9 +1411,10 @@ impl Properties {
     }
 
     /// Decodes the properties from the wire as [`decode`](Self::decode) does,
-    /// and additionally rejects with [`Error::ProtocolError`] any property the
-    /// specification does not allow in `ctx` (MQTT v5 §2.2.2.2), or a
-    /// `SubscriptionIdentifier` repeated anywhere but a PUBLISH (§3.8.2.1.2).
+    /// and additionally rejects any property the specification does not
+    /// allow in `ctx` with [`Error::MalformedPacket`] (MQTT v5 §2.2.2.2), and
+    /// a `SubscriptionIdentifier` repeated anywhere but a PUBLISH with
+    /// [`Error::ProtocolError`] (§3.8.2.1.2).
     pub fn decode_in<B: Buf>(
         src: &mut B,
         ver: MqttVersion,
@@ -1440,7 +1449,7 @@ impl Properties {
         while payload.has_remaining() {
             let prop = Property::decode(&mut payload)?; // validated
             if allowed & (1 << (prop.property_id() as u8)) == 0 {
-                return Err(Error::ProtocolError);
+                return Err(Error::MalformedPacket); // §2.2.2.2
             }
             seen.note(prop.property_id())?;
             if prop.property_id() == PropertyId::SubscriptionIdentifier {
@@ -2130,7 +2139,7 @@ mod tests {
         assert_eq!(dst.len(), props.encoded_size(v5()));
     }
 
-    // ---- value validation (B8 f) ----
+    // ---- value validation ----
 
     fn encode_one(p: Property) -> Result<()> {
         let mut props = Properties::new();
@@ -2183,13 +2192,66 @@ mod tests {
         assert!(Property::ResponseTopic("a/b".into()).validate().is_ok());
     }
 
+    // A Response Topic is a Topic Name, so it may not be empty.
+    #[test]
+    fn test_validate_response_topic_rejects_empty() {
+        assert_eq!(
+            Property::ResponseTopic(String::new()).validate(),
+            Err(Error::ProtocolError)
+        );
+        assert_eq!(
+            encode_one(Property::ResponseTopic(String::new())),
+            Err(Error::ProtocolError)
+        );
+        // ... and on the wire: identifier 0x08, a zero-length string.
+        assert_eq!(decode_raw(&[0x08, 0x00, 0x00]), Err(Error::ProtocolError));
+    }
+
+    // A Subscription Identifier above the Variable Byte Integer maximum is
+    // out of range, and is refused without the size calculation panicking.
+    #[test]
+    fn test_subscription_identifier_above_max_is_refused() {
+        use crate::varlen::MAX_VARLEN;
+        assert!(
+            Property::SubscriptionIdentifier(MAX_VARLEN)
+                .validate()
+                .is_ok()
+        );
+        for n in [MAX_VARLEN + 1, u32::MAX] {
+            let p = Property::SubscriptionIdentifier(n);
+            assert_eq!(p.validate(), Err(Error::ProtocolError), "{n}");
+            assert_eq!(p.encoded_size(), 5, "{n}");
+
+            let mut props = Properties::new();
+            assert_eq!(props.try_push(p.clone()), Err(Error::ProtocolError));
+            assert!(props.is_empty());
+
+            props.push(p);
+            assert!(!props.is_valid());
+            assert_eq!(
+                encode_one(Property::SubscriptionIdentifier(n)),
+                Err(Error::ProtocolError)
+            );
+        }
+    }
+
+    // Deserializing goes through `push`, which used to reach the size
+    // calculation's debug assertion first.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_deserialize_subscription_identifier_above_max() {
+        let props: Properties =
+            serde_json::from_str(r#"[{"SubscriptionIdentifier":4294967295}]"#).unwrap();
+        assert!(!props.is_valid());
+    }
+
     // A value whose type does not match its identifier used to be buildable
     // (`Property::new(PropertyId::MaximumQoS, PropertyValue::U32(1))`) and was
     // caught only by `validate`. With the identifier in the variant it cannot
     // be written down at all, so the test that covered it is gone: the
     // compiler covers it now.
 
-    // ---- property-to-packet context (G2) ----
+    // ---- property-to-packet context ----
 
     #[test]
     fn test_is_allowed_in_matches_spec_table() {
@@ -2248,7 +2310,7 @@ mod tests {
         let bytes = src.freeze();
         assert_eq!(
             Properties::decode_in(&mut bytes.clone(), v5(), PacketType::Connect),
-            Err(Error::ProtocolError)
+            Err(Error::MalformedPacket)
         );
         assert!(Properties::decode_in(&mut bytes.clone(), v5(), PacketType::ConnAck).is_ok());
         // The context-free decoder still accepts it.
@@ -2262,15 +2324,15 @@ mod tests {
         assert!(props.check_context(PacketType::Publish).is_ok());
         assert_eq!(
             props.check_context(PropertyContext::Will),
-            Err(Error::ProtocolError)
+            Err(Error::MalformedPacket)
         );
         assert_eq!(
             props.check_context(PacketType::Connect),
-            Err(Error::ProtocolError)
+            Err(Error::MalformedPacket)
         );
     }
 
-    // ---- duplicate detection (B8 g) ----
+    // ---- duplicate detection ----
 
     #[test]
     fn test_decode_rejects_duplicate_non_repeatable_property() {
@@ -3865,7 +3927,7 @@ mod tests {
         // A topic alias is a PUBLISH property, not a SUBSCRIBE one.
         assert_eq!(
             p.check_context(PacketType::Subscribe),
-            Err(Error::ProtocolError)
+            Err(Error::MalformedPacket)
         );
     }
 

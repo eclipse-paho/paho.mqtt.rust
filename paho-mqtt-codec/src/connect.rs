@@ -577,8 +577,15 @@ impl ConnAck {
     /// is v3.1, which has no Session Present flag — the whole of byte 1 is
     /// reserved there, so the flag has nowhere to go. See the crate
     /// documentation on version mismatches.
+    ///
+    /// Also returns [`Error::ProtocolError`] if `session_present` is set on a
+    /// refused connection: a server must clear it whenever the reason code
+    /// is not Success (v5 [MQTT-3.2.2-6], v3.1.1 [MQTT-3.2.2-4]). The decoder
+    /// in strict mode rejects the same packet.
     pub fn encode<B: BufMut>(&self, dst: &mut B, ver: MqttVersion) -> Result<()> {
-        if self.session_present && ver == MqttVersion::V3_1 {
+        if self.session_present
+            && (ver == MqttVersion::V3_1 || self.reason_code != ReasonCode::Success)
+        {
             return Err(Error::ProtocolError);
         }
         // Byte 1: connect acknowledge flags (bit 0 = session_present).
@@ -993,17 +1000,44 @@ mod tests {
         assert!(decoded.session_present);
     }
 
-    /// A refused connection may still explain itself. The Session Present
-    /// flag is cleared on decode, since a refused connection resumes nothing
-    /// (MQTT-3.2.2-4), but the reason code and properties come through.
+    /// A refused connection may still explain itself. A server may not set
+    /// Session Present on one (MQTT-3.2.2-6), so encode refuses it; one that
+    /// does anyway has the flag cleared on decode, since a refused
+    /// connection resumes nothing, but the reason code and properties come
+    /// through.
+    // Session Present with a refusal is not encoded on any version
+    // (v5 MQTT-3.2.2-6, v3.1.1 MQTT-3.2.2-4); with Success it is.
+    #[test]
+    fn test_connack_encode_refuses_session_present_with_refusal() {
+        for ver in [v311(), v5()] {
+            let mut dst = BytesMut::new();
+            assert_eq!(
+                ConnAck::new(true, ReasonCode::NotAuthorized).encode(&mut dst, ver),
+                Err(Error::ProtocolError),
+                "{ver:?}"
+            );
+            let mut dst = BytesMut::new();
+            assert!(
+                ConnAck::new(true, ReasonCode::Success)
+                    .encode(&mut dst, ver)
+                    .is_ok()
+            );
+        }
+    }
+
     #[test]
     fn test_connack_with_properties_on_a_refused_connection() {
         let mut props = Properties::new();
         props.push(Property::ReasonString("bad credentials".into()));
-        let ack = ConnAck::with_properties(true, ReasonCode::NotAuthorized, props);
+        let ack = ConnAck::with_properties(true, ReasonCode::NotAuthorized, props.clone());
+        let mut dst = BytesMut::new();
+        assert_eq!(ack.encode(&mut dst, v5()), Err(Error::ProtocolError));
 
+        // Build the packet a non-conforming server would send.
+        let ack = ConnAck::with_properties(false, ReasonCode::NotAuthorized, props);
         let mut dst = BytesMut::new();
         ack.encode(&mut dst, v5()).unwrap();
+        dst[0] |= 0x01; // Session Present
         let decoded = ConnAck::decode(dst.freeze(), v5()).unwrap();
 
         assert_eq!(decoded.reason_code, ReasonCode::NotAuthorized);
@@ -1045,7 +1079,7 @@ mod tests {
         props.push(Property::ContentType("text/plain".into()));
         let ack = ConnAck::with_properties(false, ReasonCode::Success, props);
         let mut dst = BytesMut::new();
-        assert_eq!(ack.encode(&mut dst, v5()), Err(Error::ProtocolError));
+        assert_eq!(ack.encode(&mut dst, v5()), Err(Error::MalformedPacket));
     }
 
     // ======================================================================
@@ -1495,14 +1529,14 @@ mod tests {
         );
     }
 
-    // ---- property context (G2) ----
+    // ---- property context ----
 
     #[test]
     fn test_connect_rejects_connack_only_property() {
         let mut c = Connect::new(v5(), true, "c");
         c.properties.push(Property::MaximumQoS(1));
         let mut dst = BytesMut::new();
-        assert_eq!(c.encode(&mut dst), Err(Error::ProtocolError));
+        assert_eq!(c.encode(&mut dst), Err(Error::MalformedPacket));
     }
 
     #[test]
@@ -1513,7 +1547,7 @@ mod tests {
         will.properties.push(Property::TopicAlias(1));
         c.will = Some(will);
         let mut dst = BytesMut::new();
-        assert_eq!(c.encode(&mut dst), Err(Error::ProtocolError));
+        assert_eq!(c.encode(&mut dst), Err(Error::MalformedPacket));
         // ... while WillDelayInterval belongs there and round-trips.
         let mut c = Connect::new(v5(), true, "c");
         let mut will = Will::new("w", Bytes::new(), QoS::QoS0, false);
@@ -1537,7 +1571,7 @@ mod tests {
         dst.put_u16(0);
         c.properties.encode(&mut dst, v5()).unwrap(); // Properties::encode has no context
         put_utf8("c", &mut dst).unwrap();
-        assert_eq!(Connect::decode(dst.freeze()), Err(Error::ProtocolError));
+        assert_eq!(Connect::decode(dst.freeze()), Err(Error::MalformedPacket));
     }
 
     // ---- field length limits ----
@@ -1657,7 +1691,7 @@ mod tests {
             props,
         ));
         let mut dst = BytesMut::new();
-        assert_eq!(c.encode(&mut dst), Err(Error::ProtocolError));
+        assert_eq!(c.encode(&mut dst), Err(Error::MalformedPacket));
     }
 
     // ---- From<Publish> for Will ----
@@ -1732,7 +1766,7 @@ mod tests {
         let mut c = Connect::new(v5(), true, "cli");
         c.will = Some(will);
         let mut dst = BytesMut::new();
-        assert_eq!(c.encode(&mut dst), Err(Error::ProtocolError));
+        assert_eq!(c.encode(&mut dst), Err(Error::MalformedPacket));
     }
 
     // ---- Connect with properties ----
@@ -1780,7 +1814,7 @@ mod tests {
             .properties(props)
             .finalize();
         let mut dst = BytesMut::new();
-        assert_eq!(c.encode(&mut dst), Err(Error::ProtocolError));
+        assert_eq!(c.encode(&mut dst), Err(Error::MalformedPacket));
     }
 
     // ---- ConnectBuilder ----

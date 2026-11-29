@@ -126,7 +126,7 @@ fn topic_filter(u: &mut Unstructured) -> AResult<String> {
         };
         f = format!("{}{share}/{f}", topic::SHARE_PREFIX);
     }
-    debug_assert!(topic::validate_filter(&f).is_ok(), "{f:?}");
+    debug_assert!(topic::validate_filter(&f, MqttVersion::V5).is_ok(), "{f:?}");
     Ok(f)
 }
 
@@ -370,7 +370,8 @@ fn subscribe(u: &mut Unstructured, ver: MqttVersion) -> AResult<Subscribe> {
     for _ in 0..n {
         let mut s = Subscription::new(topic_filter(u)?, qos(u)?);
         if ver == MqttVersion::V5 {
-            s.no_local = u.arbitrary()?;
+            // No Local is a Protocol Error on a shared subscription.
+            s.no_local = topic::split_shared(&s.topic_filter).is_none() && u.arbitrary()?;
             s.retain_as_published = u.arbitrary()?;
             s.retain_handling = *u.choose(&[
                 RetainHandling::SendOnSubscribe,

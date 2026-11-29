@@ -530,6 +530,12 @@ impl Packet {
         use Packet::*;
 
         let ty = self.packet_type();
+        // AUTH exists only in v5; type 15 is reserved in v3.1 and v3.1.1, as
+        // `from_raw` enforces on the way in. A v5-only feature on v3 is a
+        // ProtocolError, never silently dropped.
+        if ty == PacketType::Auth && ver != MqttVersion::V5 {
+            return Err(Error::ProtocolError);
+        }
         self.check_reason_codes(ty)?;
         let (hdr, remaining) = self.header_and_remaining(ty, ver);
         let remaining = Self::checked_remaining(remaining)?;
@@ -800,9 +806,18 @@ mod tests {
         let mut dst = BytesMut::new();
         pkt.encode(&mut dst, v5()).unwrap();
         assert_eq!(&dst[..], &[PacketType::Auth.header_byte(), 0x00]);
+
+        // ... and it is not encoded for v3 either, by either path.
+        for ver in [MqttVersion::V3_1, v311()] {
+            let mut dst = BytesMut::new();
+            assert_eq!(pkt.encode(&mut dst, ver), Err(Error::ProtocolError));
+            assert!(dst.is_empty());
+            assert_eq!(pkt.encode_split(&mut dst, ver), Err(Error::ProtocolError));
+            assert!(dst.is_empty());
+        }
     }
 
-    // ---- reason codes per packet type (G3) ----
+    // ---- reason codes per packet type ----
 
     #[test]
     fn test_from_raw_rejects_reason_code_from_wrong_packet() {

@@ -535,6 +535,6 @@ mod tests {
         props.push(Property::ContentType("text/plain".into()));
         let d = Disconnect::with_properties(ReasonCode::NormalDisconnection, props);
         let mut dst = BytesMut::new();
-        assert_eq!(d.encode(&mut dst, v5()), Err(Error::ProtocolError));
+        assert_eq!(d.encode(&mut dst, v5()), Err(Error::MalformedPacket));
     }
 }

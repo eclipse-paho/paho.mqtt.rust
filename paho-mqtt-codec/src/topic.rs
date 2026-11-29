@@ -24,14 +24,15 @@
 //! without wildcard characters. A *topic filter* is what a SUBSCRIBE or
 //! UNSUBSCRIBE carries: it may contain the wildcards `+` (one level) and
 //! `#` (all remaining levels), each of which must occupy a whole level, and
-//! `#` must be last. A filter may also be a *shared subscription* of the
-//! form `$share/{ShareName}/{filter}`.
+//! `#` must be last. In MQTT v5 a filter may also be a *shared
+//! subscription* of the form `$share/{ShareName}/{filter}`; v3.1 and v3.1.1
+//! give `$share` no meaning, so there it is an ordinary first level.
 //!
 //! These checks are applied during decode and encode of the packets that
 //! carry topics; they are public so an application can validate a topic
 //! before building a packet, and so a server can extract a share name.
 
-use crate::{Error, Result};
+use crate::{Error, MqttVersion, Result};
 
 /// Prefix of a shared-subscription topic filter.
 pub const SHARE_PREFIX: &str = "$share/";
@@ -49,8 +50,7 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Checks that `filter` is a valid topic filter, including the shared
-/// subscription form.
+/// Checks that `filter` is a valid topic filter for protocol version `ver`.
 ///
 /// Rules (MQTT-4.7.1-1, -2, -3; §4.8.2):
 ///
@@ -58,13 +58,15 @@ pub fn validate_name(name: &str) -> Result<()> {
 /// - `#` may appear only as the last character, and only as a whole level
 ///   (`#`, `a/#`; not `a#` or `a/#/b`);
 /// - `+` may appear only as a whole level (`+`, `a/+/b`; not `a+` or `+b`);
-/// - a shared subscription is `$share/{ShareName}/{filter}` where the share
-///   name is non-empty and contains no `/`, `+`, or `#`, and the remaining
-///   filter obeys the rules above.
+/// - on v5 only, a filter starting `$share/` must be a shared subscription,
+///   `$share/{ShareName}/{filter}`, where the share name is non-empty and
+///   contains no `/`, `+`, or `#`, and the remaining filter obeys the rules
+///   above. On v3.1 and v3.1.1, `$share/x` and `$share//a` are ordinary
+///   filters.
 ///
 /// Returns [`Error::TopicFilterInvalid`] otherwise.
-pub fn validate_filter(filter: &str) -> Result<()> {
-    let filter = if filter.starts_with(SHARE_PREFIX) {
+pub fn validate_filter(filter: &str, ver: MqttVersion) -> Result<()> {
+    let filter = if ver == MqttVersion::V5 && filter.starts_with(SHARE_PREFIX) {
         // Anything that starts like a shared subscription must be one.
         let (share, rest) = split_shared(filter).ok_or(Error::TopicFilterInvalid)?;
         if share.is_empty() || share.bytes().any(|b| matches!(b, b'/' | b'+' | b'#')) {
@@ -101,7 +103,9 @@ pub fn validate_filter(filter: &str) -> Result<()> {
 /// Splits a shared-subscription filter `$share/{ShareName}/{filter}` into
 /// `(ShareName, filter)`. Returns `None` for an ordinary filter.
 ///
-/// No validation is performed; see [`validate_filter`].
+/// No validation is performed; see [`validate_filter`]. Shared subscriptions
+/// exist only in MQTT v5, so a v3 caller should not treat the result as
+/// one.
 pub fn split_shared(filter: &str) -> Option<(&str, &str)> {
     let rest = filter.strip_prefix(SHARE_PREFIX)?;
     let slash = rest.find('/')?;
@@ -159,7 +163,8 @@ mod tests {
             "$share/g/+",
             "$share/g/a/b",
         ] {
-            assert_eq!(validate_filter(ok), Ok(()), "{ok:?}");
+            assert_eq!(validate_filter(ok, MqttVersion::V5), Ok(()), "{ok:?}");
+            assert_eq!(validate_filter(ok, MqttVersion::V3_1_1), Ok(()), "{ok:?}");
         }
     }
 
@@ -176,18 +181,32 @@ mod tests {
             "##",
             "++",
             "#/",
-            "$share//a",   // empty share name
-            "$share/g",    // no filter
-            "$share/g/",   // empty filter
             "$share/g+/a", // wildcard in share name
             "$share/g#/a",
             "$share/a/b/tennis#", // bad inner filter
         ] {
+            for ver in [MqttVersion::V3_1, MqttVersion::V3_1_1, MqttVersion::V5] {
+                assert_eq!(
+                    validate_filter(bad, ver),
+                    Err(Error::TopicFilterInvalid),
+                    "{bad:?} {ver:?}"
+                );
+            }
+        }
+    }
+
+    // Malformed shared subscriptions on v5 are ordinary, valid filters on v3,
+    // where `$share` has no special meaning.
+    #[test]
+    fn test_share_prefix_is_only_special_on_v5() {
+        for f in ["$share//a", "$share/g", "$share/g/", "$share/x"] {
             assert_eq!(
-                validate_filter(bad),
+                validate_filter(f, MqttVersion::V5),
                 Err(Error::TopicFilterInvalid),
-                "{bad:?}"
+                "{f:?}"
             );
+            assert_eq!(validate_filter(f, MqttVersion::V3_1_1), Ok(()), "{f:?}");
+            assert_eq!(validate_filter(f, MqttVersion::V3_1), Ok(()), "{f:?}");
         }
     }
 
