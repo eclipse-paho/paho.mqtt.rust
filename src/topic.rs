@@ -487,18 +487,14 @@ impl TopicFilter {
     /// This can fail if the filter is not correct, such as having a '#'
     /// wildcard in anyplace other than the last field, or if
     ///
-    /// A shared subscription, `$share/{ShareName}/{filter}`, is held as its
-    /// `{filter}`, since that is what topics are matched against: the
-    /// server delivers to it the messages that filter matches.
+    /// A shared subscription, `$share/{ShareName}/{filter}`, keeps the
+    /// whole filter, so that it prints as it was given, and matches topics
+    /// as its `{filter}` does; see [`matches`](Self::matches).
     pub fn new<S: Into<String>>(filter: S) -> Result<Self> {
-        let mut filter = filter.into();
+        let filter = filter.into();
 
         if !is_topic_filter_valid(&filter) {
             return Err(Error::BadTopicFilter);
-        }
-        let inner = crate::topic_matcher::matching_part(&filter);
-        if inner.len() != filter.len() {
-            filter = inner.to_string();
         }
 
         // If the topic contains any wildcards.
@@ -515,15 +511,8 @@ impl TopicFilter {
     }
 
     /// Creates a new topic filter from the string without checking it.
-    ///
-    /// A shared subscription is held as its `{filter}`, as with
-    /// [`new`](Self::new).
     pub fn new_unchecked<S: Into<String>>(filter: S) -> Self {
-        let mut filter = filter.into();
-        let inner = crate::topic_matcher::matching_part(&filter);
-        if inner.len() != filter.len() {
-            filter = inner.to_string();
-        }
+        let filter = filter.into();
 
         if filter.ends_with('#') || filter.contains('+') {
             Self::Fields(filter.split('/').map(String::from).collect())
@@ -550,12 +539,24 @@ impl TopicFilter {
     ///
     /// This is the same as [`is_match`](Self::is_match), but uses a more
     /// consistent function name with other topic matchers.
+    ///
+    /// A shared subscription, `$share/{ShareName}/{filter}`, matches as its
+    /// `{filter}` does, which is what an MQTT v5 server delivers to it. This
+    /// is the v5 reading: v3.1 and v3.1.1 give `$share` no meaning, so a v3
+    /// filter that happens to start with `$share/` is matched the v5 way too.
     pub fn matches(&self, topic: &str) -> bool {
-        use crate::topic_matcher::topic_matches_iter;
+        use crate::topic_matcher::{matching_part, topic_matches_iter};
         match self {
-            Self::Topic(filter) => topic == filter,
+            Self::Topic(filter) => topic == matching_part(filter),
             Self::Fields(fields) => {
-                topic_matches_iter(fields.iter().map(|s| s.as_str()), topic.split('/'))
+                // `$share`, the share name, then the filter proper: the
+                // fields `split_shared` would take apart.
+                let skip = if fields.len() > 2 && fields[0] == "$share" {
+                    2
+                } else {
+                    0
+                };
+                topic_matches_iter(fields[skip..].iter().map(|s| s.as_str()), topic.split('/'))
             }
         }
     }
@@ -676,6 +677,16 @@ mod tests {
         assert!(f.matches("a/b"));
         assert!(TopicFilter::new_unchecked("$share/g/#").matches("a/b"));
         assert!(TopicFilter::new("$share/group").is_err());
+
+        // It keeps, and prints, the whole filter: what is subscribed to.
+        for filter in ["$share/group/a/+", "$share/group/a/b", "$share/g/#"] {
+            assert_eq!(TopicFilter::new(filter).unwrap().to_string(), filter);
+            assert_eq!(TopicFilter::new_unchecked(filter).to_string(), filter);
+        }
+        assert_eq!(
+            TopicFilter::new("$share/group/a/+").unwrap().num_fields(),
+            4
+        );
     }
 
     #[test]

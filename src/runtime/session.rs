@@ -273,10 +273,12 @@ impl InboundGate {
 ///
 /// On v5, a handshake that fails because of the server — a packet that
 /// will not decode, or one that breaks the protocol — is answered with a
-/// DISCONNECT saying why before the connection closes (§4.13), and one the
-/// [`AuthHandler`](crate::AuthHandler) abandons with 0x80 Unspecified error
-/// (§4.12: the client may close the connection at any point, and may send
-/// a DISCONNECT first). Best-effort, and bounded by [`CLOSE_CAP`].
+/// DISCONNECT saying why before the connection closes (§4.13). A failure of
+/// the client's own — the [`AuthHandler`](crate::AuthHandler) giving up, or
+/// an answer that will not encode — gets 0x80 Unspecified error instead,
+/// since the server did nothing wrong (§4.12: the client may close the
+/// connection at any point, and may send a DISCONNECT first). Best-effort,
+/// and bounded by [`CLOSE_CAP`].
 async fn recv_connack<B: Backend>(
     reader: &mut B::Reader,
     writer: &mut B::Writer,
@@ -284,11 +286,11 @@ async fn recv_connack<B: Backend>(
     p: &ConnectParams,
     last_sent: &mut Instant,
 ) -> Result<ConnAck> {
-    let mut handler_failed = false;
-    let res = recv_connack_inner::<B>(reader, writer, buf, p, last_sent, &mut handler_failed).await;
+    let mut own_fault = false;
+    let res = recv_connack_inner::<B>(reader, writer, buf, p, last_sent, &mut own_fault).await;
     if let Err(e) = &res
         && p.ver.is_v5()
-        && let Some(rc) = if handler_failed {
+        && let Some(rc) = if own_fault {
             Some(ReasonCode::UnspecifiedError)
         } else {
             disconnect_reason(e)
@@ -299,15 +301,15 @@ async fn recv_connack<B: Backend>(
     res
 }
 
-/// The body of [`recv_connack`]. `handler_failed` is set when the error is
-/// the authentication handler's rather than the server's.
+/// The body of [`recv_connack`]. `own_fault` is set when the error is the
+/// client's own rather than the server's.
 async fn recv_connack_inner<B: Backend>(
     reader: &mut B::Reader,
     writer: &mut B::Writer,
     buf: &mut BytesMut,
     p: &ConnectParams,
     last_sent: &mut Instant,
-    handler_failed: &mut bool,
+    own_fault: &mut bool,
 ) -> Result<ConnAck> {
     loop {
         if B::read_buf(reader, buf).await? == 0 {
@@ -338,6 +340,7 @@ async fn recv_connack_inner<B: Backend>(
                 // arrives or either side gives up (§4.12).
                 Packet::Auth(auth) if auth.reason_code == ReasonCode::ContinueAuthentication => {
                     check_auth_method(p, &auth.properties)?;
+                    check_problem_props(&auth.properties, problem_info_requested(p))?;
                     let Some(handler) = &p.auth else {
                         // `ConnectOptions::check` pairs a handler with every
                         // method, so a method-less CONNECT is the case here,
@@ -352,10 +355,12 @@ async fn recv_connack_inner<B: Backend>(
                             data: crate::auth::auth_data(&auth.properties),
                             props: &auth.properties,
                         })
-                        .inspect_err(|_| *handler_failed = true)?;
+                        .inspect_err(|_| *own_fault = true)?;
                     let reply = auth_response(p, data);
                     let mut out = BytesMut::with_capacity(64);
-                    Packet::Auth(reply).encode(&mut out, p.ver)?;
+                    Packet::Auth(reply)
+                        .encode(&mut out, p.ver)
+                        .inspect_err(|_| *own_fault = true)?;
                     B::write_all(writer, &out).await?;
                     B::flush(writer).await?;
                     *last_sent = Instant::now();
@@ -367,6 +372,45 @@ async fn recv_connack_inner<B: Backend>(
             }
         }
     }
+}
+
+/// Whether the CONNECT asked for problem information: its Request Problem
+/// Information property, 1 when absent (§3.1.2.11.7).
+fn problem_info_requested(p: &ConnectParams) -> bool {
+    p.props
+        .get_byte(PropertyId::RequestProblemInformation)
+        .is_none_or(|b| b != 0)
+}
+
+/// With Request Problem Information 0 in the CONNECT (`requested` false),
+/// the server may put a Reason String or User Property only on a PUBLISH,
+/// CONNACK or DISCONNECT; anywhere else, an AUTH of the handshake included,
+/// it is a Protocol Error (MQTT-3.1.2-29).
+fn check_problem_info(packet: &Packet, requested: bool) -> Result<()> {
+    let props = match packet {
+        Packet::PubAck(a) | Packet::PubRec(a) | Packet::PubRel(a) | Packet::PubComp(a) => {
+            &a.properties
+        }
+        Packet::SubAck(a) => &a.properties,
+        Packet::UnsubAck(a) => &a.properties,
+        Packet::Auth(a) => &a.properties,
+        _ => return Ok(()),
+    };
+    check_problem_props(props, requested)
+}
+
+/// [`check_problem_info`] for the properties of a packet that may not carry
+/// problem information unasked.
+fn check_problem_props(props: &Properties, requested: bool) -> Result<()> {
+    if requested {
+        return Ok(());
+    }
+    if props.contains(PropertyId::ReasonString) || props.contains(PropertyId::UserProperty) {
+        return Err(Error::ProtocolViolation(
+            "problem information the CONNECT asked the server not to send",
+        ));
+    }
+    Ok(())
 }
 
 /// Checks the Authentication Method in an AUTH or a successful CONNACK
@@ -1905,9 +1949,9 @@ impl<B: Backend> Session<B> {
     }
 
     /// Persists `pub_pkt`, which differs from the frame just queued for
-    /// it, as the outbound entry for `id`, with its re-send `order`. The frame is held back until the
-    /// store has it, as [`persist_last_frame`](Self::persist_last_frame)
-    /// holds it.
+    /// it, as the outbound entry for `id`, with its re-send `order`. The
+    /// frame is held back until the store has it, as
+    /// [`persist_last_frame`](Self::persist_last_frame) holds it.
     fn persist_publish(&mut self, id: u16, packet: &Packet, order: u64) {
         if !self.persist.is_some() {
             return;
@@ -2764,8 +2808,20 @@ impl<B: Backend> Session<B> {
                 // PUBRELs are re-sent in the order their PUBRECs came
                 // (MQTT-4.6.0-4), not that of the original PUBLISHes, so
                 // the message takes its place in the order from here.
-                let order = self.state.take_seq();
-                if let Some(inflight) = self.state.mark_sent(rec.packet_id) {
+                // A repeated PUBREC is answered with the PUBREL again, and
+                // changes nothing else: the message keeps the place its
+                // first PUBREC gave it, and the store already holds the
+                // PUBREL.
+                let first = self
+                    .state
+                    .inflight
+                    .get(&rec.packet_id)
+                    .map(|r| matches!(r.phase, PublishPhase::AwaitingAck(_)));
+                if first == Some(false) {
+                    self.queue_reply(&Packet::PubRel(PubAck::new(rec.packet_id)))?;
+                } else if first == Some(true) {
+                    let order = self.state.take_seq();
+                    let inflight = self.state.mark_sent(rec.packet_id).expect("checked above");
                     inflight.phase = PublishPhase::AwaitingPubComp;
                     inflight.seq = order;
                     self.queue_reply(&Packet::PubRel(PubAck::new(rec.packet_id)))?;
@@ -2988,24 +3044,7 @@ impl<B: Backend> Session<B> {
     /// a Reason String or User Property only on a PUBLISH, CONNACK or
     /// DISCONNECT; anywhere else it is a Protocol Error (MQTT-3.1.2-29).
     fn check_problem_info(&self, packet: &Packet) -> Result<()> {
-        if self.limits.problem_info {
-            return Ok(());
-        }
-        let props = match packet {
-            Packet::PubAck(a) | Packet::PubRec(a) | Packet::PubRel(a) | Packet::PubComp(a) => {
-                &a.properties
-            }
-            Packet::SubAck(a) => &a.properties,
-            Packet::UnsubAck(a) => &a.properties,
-            Packet::Auth(a) => &a.properties,
-            _ => return Ok(()),
-        };
-        if props.contains(PropertyId::ReasonString) || props.contains(PropertyId::UserProperty) {
-            return Err(Error::ProtocolViolation(
-                "problem information the CONNECT asked the server not to send",
-            ));
-        }
-        Ok(())
+        check_problem_info(packet, self.limits.problem_info)
     }
 
     /// How many inbound QoS 1/2 messages have not had their PUBACK or
@@ -5347,6 +5386,16 @@ mod tests {
         s.handle_packet(Packet::PubRec(PubAck::new(a))).unwrap();
         assert_eq!(s.state.resend_order(), [b, c, a].map(Resend::Publish));
 
+        // A repeated PUBREC is answered again but keeps the place the first
+        // one gave, and writes nothing to the store.
+        let before = persist::call(&store, |st| st.get(&format!("s{c}"))).unwrap();
+        s.out.clear();
+        s.handle_packet(Packet::PubRec(PubAck::new(c))).unwrap();
+        assert_eq!(s.state.resend_order(), [b, c, a].map(Resend::Publish));
+        assert!(!s.out.is_empty(), "the PUBREL goes again");
+        let after = persist::call(&store, |st| st.get(&format!("s{c}"))).unwrap();
+        assert_eq!(before, after);
+
         // A restart reads the same order back from the store.
         let entries = persist::call(&store, read_store).unwrap();
         let mut state = SessionState::default();
@@ -5654,10 +5703,8 @@ mod tests {
         s.handle_packet(inbound(QoS::QoS0, None)).unwrap();
         for p in [inbound(QoS::QoS1, Some(3)), inbound(QoS::QoS2, Some(3))] {
             let res = s.handle_packet(p);
-            assert!(
-                matches!(&res, Err(e) if disconnect_reason(e) == Some(ReasonCode::ReceiveMaximumExceeded)),
-                "{res:?}"
-            );
+            let rc = res.as_ref().err().and_then(disconnect_reason);
+            assert_eq!(rc, Some(ReasonCode::ReceiveMaximumExceeded), "{res:?}");
         }
         // A PUBREL releases one, and makes room.
         s.handle_packet(Packet::PubRel(PubAck::new(1))).unwrap();

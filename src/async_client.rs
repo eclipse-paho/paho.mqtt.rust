@@ -49,7 +49,6 @@ use crate::{
     ReasonCode, SubscribeManyToken, SubscribeOptions, SubscribeToken, SyncReceiver,
     UnsubscribeManyToken, UnsubscribeToken, UserData,
     error::{Error, Result, TlsError},
-    is_topic_filter_valid,
     persistence::ClientPersistence,
     runtime::{
         Command, ConnectParams, OfflineConfig, RtOwnership, ServerAddr, Sink, StateView,
@@ -72,22 +71,23 @@ use std::{
 
 /////////////////////////////////////////////////////////////////////////////
 
-/// Constructs a boxed, mutex-wrapped persistence store from a `PersistenceType`.
-///
-/// Returns `None` when `typ` is `PersistenceType::None`.
-/// Checks the topic filters of a SUBSCRIBE or UNSUBSCRIBE before it is sent.
+/// Checks the topic filters of a SUBSCRIBE or UNSUBSCRIBE before it is sent
+/// on a connection using `ver`.
 ///
 /// The codec would refuse to encode either packet with no filters, or with
 /// one that breaks the rules of §4.7, so this reports it to the caller
-/// instead of leaving it to fail on the token.
-fn check_filters<I, S>(filters: I) -> Result<()>
+/// instead of leaving it to fail on the token. The rules are the version's:
+/// `$share/...` must be a well-formed shared subscription on v5, and is an
+/// ordinary filter on v3.
+fn check_filters<I, S>(filters: I, ver: MqttVersion) -> Result<()>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
     let mut any = false;
     for f in filters {
-        if !is_topic_filter_valid(f.as_ref()) {
+        let f = f.as_ref();
+        if f.contains('\0') || paho_mqtt_codec::topic::validate_filter(f, ver).is_err() {
             return Err(Error::BadTopicFilter);
         }
         any = true;
@@ -113,6 +113,9 @@ fn check_packet_props(props: &Properties, ty: paho_mqtt_codec::PacketType) -> Re
     )))
 }
 
+/// Constructs a boxed, mutex-wrapped persistence store from a `PersistenceType`.
+///
+/// Returns `None` when `typ` is `PersistenceType::None`.
 fn make_persistence(
     typ: PersistenceType,
     sync: bool,
@@ -750,9 +753,10 @@ impl AsyncClient {
     /// a DISCONNECT — one only a server sends, such as `ServerShuttingDown`
     /// or `SessionTakenOver`, or one a DISCONNECT cannot carry at all — a
     /// property a DISCONNECT cannot carry, or a non-zero Session Expiry
-    /// Interval when the CONNECT asked for 0 ([`Error::InvalidArgument`]); or a client whose background session
-    /// has shut down ([`Error::Disconnected`]). Either way the message
-    /// stream is left open.
+    /// Interval when the CONNECT asked for 0 ([`Error::InvalidArgument`]);
+    /// or a client whose background session has shut down
+    /// ([`Error::Disconnected`]). Either way the message stream is left
+    /// open.
     ///
     /// On success the returned token tracks the disconnect itself. A
     /// DISCONNECT too large for the server is sent without its Reason String
@@ -1088,7 +1092,7 @@ impl AsyncClient {
         P: Into<Option<Properties>>,
     {
         let topic = topic.into();
-        check_filters([&topic])?;
+        check_filters([&topic], self.mqtt_version())?;
         let qos = qos.try_into().map_err(Into::into)?;
         let opts: SubscribeOptions = opts.into();
         let props = props.into().unwrap_or_default();
@@ -1270,7 +1274,7 @@ impl AsyncClient {
         if !opts.is_empty() && opts.len() != n {
             return Err(Error::InvalidArgument("topics/opts length mismatch".into()));
         }
-        check_filters(topics)?;
+        check_filters(topics, self.mqtt_version())?;
 
         let props = props.into().unwrap_or_default();
         self.require_v5_for_props(&props)?;
@@ -1394,7 +1398,7 @@ impl AsyncClient {
         S: Into<String>,
     {
         let topic = topic.into();
-        check_filters([&topic])?;
+        check_filters([&topic], self.mqtt_version())?;
         self.require_v5_for_props(&props)?;
         check_packet_props(&props, paho_mqtt_codec::PacketType::Unsubscribe)?;
 
@@ -1490,7 +1494,7 @@ impl AsyncClient {
     where
         T: AsRef<str>,
     {
-        check_filters(topics)?;
+        check_filters(topics, self.mqtt_version())?;
         self.require_v5_for_props(&props)?;
         check_packet_props(&props, paho_mqtt_codec::PacketType::Unsubscribe)?;
 
@@ -3240,6 +3244,23 @@ mod tests {
         for f in ["#", "+", "a/+/b", "a/#", "$share/g/a/#", "/"] {
             assert!(cli.try_subscribe(f, 1).is_ok(), "{f:?}");
         }
+
+        // On v3, `$share` means nothing, so what v5 would call a malformed
+        // shared subscription is an ordinary filter; the rest still apply.
+        let v3 = AsyncClient::new(
+            CreateOptionsBuilder::new()
+                .server_uri("mqtt://localhost:1883")
+                .mqtt_version(MqttVersion::V3_1_1)
+                .finalize(),
+        )
+        .unwrap();
+        for f in ["$share//a", "$share/x", "$share/g/"] {
+            assert!(bad(cli.try_subscribe(f, 1).map(drop)), "v5 {f:?}");
+            assert!(v3.try_subscribe(f, 1).is_ok(), "v3 {f:?}");
+            assert!(v3.try_unsubscribe(f).is_ok(), "v3 {f:?}");
+        }
+        assert!(bad(v3.try_subscribe("a/#/b", 1).map(drop)));
+        assert!(bad(v3.try_subscribe("a\0b", 1).map(drop)));
     }
 
     /// (Un)subscribe properties are checked when the call is made: one the

@@ -37,6 +37,11 @@ use std::{collections::HashMap, str::Split};
 /// `{filter}` does: the server delivers messages on topics that filter
 /// matches, and the share name only says which group of subscribers takes
 /// turns at them.
+///
+/// That is the MQTT v5 reading, and it applies whatever the version: v3.1
+/// and v3.1.1 give `$share` no meaning, so a v3 filter that happens to start
+/// with `$share/` is matched the v5 way too. The same holds for
+/// [`TopicMatcher`] and [`TopicFilter`](crate::TopicFilter).
 pub fn topic_matches(filter: &str, topic: &str) -> bool {
     topic_matches_iter(matching_part(filter).split('/'), topic.split('/'))
 }
@@ -220,7 +225,8 @@ type NodeIterMut<'a, T> = Box<dyn Iterator<Item = (&'a str, &'a mut T)> + 'a>;
 /// whole filter, so [`get`](Self::get) and [`remove`](Self::remove) take it
 /// as it was inserted and two groups on one filter are two entries; but it
 /// matches topics as its `{filter}` does, which is how the server delivers
-/// to it.
+/// to it. That is the MQTT v5 reading, applied whatever the version; see
+/// [`topic_matches`].
 ///
 /// When using MQTT v5, subscription identifiers would be more efficient
 /// and solve the problem of multiple overlapped callbacks. See:

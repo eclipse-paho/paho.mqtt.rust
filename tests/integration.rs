@@ -2196,6 +2196,71 @@ fn test_v5_client_only_packet_from_the_server_ends_the_connection() {
     assert!(!cli.is_connected());
 }
 
+/// An answer of the client's own that cannot be sent — auth data over the
+/// 65 535 bytes a binary field holds — fails the connect, and the broker
+/// is told the fault was the client's (0x80), not blamed for it.
+#[test]
+fn test_v5_unsendable_auth_answer_is_the_clients_fault() {
+    use mqtt::paho_mqtt_codec::{Auth, Packet, Property, ReasonCode};
+
+    let broker = common::spawn_broker(move |pkt| match pkt {
+        Packet::Connect(_) => {
+            let mut props = mqtt::Properties::new();
+            props.push(Property::AuthenticationMethod("SCRAM-TEST".into()));
+            vec![Packet::Auth(Auth::new(
+                ReasonCode::ContinueAuthentication,
+                props,
+            ))]
+        }
+        _ => vec![],
+    });
+    let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+    let opts = mqtt::ConnectOptionsBuilder::new_v5()
+        .properties(auth_method_props("SCRAM-TEST"))
+        .auth_handler(|_| Ok(vec![0u8; 70_000]))
+        .finalize();
+    assert!(cli.connect(opts).wait().is_err());
+    assert!(broker.wait_until(TIMEOUT, |_| !disconnect_codes(&broker).is_empty()));
+    assert_eq!(disconnect_codes(&broker), [ReasonCode::UnspecifiedError]);
+    broker.join();
+}
+
+/// With Request Problem Information 0, an AUTH challenge may not carry a
+/// Reason String or User Property (MQTT-3.1.2-29), during the handshake
+/// as after it.
+#[test]
+fn test_v5_problem_information_in_the_handshake() {
+    use mqtt::paho_mqtt_codec::{Auth, Packet, Property, ReasonCode};
+
+    let broker = common::spawn_broker(move |pkt| match pkt {
+        Packet::Connect(_) => {
+            let mut props = mqtt::Properties::new();
+            props.push(Property::AuthenticationMethod("SCRAM-TEST".into()));
+            props.push(Property::ReasonString("step one".into()));
+            vec![Packet::Auth(Auth::new(
+                ReasonCode::ContinueAuthentication,
+                props,
+            ))]
+        }
+        _ => vec![],
+    });
+    let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+    let mut props = auth_method_props("SCRAM-TEST");
+    props.push(Property::RequestProblemInformation(0));
+    let opts = mqtt::ConnectOptionsBuilder::new_v5()
+        .properties(props)
+        .auth_handler(|_| panic!("the challenge is refused before the handler sees it"))
+        .finalize();
+    let res = cli.connect(opts).wait();
+    assert!(
+        matches!(res, Err(mqtt::Error::ProtocolViolation(_))),
+        "{res:?}"
+    );
+    assert!(broker.wait_until(TIMEOUT, |_| !disconnect_codes(&broker).is_empty()));
+    assert_eq!(disconnect_codes(&broker), [ReasonCode::ProtocolError]);
+    broker.join();
+}
+
 /// The server must echo the CONNECT's Authentication Method in every AUTH
 /// and in a successful CONNACK, and name none if the CONNECT named none
 /// (MQTT-4.12.0-5, -6). Otherwise the connect fails, and the broker is told
