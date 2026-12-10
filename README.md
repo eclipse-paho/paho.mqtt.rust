@@ -172,7 +172,7 @@ let conn_opts = mqtt::ConnectOptionsBuilder::new()
 - `enable_server_cert_auth` — whether the certificate chain is verified at all. Leave it on.
 - `verify` — whether the certificate must name the host you connected to. Turning it off keeps the chain check and waives only the identity check, for a broker reached by IP address or through a tunnel.
 
-The `openssl` feature swaps in the system OpenSSL with the same `TlsOptions` API. It exists for environments that require a FIPS-validated or organisation-supplied TLS stack. Password-protected private keys work only with OpenSSL; rustls cannot decrypt them.
+The `openssl` feature swaps in the system OpenSSL with the same `TlsOptions` API. It exists for environments that require a FIPS-validated or organisation-supplied TLS stack. Password-protected private keys work with both: OpenSSL reads every format it knows, rustls takes encrypted PKCS#8 (`ENCRYPTED PRIVATE KEY`, PBES2 with AES-CBC or 3DES-CBC) but not the legacy `Proc-Type: 4,ENCRYPTED` keys, which `openssl pkcs8 -topk8 -v2 aes-256-cbc` converts.
 
 ## MQTT v5
 

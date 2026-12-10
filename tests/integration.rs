@@ -1430,7 +1430,7 @@ fn test_wss_connect_publish() {
 
 /// A broker may require a certificate from the client as well. Presenting one
 /// gets in; omitting it does not.
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "tls", feature = "openssl"))]
 #[test]
 fn test_mutual_tls() {
     use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode};
@@ -1482,6 +1482,119 @@ fn test_mutual_tls() {
             res.is_err(),
             "a broker requiring a client certificate must refuse one that has none, got {res:?}"
         );
+    }
+}
+
+/// An encrypted PKCS#8 client key is decrypted with the private key password,
+/// with rustls as with OpenSSL. A missing or wrong password fails the connect
+/// with a TLS error before anything is sent, and so does the legacy OpenSSL
+/// key encryption with rustls, which cannot read it.
+#[cfg(any(feature = "tls", feature = "openssl"))]
+#[test]
+fn test_mutual_tls_encrypted_key() {
+    use mqtt::TlsErrorKind::{Config, Unsupported};
+    use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode};
+    use std::io::Write;
+
+    let accepting = |pkt: &Packet| match pkt {
+        Packet::Connect(_) => vec![Packet::ConnAck(ConnAck::new(false, ReasonCode::Success))],
+        _ => vec![],
+    };
+    let write = |contents: &str| {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(contents.as_bytes()).unwrap();
+        f.into_temp_path()
+    };
+
+    let certs = common::TestCerts::new("broker.invalid");
+    let encrypted = pkcs8::PrivateKeyInfoRef::try_from(certs.client_key_der.as_slice())
+        .unwrap()
+        .encrypt("secret")
+        .unwrap()
+        .to_pem("ENCRYPTED PRIVATE KEY", pkcs8::LineEnding::LF)
+        .unwrap();
+    let encrypted_file = write(&encrypted);
+
+    let connect = |uri: &str, key: &std::path::Path, password: &str| {
+        let tls = mqtt::TlsOptionsBuilder::new()
+            .trust_store(certs.ca_path())
+            .key_store(&certs.client_cert_file)
+            .private_key(key)
+            .private_key_password(password)
+            .verify(false) // the certificate names broker.invalid, we dial 127.0.0.1
+            .finalize();
+        let opts = mqtt::ConnectOptionsBuilder::new()
+            .tls_options(tls)
+            .connect_timeout(Duration::from_secs(5))
+            .finalize();
+        mqtt::AsyncClient::new(uri.to_string())
+            .unwrap()
+            .connect(opts)
+            .wait_for(Duration::from_secs(10))
+    };
+    let kind = |res: &mqtt::Result<mqtt::ConnectResponse>| match res {
+        Err(mqtt::Error::Tls(e)) => Some(e.kind()),
+        _ => None,
+    };
+
+    // The right password, and the key in the key store file next to the
+    // certificate.
+    {
+        let broker = common::spawn_mtls_broker(&certs, accepting);
+        connect(&broker.uri, &encrypted_file, "secret")
+            .expect("an encrypted key with its password should connect");
+        broker.join();
+    }
+    {
+        let cert = std::fs::read_to_string(&certs.client_cert_file).unwrap();
+        let bundle = write(&format!("{cert}{}", encrypted.as_str()));
+        let broker = common::spawn_mtls_broker(&certs, accepting);
+        let tls = mqtt::TlsOptionsBuilder::new()
+            .trust_store(certs.ca_path())
+            .key_store(&bundle)
+            .private_key_password("secret")
+            .verify(false)
+            .finalize();
+        let opts = mqtt::ConnectOptionsBuilder::new()
+            .tls_options(tls)
+            .connect_timeout(Duration::from_secs(5))
+            .finalize();
+        mqtt::AsyncClient::new(broker.uri.clone())
+            .unwrap()
+            .connect(opts)
+            .wait_for(Duration::from_secs(10))
+            .expect("an encrypted key in the key store should connect");
+        broker.join();
+    }
+
+    // A plaintext key with a password set is used as it is.
+    {
+        let broker = common::spawn_mtls_broker(&certs, accepting);
+        connect(&broker.uri, &certs.client_key_file, "secret")
+            .expect("a plaintext key ignores the password");
+        broker.join();
+    }
+
+    // Refused before the connection is made: nothing listens on port 1.
+    let res = connect("ssl://127.0.0.1:1", &encrypted_file, "");
+    assert_eq!(kind(&res), Some(Config), "no password: {res:?}");
+    let res = connect("ssl://127.0.0.1:1", &encrypted_file, "wrong");
+    assert_eq!(kind(&res), Some(Config), "wrong password: {res:?}");
+
+    let legacy = write(
+        "-----BEGIN RSA PRIVATE KEY-----\n\
+         Proc-Type: 4,ENCRYPTED\n\
+         DEK-Info: AES-256-CBC,00112233445566778899AABBCCDDEEFF\n\
+         \n\
+         AAAA\n\
+         -----END RSA PRIVATE KEY-----\n",
+    );
+    let res = connect("ssl://127.0.0.1:1", &legacy, "secret");
+    if cfg!(feature = "tls") {
+        assert_eq!(kind(&res), Some(Unsupported), "legacy encryption: {res:?}");
+    } else {
+        // OpenSSL reads the format; this key's data is no key at all
+        assert_eq!(kind(&res), Some(Config), "legacy encryption: {res:?}");
     }
 }
 
@@ -2540,7 +2653,7 @@ mod tls_verify {
         assert_eq!(tls_kind(&res), Some(CertificateNotYetValid), "got {res:?}");
     }
 
-    /// Two refusals particular to rustls, both before any connection is made.
+    /// A refusal particular to rustls, before any connection is made.
     #[cfg(any(feature = "tls", feature = "smol-tls"))]
     #[test]
     fn test_tls_rustls_refusals() {
@@ -2553,16 +2666,6 @@ mod tls_verify {
                 .connect(opts)
                 .wait_for(TIMEOUT)
         };
-
-        let tls = mqtt::TlsOptionsBuilder::new()
-            .private_key_password("secret")
-            .finalize();
-        let res = connect("ssl://127.0.0.1:1", tls);
-        assert_eq!(
-            tls_kind(&res),
-            Some(mqtt::TlsErrorKind::Unsupported),
-            "got {res:?}"
-        );
 
         let res = connect("ssl://a..b:8883", mqtt::TlsOptionsBuilder::new().finalize());
         assert_eq!(

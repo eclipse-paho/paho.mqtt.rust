@@ -285,7 +285,14 @@ impl fmt::Debug for TlsOptions {
             .field("trust_store", &self.trust_store)
             .field("key_store", &self.key_store)
             .field("private_key", &self.private_key)
-            .field("private_key_password", &self.private_key_password)
+            .field(
+                "private_key_password",
+                &if self.private_key_password.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
             .field("enabled_cipher_suites", &self.enabled_cipher_suites)
             .field("enable_server_cert_auth", &self.enable_server_cert_auth)
             .field("version", &self.version)
@@ -355,6 +362,13 @@ impl TlsOptionsBuilder {
     }
 
     /// The password to load the client's private key if it's encrypted.
+    ///
+    /// With rustls, the key must be encrypted PKCS#8
+    /// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, PBES2 with AES-CBC or
+    /// 3DES-CBC); the legacy OpenSSL encryption (`Proc-Type: 4,ENCRYPTED`)
+    /// fails the connect with [`TlsErrorKind::Unsupported`](crate::TlsErrorKind)
+    /// and can be converted with `openssl pkcs8 -topk8 -v2 aes-256-cbc`.
+    /// OpenSSL reads both. A key that is not encrypted ignores the password.
     pub fn private_key_password<S>(&mut self, private_key_password: S) -> &mut Self
     where
         S: Into<String>,

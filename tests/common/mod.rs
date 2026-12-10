@@ -294,6 +294,9 @@ pub struct TestCerts {
     /// PEM file holding that certificate's private key, for
     /// `TlsOptions::private_key`.
     pub client_key_file: tempfile::TempPath,
+    /// That private key as PKCS#8 DER, for tests that store it another way
+    /// (encrypted, say).
+    pub client_key_der: Vec<u8>,
     ca_der: Vec<u8>,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
@@ -371,6 +374,7 @@ impl TestCerts {
             ca_file: write(ca_cert.pem()),
             client_cert_file: write(client_cert.pem()),
             client_key_file: write(client_key.serialize_pem()),
+            client_key_der: client_key.serialize_der(),
             ca_der: ca_cert.der().to_vec(),
             cert_der: cert.der().to_vec(),
             key_der: key.serialize_der(),
@@ -384,8 +388,9 @@ impl TestCerts {
 }
 
 /// Starts a TLS broker that additionally *requires* a client certificate
-/// signed by the test CA, for exercising mutual TLS.
-#[cfg(feature = "tls")]
+/// signed by the test CA, for exercising mutual TLS. The broker is rustls
+/// (a dev-dependency), so it serves the OpenSSL client as well.
+#[cfg(any(feature = "tls", feature = "openssl"))]
 pub fn spawn_mtls_broker<F>(certs: &TestCerts, handler: F) -> ScriptedBroker
 where
     F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
