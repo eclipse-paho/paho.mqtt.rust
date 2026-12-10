@@ -272,8 +272,8 @@ fn filter_cipher_suites(spec: &str) -> Result<Vec<rustls::SupportedCipherSuite>>
 /// * `trust_store` — PEM file of trusted CA certificates.
 /// * `ca_path` — directory of PEM CA certificate files (all files loaded).
 /// * `key_store` / `private_key` — client certificate and private key.
-/// * `private_key_password` — **not supported** by rustls; returns an error
-///   if set.
+/// * `private_key_password` — decrypts an encrypted PKCS#8 key
+///   (`ENCRYPTED PRIVATE KEY`, PBES2); see [`load_private_key`].
 /// * `enable_server_cert_auth` — when `false`, installs [`NoCertVerifier`].
 /// * `version` — selects allowed TLS protocol versions; TLS 1.0 and 1.1
 ///   are not supported by rustls and fall back to TLS 1.2 with a warning.
@@ -285,16 +285,6 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
     use crate::TlsVersion;
     use rustls::RootCertStore;
     use std::io::BufReader;
-
-    // Encrypted private keys require out-of-band decryption not supported by
-    // the rustls backend.
-    if !tls.private_key_password.is_empty() {
-        return Err(TlsError::new(
-            TlsErrorKind::Unsupported,
-            "encrypted private keys are not supported with the rustls TLS backend",
-        )
-        .into());
-    }
 
     // ---- Root certificate store ----
     let mut root_store = RootCertStore::empty();
@@ -395,10 +385,7 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
         } else {
             &tls.key_store
         };
-        let key_f = std::fs::File::open(key_path).map_err(Error::Io)?;
-        let key = rustls_pemfile::private_key(&mut BufReader::new(key_f))
-            .map_err(Error::Io)?
-            .ok_or_else(|| config_err("no private key found in key store"))?;
+        let key = load_private_key(key_path, &tls.private_key_password)?;
 
         wants_client
             .with_client_auth_cert(certs, key)
@@ -413,6 +400,95 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
     }
 
     Ok(StdArc::new(config))
+}
+
+/// Reads the client's private key from a PEM file for rustls.
+///
+/// rustls takes only plaintext keys, so an encrypted PKCS#8 key
+/// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, PBES2 with PBKDF2 (HMAC-SHA-1 or
+/// SHA-2) or scrypt and AES-CBC or 3DES-CBC: what `openssl pkcs8 -topk8 -v2 aes-256-cbc` writes,
+/// and the default of OpenSSL 3) is decrypted here with `password`; the
+/// plaintext stays in memory. A key that is not encrypted is used as it is, whether or
+/// not a password is set, as OpenSSL does.
+///
+/// Errors (all [`Error::Tls`]): an encrypted key without a password, or one
+/// the password does not decrypt, is [`TlsErrorKind::Config`]; the legacy
+/// OpenSSL encryption (`Proc-Type: 4,ENCRYPTED` headers) and the PBES1 /
+/// PKCS#12 schemes are [`TlsErrorKind::Unsupported`].
+#[cfg(any(feature = "tls", feature = "smol-tls"))]
+fn load_private_key(
+    path: &std::path::Path,
+    password: &str,
+) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    const BEGIN: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----";
+    const END: &str = "-----END ENCRYPTED PRIVATE KEY-----";
+    const CONVERT: &str = "convert it with `openssl pkcs8 -topk8 -v2 aes-256-cbc`";
+
+    let pem = std::fs::read(path).map_err(Error::Io)?;
+    // PEM is ASCII; anything else around the blocks does not matter here.
+    let text = String::from_utf8_lossy(&pem);
+
+    if let Some(start) = text.find(BEGIN) {
+        if password.is_empty() {
+            return Err(config_err(
+                "the private key is encrypted, but no private key password is set",
+            ));
+        }
+        let end = text[start..]
+            .find(END)
+            .map(|i| start + i + END.len())
+            .ok_or_else(|| config_err("the encrypted private key has no END line"))?;
+        let (_, der) = pkcs8::der::pem::decode_vec(text[start..end].as_bytes())
+            .map_err(|e| config_err(format!("the encrypted private key is not valid PEM: {e}")))?;
+        // A scheme pkcs5 does not know at all (such as the PKCS#12 PBEs of
+        // `openssl pkcs8 -topk8` in OpenSSL 1.x) fails already here.
+        let info = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der.as_slice()).map_err(|e| {
+            TlsError::new(
+                TlsErrorKind::Unsupported,
+                format!(
+                    "the encrypted private key is not PKCS#8 with a supported \
+                     encryption scheme ({e}); {CONVERT}"
+                ),
+            )
+        })?;
+        let key = info.decrypt(password).map_err(|e| match e {
+            pkcs8::Error::EncryptedPrivateKey(
+                pkcs8::pkcs5::Error::UnsupportedAlgorithm { .. }
+                | pkcs8::pkcs5::Error::NoPbes1CryptSupport,
+            ) => TlsError::new(
+                TlsErrorKind::Unsupported,
+                format!(
+                    "the private key's encryption scheme is not supported \
+                     (PBES2 with AES-CBC or 3DES-CBC is); {CONVERT}"
+                ),
+            )
+            .into(),
+            pkcs8::Error::EncryptedPrivateKey(_) => {
+                config_err("the private key could not be decrypted: wrong private key password?")
+            }
+            e => config_err(format!("the private key could not be decrypted: {e}")),
+        })?;
+        return Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            key.as_bytes().to_vec(),
+        )));
+    }
+
+    if text.contains("Proc-Type: 4,ENCRYPTED") {
+        return Err(TlsError::new(
+            TlsErrorKind::Unsupported,
+            format!(
+                "the private key uses the legacy OpenSSL encryption \
+                 (Proc-Type: 4,ENCRYPTED), which rustls cannot read; {CONVERT}"
+            ),
+        )
+        .into());
+    }
+
+    rustls_pemfile::private_key(&mut pem.as_slice())
+        .map_err(Error::Io)?
+        .ok_or_else(|| config_err("no private key found in key store"))
 }
 
 /// Builds an OpenSSL [`SslConnector`] from [`TlsOptions`](crate::TlsOptions).
@@ -491,20 +567,28 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
         } else {
             &tls.key_store
         };
-        if !tls.private_key_password.is_empty() {
-            // Load the PEM and decrypt it explicitly (openssl-rs has no sync passwd callback).
-            let pem = std::fs::read(key_path).map_err(Error::Io)?;
-            let key = openssl::pkey::PKey::private_key_from_pem_passphrase(
-                &pem,
-                tls.private_key_password.as_bytes(),
-            )
-            .map_err(config_err)?;
-            builder.set_private_key(&key).map_err(config_err)?;
+        // The key is read here, never by OpenSSL's default password callback:
+        // for an encrypted key without a password, that one asks on the
+        // console, and the connect waits for it.
+        let pem = std::fs::read(key_path).map_err(Error::Io)?;
+        let password = &tls.private_key_password;
+        let key = if password.is_empty() {
+            openssl::pkey::PKey::private_key_from_pem_callback(&pem, |_| Ok(0)).map_err(|e| {
+                if String::from_utf8_lossy(&pem).contains("ENCRYPTED") {
+                    config_err("the private key is encrypted, but no private key password is set")
+                } else {
+                    config_err(e)
+                }
+            })?
+        } else if password.contains('\0') {
+            return Err(config_err(
+                "the private key password contains a NUL character",
+            ));
         } else {
-            builder
-                .set_private_key_file(key_path, SslFiletype::PEM)
-                .map_err(config_err)?;
-        }
+            openssl::pkey::PKey::private_key_from_pem_passphrase(&pem, password.as_bytes())
+                .map_err(config_err)?
+        };
+        builder.set_private_key(&key).map_err(config_err)?;
     }
 
     // ALPN protocol negotiation (wire-format: length-prefixed byte strings)
