@@ -45,7 +45,7 @@
 
 use crate::{
     AsyncReceiver, ConnectOptions, ConnectResponse, ConnectToken, ConnectionState, CreateOptions,
-    DeliveryToken, DisconnectOptions, Durability, Event, FilePersistence, Message, PersistenceType,
+    DeliveryToken, DisconnectOptions, Durability, Event, LogPersistence, Message, PersistenceType,
     Properties, ReasonCode, SubscribeManyToken, SubscribeOptions, SubscribeToken, SyncReceiver,
     UnsubscribeManyToken, UnsubscribeToken, UserData,
     error::{Error, Result, TlsError},
@@ -122,9 +122,9 @@ fn make_persistence(
 ) -> Option<Arc<Mutex<Box<dyn ClientPersistence>>>> {
     let store: Box<dyn ClientPersistence> = match typ {
         PersistenceType::None => return None,
-        PersistenceType::File => Box::new(FilePersistence::new(".").with_durability(durability)),
+        PersistenceType::File => Box::new(LogPersistence::new(".").with_durability(durability)),
         PersistenceType::FilePath(p) => {
-            Box::new(FilePersistence::new(p).with_durability(durability))
+            Box::new(LogPersistence::new(p).with_durability(durability))
         }
         // A store of the application's own decides its own durability.
         PersistenceType::User(up) => up.into_inner(),

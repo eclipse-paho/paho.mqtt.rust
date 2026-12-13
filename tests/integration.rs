@@ -2993,6 +2993,7 @@ fn test_qos2_persists_pubrel_after_pubrec() {
 /// by the next process to connect there.
 #[test]
 fn test_one_file_store_for_every_server() {
+    use mqtt::ClientPersistence as _;
     use mqtt::paho_mqtt_codec::{ConnAck, Packet, PubAck, ReasonCode};
 
     // The first server drops the connection as soon as the message arrives;
@@ -3044,19 +3045,20 @@ fn test_one_file_store_for_every_server() {
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(stores.len(), 1, "one store for both servers: {stores:?}");
-    // The store's own thread removes the entry, and nothing waits for a
-    // removal, so give it a moment.
-    let entries = |dir: &std::path::Path| -> Vec<_> {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect()
-    };
+
+    // The removal is written when the client lets go of the store, which
+    // also releases its lock, so open it once that has happened.
+    drop(cli);
     let deadline = std::time::Instant::now() + TIMEOUT;
-    while !entries(&stores[0]).is_empty() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let left = entries(&stores[0]);
+    let mut store = loop {
+        let mut store = mqtt::LogPersistence::new(dir.path());
+        match store.open("one-store", &first.uri) {
+            Ok(()) => break store,
+            Err(e) if std::time::Instant::now() > deadline => panic!("store still in use: {e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    let left = store.keys().unwrap();
     assert!(
         left.is_empty(),
         "the acknowledged message is still stored: {left:?}"

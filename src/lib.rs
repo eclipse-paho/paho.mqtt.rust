@@ -151,7 +151,7 @@
 //!
 //! In-flight QoS 1 and 2 messages survive a dropped connection on their
 //! own: the client carries them across the reconnect. A
-//! [`ClientPersistence`] store — [`FilePersistence`], [`MemPersistence`],
+//! [`ClientPersistence`] store — [`LogPersistence`], [`MemPersistence`],
 //! or your own — is what carries them across a restart of the program.
 //!
 //! # Logging
@@ -248,8 +248,8 @@ pub use crate::{
     event::Event,
     message::{IntoPayload, Message, MessageBuilder},
     persistence::{
-        ClientPersistence, ClientPersistenceBox, Durability, FilePersistence, MemPersistence,
-        PERSISTENCE_ERROR, PERSISTENCE_SUCCESS, PersistenceType, UserPersistence,
+        ClientPersistence, ClientPersistenceBox, Durability, FilePersistence, LogPersistence,
+        MemPersistence, PERSISTENCE_ERROR, PERSISTENCE_SUCCESS, PersistenceType, UserPersistence,
     },
     properties::{Properties, PropertiesBuilder, Property, PropertyCode, PropertyId, PropertyType},
     responses::{ConnectResponse, PublishResponse, SubscribeResponse, UnsubscribeResponse},

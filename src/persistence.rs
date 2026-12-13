@@ -38,6 +38,10 @@ use std::{
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+mod log;
+
+pub use log::LogPersistence;
+
 /// Return value for a successful persistence operation
 pub const PERSISTENCE_SUCCESS: i32 = 0;
 
@@ -51,7 +55,7 @@ pub type ClientPersistenceBox = Box<dyn ClientPersistence>;
 //                            Durability
 /////////////////////////////////////////////////////////////////////////////
 
-/// How far the built-in file store goes to keep a stored message.
+/// How far the built-in file stores go to keep a stored message.
 ///
 /// A QoS 1 or 2 message is stored before it is sent, so that a client that
 /// restarts can send it again if it was never acknowledged. This decides
@@ -92,7 +96,8 @@ pub enum Durability {
 /// working directory (CWD). A path can also be specified, with `FilePath`
 /// and then the persistence store will be created under that directory.
 /// Each client will create a directory under that using the MQTT client
-/// ID and server URL to name the directory. Therefore, a client ID is
+/// ID and server URL to name the directory, and keep its messages there in
+/// one file, with a [`LogPersistence`]. Therefore, a client ID is
 /// required by the library when using persistence: creating a client with
 /// `File` or `FilePath` and an empty ID fails with
 /// [`Error::InvalidArgument`].
@@ -292,7 +297,7 @@ impl From<Box<dyn ClientPersistence>> for UserPersistence {
 /// In-flight messages already survive a dropped connection without any store
 /// at all — the client carries them across a reconnect itself. A store is
 /// what carries them across a *process*, so an in-memory one cannot do the
-/// job [`FilePersistence`] does, and choosing it is close to choosing
+/// job [`LogPersistence`] does, and choosing it is close to choosing
 /// [`PersistenceType::None`].
 ///
 /// It is useful where a real store would be in the way: tests that want to
@@ -443,7 +448,14 @@ impl Fnv1a {
     }
 }
 
-/// File-system persistence store.
+/// File-system persistence store, one file per entry.
+///
+/// This is not the store that [`PersistenceType::File`] uses: that is a
+/// [`LogPersistence`], which keeps every entry in one file and is much
+/// faster. This store is still here for an application that wants to look
+/// at the entries as files, and can be given to the client with
+/// [`PersistenceType::User`]. A `LogPersistence` opened on the same
+/// directory moves its entries into the log.
 ///
 /// Stores each entry as a separate file under a subdirectory of the given
 /// base directory, one per client. The subdirectory is named
@@ -569,26 +581,33 @@ fn sync_dir(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Creates `dir` and any of its ancestors that don't exist. With `flush`,
+/// flushes the parent of each directory created, so that it survives a
+/// power loss.
+fn create_dirs(dir: &std::path::Path, flush: bool) -> Result<()> {
+    let created: Vec<PathBuf> = dir
+        .ancestors()
+        .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+        .map(PathBuf::from)
+        .collect();
+    std::fs::create_dir_all(dir)?;
+    if flush {
+        for dir in created.iter().rev() {
+            if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                sync_dir(parent)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ClientPersistence for FilePersistence {
     /// Creates the store's directory if need be — when the store is
     /// [`Durable`](Durability::Durable), flushing the parent of each
     /// directory it creates — and removes any temporary file a crash left behind.
     fn open(&mut self, client_id: &str, server_uri: &str) -> Result<()> {
         self.dir = self.base_dir.join(store_dir_name(client_id, server_uri));
-        let created: Vec<PathBuf> = self
-            .dir
-            .ancestors()
-            .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
-            .map(PathBuf::from)
-            .collect();
-        std::fs::create_dir_all(&self.dir)?;
-        if self.flushes() {
-            for dir in created.iter().rev() {
-                if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    sync_dir(parent)?;
-                }
-            }
-        }
+        create_dirs(&self.dir, self.flushes())?;
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             if entry.file_name().to_string_lossy().ends_with(TMP_SUFFIX) {
@@ -643,6 +662,7 @@ impl ClientPersistence for FilePersistence {
             let entry = entry?;
             if let Some(name) = entry.file_name().to_str()
                 && !name.ends_with(TMP_SUFFIX)
+                && !log::is_reserved(name)
             {
                 keys.push(name.to_string());
             }
