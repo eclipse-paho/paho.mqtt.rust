@@ -106,6 +106,11 @@ impl<T> FutureData<T> {
 struct Shared<T> {
     data: Mutex<FutureData<T>>,
     cv: Condvar,
+    /// For an orphan from [`Completer::orphan_logged`], what the operation
+    /// is, for the log line that reports its outcome in place of a token.
+    /// Kept here rather than in the `Completer`, which every operation
+    /// carries and moves about, so that it costs the others nothing.
+    note: Option<Box<str>>,
 }
 
 impl<T> Shared<T> {
@@ -113,6 +118,7 @@ impl<T> Shared<T> {
         Arc::new(Self {
             data: Mutex::new(data),
             cv: Condvar::new(),
+            note: None,
         })
     }
 
@@ -166,17 +172,51 @@ impl<T: 'static + Send> Completer<T> {
     /// persistence entry) but no caller is waiting on the result.  When
     /// [`complete`](Self::complete) is called the shared state is freed
     /// immediately; if dropped without completing it resolves to
-    /// [`Error::Disconnected`] and the shared state is freed then.
+    /// [`Error::Disconnected`] and the shared state is freed then. The
+    /// client itself uses [`orphan_logged`](Self::orphan_logged), so that
+    /// the outcome is not lost.
+    #[cfg(test)]
     pub(crate) fn orphan() -> Self {
         Self {
             inner: Some(Shared::new(FutureData::default())),
         }
     }
 
+    /// An orphan whose outcome goes to the log, for an operation nobody
+    /// holds a token for but whose fate the application may want to know:
+    /// a message restored from the persistence store, say. `what` names
+    /// it, as the subject of the log line.
+    ///
+    /// Success is logged at debug level, and so is
+    /// [`Error::Disconnected`], which is what an operation still pending
+    /// when the client stops ends with; anything else is a warning.
+    pub(crate) fn orphan_logged(what: String) -> Self {
+        Self {
+            inner: Some(Arc::new(Shared {
+                data: Mutex::new(FutureData::default()),
+                cv: Condvar::new(),
+                note: Some(what.into()),
+            })),
+        }
+    }
+
     /// Resolves the paired [`Token`] with `result`.
     pub(crate) fn complete(mut self, result: Result<T>) {
         if let Some(inner) = self.inner.take() {
+            log_outcome(&inner, &result);
             inner.complete(result);
+        }
+    }
+}
+
+/// Logs `result` for an orphan made by [`Completer::orphan_logged`]; does
+/// nothing for any other operation.
+fn log_outcome<T>(shared: &Shared<T>, result: &Result<T>) {
+    if let Some(what) = &shared.note {
+        match result {
+            Ok(_) => log::debug!("{what}: done"),
+            Err(Error::Disconnected) => log::debug!("{what}: not finished when the client stopped"),
+            Err(e) => log::warn!("{what}: failed: {e}"),
         }
     }
 }
@@ -184,7 +224,9 @@ impl<T: 'static + Send> Completer<T> {
 impl<T: 'static + Send> Drop for Completer<T> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            inner.complete(Err(Error::Disconnected));
+            let result = Err(Error::Disconnected);
+            log_outcome(&inner, &result);
+            inner.complete(result);
         }
     }
 }

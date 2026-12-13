@@ -152,10 +152,13 @@ pub(crate) struct OfflineConfig {
     pub allow_send_any_time: bool,
     /// When the buffer is full, evict the oldest entry rather than the newest.
     pub delete_oldest: bool,
-    /// On the first connect, load the session state a previous run left in
-    /// the store: outbound QoS 1/2 messages to re-send with DUP=true, and
-    /// inbound QoS 2 state.
+    /// When the store is first opened, load what a previous run left in it:
+    /// publishes not yet sent, outbound QoS 1/2 messages to re-send with
+    /// DUP=true, and inbound QoS 2 state. When `false`, clear it instead.
     pub restore_msgs: bool,
+    /// Store QoS 0 publishes buffered while disconnected, as QoS 1/2 ones
+    /// always are.
+    pub persist_qos0: bool,
     /// How long a session waits for a blocking persistence store before
     /// ending the connection; zero means forever. See
     /// [`CreateOptions::persist_timeout`](crate::CreateOptions::persist_timeout).
@@ -180,6 +183,7 @@ impl From<&CreateOptions> for OfflineConfig {
             allow_send_any_time: opts.allow_send_any_time,
             delete_oldest: opts.delete_oldest,
             restore_msgs: opts.restore_msgs,
+            persist_qos0: opts.persist_qos0,
             persist_timeout: opts.persist_timeout,
         }
     }
@@ -598,6 +602,19 @@ pub(crate) fn server_max_packet_size(connack: &ConnAck) -> Option<u32> {
 
 /////////////////////////////////////////////////////////////////////////////
 
+/// What the event loop has done with a publish it took on but could not
+/// send at once: buffered while disconnected, or deferred for room in the
+/// in-flight window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Accepted {
+    /// Its place in the send order, from the session's counter: the `n` of
+    /// its `q{n}` store entry, and the order its `s{id}` entry carries once
+    /// it is sent, which is how a restore tells that one replaced the other.
+    pub order: u64,
+    /// Whether the store holds it, under `q{order}`.
+    pub stored: bool,
+}
+
 /// Commands sent from the public API to the internal event loop.
 pub(crate) enum Command {
     /// Establish an MQTT connection.
@@ -628,6 +645,9 @@ pub(crate) enum Command {
         props: CodecProperties,
         /// Completer resolved with the PUBACK / PUBCOMP result.
         tx: Completer<PublishResponse>,
+        /// Set once the event loop has taken the publish on without sending
+        /// it at once; `None` from the API.
+        accepted: Option<Accepted>,
     },
 
     /// Subscribe to one or more topic filters.

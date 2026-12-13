@@ -11,3 +11,6 @@ Cargo.lock
 /*.vp*
 /*.vtg
 /.vscode/
+# The persistence store that examples/async_publish_time.rs creates when
+# run from the repository root.
+/persist/

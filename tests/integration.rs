@@ -3629,8 +3629,9 @@ fn test_unresumed_session_discards_qos1_and_qos2() {
     broker.join();
 }
 
-/// A clean start discards whatever a previous run left in the store: it is
-/// state for a session the server has already thrown away.
+/// A clean start discards the session a previous run left in the store,
+/// even with restoring on: it is state for a session the server has
+/// already thrown away.
 #[test]
 fn test_clean_start_clears_persistence() {
     use mqtt::paho_mqtt_codec::{ConnAck, Packet, Publish, QoS, ReasonCode};
@@ -3651,6 +3652,7 @@ fn test_clean_start_clears_persistence() {
     let cli = mqtt::CreateOptionsBuilder::new()
         .server_uri(broker.uri.clone())
         .mqtt_version(mqtt::MQTT_VERSION_5)
+        .restore_messages(true)
         .user_persistence(store.clone())
         .create_async_client()
         .unwrap();
@@ -3676,6 +3678,188 @@ fn test_clean_start_clears_persistence() {
     );
 
     cli.disconnect(None).wait().ok();
+    broker.join();
+}
+
+/// Opens the log store `id` keeps in `dir` for `uri`, once the client that
+/// had it has let it go.
+fn reopen_log_store(dir: &std::path::Path, id: &str, uri: &str) -> mqtt::LogPersistence {
+    use mqtt::ClientPersistence as _;
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let mut store = mqtt::LogPersistence::new(dir);
+        match store.open(id, uri) {
+            Ok(()) => return store,
+            Err(e) if std::time::Instant::now() > deadline => panic!("store still in use: {e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// Publishes made while disconnected are stored, and a later run of the
+/// program that restores the store sends them, in the order they were
+/// made, as new messages. A clean start doesn't stop that: it removes only
+/// the earlier session's entries.
+#[test]
+fn test_unsent_publishes_survive_a_restart() {
+    use mqtt::ClientPersistence as _;
+    use mqtt::paho_mqtt_codec::{ConnAck, Packet, PubAck, Publish, QoS, ReasonCode};
+
+    let broker = common::spawn_broker(|pkt| match pkt {
+        Packet::Connect(_) => vec![Packet::ConnAck(ConnAck::new(false, ReasonCode::Success))],
+        Packet::Publish(p) => match (p.qos, p.packet_id) {
+            (QoS::AtLeastOnce, Some(id)) => vec![Packet::PubAck(PubAck::new(id))],
+            (QoS::ExactlyOnce, Some(id)) => vec![Packet::PubRec(PubAck::new(id))],
+            _ => vec![],
+        },
+        Packet::PubRel(rel) => vec![Packet::PubComp(PubAck::new(rel.packet_id))],
+        _ => vec![],
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let id = "unsent-restart";
+    let create = |restore: bool| {
+        mqtt::CreateOptionsBuilder::new()
+            .server_uri(broker.uri.clone())
+            .client_id(id)
+            .persistence(dir.path())
+            .allow_disconnected_send_at_anytime(true)
+            .restore_messages(restore)
+            .create_async_client()
+            .unwrap()
+    };
+
+    // The first run never reaches a server; its connect opens the store.
+    let cli = create(true);
+    let opts = mqtt::ConnectOptionsBuilder::new_v5()
+        .server_uris(&["tcp://127.0.0.1:1"])
+        .finalize();
+    assert!(cli.connect(opts).wait_for(TIMEOUT).is_err());
+    let toks: Vec<_> = [
+        (topic!("first"), mqtt::QOS_1),
+        (topic!("second"), mqtt::QOS_0),
+        (topic!("third"), mqtt::QOS_2),
+    ]
+    .into_iter()
+    .map(|(t, qos)| cli.publish(mqtt::Message::new(t, "x", qos)))
+    .collect();
+    // Commands are taken in order, so once this is done the publishes have
+    // been stored.
+    cli.disconnect(None).wait_for(TIMEOUT).unwrap();
+    drop(cli);
+    for tok in toks {
+        assert!(matches!(
+            tok.wait_for(TIMEOUT),
+            Err(mqtt::Error::Disconnected)
+        ));
+    }
+
+    // Stored, with an earlier session's message beside them.
+    let mut store = reopen_log_store(dir.path(), id, &broker.uri);
+    let mut keys = store.keys().unwrap();
+    keys.sort();
+    assert_eq!(keys, ["q0", "q1", "q2"]);
+    let mut stale = Publish::new(topic!("stale").to_string(), "old");
+    stale.qos = QoS::AtLeastOnce;
+    stale.packet_id = Some(9);
+    let mut buf = bytes::BytesMut::new();
+    Packet::Publish(stale)
+        .encode(&mut buf, mqtt::MqttVersion::V5)
+        .unwrap();
+    store.put("s9", vec![&buf]).unwrap();
+    drop(store);
+
+    // The next run sends them on a clean start, and not the stale one.
+    let cli = create(true);
+    let opts = mqtt::ConnectOptionsBuilder::new_v5()
+        .clean_start(true)
+        .finalize();
+    cli.connect(opts).wait_for(TIMEOUT).expect("connect failed");
+    let publishes = |pkts: &[Packet]| -> Vec<String> {
+        pkts.iter()
+            .filter_map(|p| match p {
+                Packet::Publish(p) => Some(p.topic.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(
+        broker.wait_until(TIMEOUT, |pkts| pkts
+            .iter()
+            .any(|p| matches!(p, Packet::PubRel(_)))),
+        "{:?}",
+        broker.received()
+    );
+    assert_eq!(
+        publishes(&broker.received()),
+        [topic!("first"), topic!("second"), topic!("third")]
+    );
+    cli.disconnect(None).wait_for(TIMEOUT).ok();
+    drop(cli);
+
+    let mut store = reopen_log_store(dir.path(), id, &broker.uri);
+    assert!(store.keys().unwrap().is_empty(), "{:?}", store.keys());
+    broker.join();
+}
+
+/// Without `restore_messages`, a restart discards what was stored,
+/// unsent publishes included.
+#[test]
+fn test_unsent_publishes_discarded_without_restore() {
+    use mqtt::ClientPersistence as _;
+    use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode};
+
+    let broker = common::spawn_broker(|pkt| match pkt {
+        Packet::Connect(_) => vec![Packet::ConnAck(ConnAck::new(false, ReasonCode::Success))],
+        _ => vec![],
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let id = "unsent-discarded";
+    let create = || {
+        mqtt::CreateOptionsBuilder::new()
+            .server_uri(broker.uri.clone())
+            .client_id(id)
+            .persistence(dir.path())
+            .allow_disconnected_send_at_anytime(true)
+            .create_async_client()
+            .unwrap()
+    };
+
+    let cli = create();
+    let opts = mqtt::ConnectOptionsBuilder::new_v5()
+        .server_uris(&["tcp://127.0.0.1:1"])
+        .finalize();
+    assert!(cli.connect(opts).wait_for(TIMEOUT).is_err());
+    let _tok = cli.publish(mqtt::Message::new(topic!("lost"), "x", mqtt::QOS_1));
+    cli.disconnect(None).wait_for(TIMEOUT).unwrap();
+    drop(cli);
+    assert_eq!(
+        reopen_log_store(dir.path(), id, &broker.uri)
+            .keys()
+            .unwrap(),
+        ["q0"]
+    );
+
+    let cli = create();
+    cli.connect(mqtt::ConnectOptions::new_v5())
+        .wait_for(TIMEOUT)
+        .expect("connect failed");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !broker
+            .received()
+            .iter()
+            .any(|p| matches!(p, Packet::Publish(_))),
+        "{:?}",
+        broker.received()
+    );
+    cli.disconnect(None).wait_for(TIMEOUT).ok();
+    drop(cli);
+    assert!(
+        reopen_log_store(dir.path(), id, &broker.uri)
+            .keys()
+            .unwrap()
+            .is_empty()
+    );
     broker.join();
 }
 
@@ -3949,24 +4133,25 @@ fn test_no_restore_clears_the_store() {
     broker.join();
 }
 
-/// A clean start has nothing to restore, so it needs nothing from the store.
+/// A clean start restores no session, but the store can hold publishes
+/// that were never sent, which a clean start sends; so with restoring on,
+/// a store that cannot be listed fails a clean start too, before anything
+/// goes to the server.
 #[test]
-fn test_unlistable_store_allows_a_clean_start() {
-    use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode};
-
-    let broker = common::spawn_broker(|pkt| match pkt {
-        Packet::Connect(_) => vec![Packet::ConnAck(ConnAck::new(false, ReasonCode::Success))],
-        _ => vec![],
-    });
-    let cli = unlistable_store_client(&broker.uri, unlistable_store(), true);
+fn test_unlistable_store_fails_a_clean_start() {
+    let (listener, uri) = silent_listener();
+    let cli = unlistable_store_client(&uri, unlistable_store(), true);
 
     let opts = mqtt::ConnectOptionsBuilder::new_v5()
         .clean_start(true)
         .finalize();
-    cli.connect(opts).wait_for(TIMEOUT).expect("connect failed");
-
-    cli.disconnect(None).wait().ok();
-    broker.join();
+    let err = cli.connect(opts).wait_for(TIMEOUT).unwrap_err();
+    assert!(
+        matches!(&err, mqtt::Error::Persistence(s) if s.contains("restore_messages")),
+        "{err:?}"
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err(), "the server was contacted");
 }
 
 /// A store written by an earlier run is read back and its messages re-sent
@@ -3996,6 +4181,7 @@ fn test_persisted_messages_restored_on_connect() {
     let cli = mqtt::CreateOptionsBuilder::new()
         .server_uri(broker.uri.clone())
         .mqtt_version(mqtt::MQTT_VERSION_5)
+        .restore_messages(true)
         .user_persistence(store.clone())
         .create_async_client()
         .unwrap();

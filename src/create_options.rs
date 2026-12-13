@@ -225,33 +225,39 @@ pub struct CreateOptions {
     /// Defaults to 16 MiB. See
     /// [`CreateOptionsBuilder::max_held_qos0_bytes`].
     pub max_held_qos0_bytes: usize,
-    /// Whether the first connection restores the messages in the persistence
-    /// store. Defaults to `true`.
+    /// Whether the messages an earlier run of the program left in the
+    /// persistence store are restored. Defaults to `false`.
     ///
-    /// When `false`, the first connection clears the store instead of
-    /// reading it, as v1.x did when the client was created, so the client
-    /// starts afresh and an earlier run's messages are never sent. A store
-    /// that cannot be cleared is logged, left unread, and does not stop the
-    /// connect.
-    ///
-    /// With this set, a store that cannot be listed fails the connect with
+    /// The store is opened by the client's first connect attempt, and kept
+    /// open until the client is dropped. With this set, that first attempt
+    /// reads it back: publishes that were never sent go out once the client
+    /// connects, in the order they were made and ahead of anything
+    /// published since, and, unless the connection starts clean, the
+    /// session's in-flight messages are restored with it. Nobody holds a
+    /// token for a restored message, so its outcome is logged. A store that
+    /// cannot be listed fails the connect with
     /// [`Error::Persistence`](crate::Error::Persistence). An entry that cannot
     /// be used does not: it is skipped and logged.
+    ///
+    /// When `false`, the first attempt clears the store instead, so the
+    /// client starts afresh and **a restart discards whatever was stored**,
+    /// unsent publishes included, as in v1.x with `restoreMessages` off. A
+    /// store that cannot be cleared is logged, left unread, and does not
+    /// stop the connect. v1.x restored by default; here it is a choice to
+    /// make, since messages from an earlier run arriving at a broker,
+    /// possibly long after they were made, should not be a surprise.
     pub restore_msgs: bool,
-    /// Whether QoS 0 messages are written to the persistence store, as in
-    /// v1.x. Defaults to `true`.
+    /// Whether QoS 0 messages buffered while disconnected are written to
+    /// the persistence store, as QoS 1 and 2 ones always are. Defaults to
+    /// `true`, as in v1.x.
     ///
     /// This does not decide whether a QoS 0 publish made while disconnected
     /// is buffered: with
     /// [`send_while_disconnected`](Self::send_while_disconnected) on, it is
-    /// queued for the next connection either way, as in v1.x.
-    ///
-    /// **It currently has no effect.** This client does not yet write
-    /// messages buffered while disconnected to the store, and a QoS 0
-    /// message in flight has nothing to acknowledge and so no state to
-    /// recover; QoS 0 messages are never written to a
-    /// [`ClientPersistence`] store. The option is kept for v1.x
-    /// compatibility, and for when the offline buffer is persisted.
+    /// queued for the next connection either way, as in v1.x. With this
+    /// off, it is held in memory only, and lost if the program stops before
+    /// it is sent. A QoS 0 message that has been sent is never stored: it
+    /// has nothing to acknowledge, so nothing to recover.
     pub persist_qos0: bool,
     /// How far the file persistence store goes to keep a message before
     /// the client sends it. Defaults to [`Durability::Buffered`].
@@ -373,7 +379,7 @@ impl Default for CreateOptions {
             delete_oldest: false,
             max_held_qos0_msgs: 1024,
             max_held_qos0_bytes: 16 * 1024 * 1024,
-            restore_msgs: true,
+            restore_msgs: false,
             persist_qos0: true,
             persistence_durability: Durability::default(),
             persist_timeout: Duration::from_secs(30),
@@ -638,8 +644,9 @@ impl CreateOptionsBuilder {
         self
     }
 
-    /// Whether the first connection restores the messages in the persistence
-    /// store. Defaults to true.
+    /// Whether the messages an earlier run of the program left in the
+    /// persistence store are restored. Defaults to `false`, in which case a
+    /// restart discards them.
     ///
     /// See [`CreateOptions::restore_msgs`].
     pub fn restore_messages(mut self, restore: bool) -> Self {
@@ -647,10 +654,10 @@ impl CreateOptionsBuilder {
         self
     }
 
-    /// Whether QoS 0 messages are written to the persistence store, as in
-    /// v1.x. Defaults to `true`.
+    /// Whether QoS 0 messages buffered while disconnected are written to
+    /// the persistence store. Defaults to `true`, as in v1.x.
     ///
-    /// See [`CreateOptions::persist_qos0`]: it currently has no effect.
+    /// See [`CreateOptions::persist_qos0`].
     pub fn persist_qos0(mut self, persist: bool) -> Self {
         self.opts.persist_qos0 = persist;
         self

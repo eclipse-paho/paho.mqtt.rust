@@ -107,7 +107,7 @@ enum Op {
     },
     /// Remove `key`, after everything queued before it.
     Remove { key: String },
-    /// Close the store, at the end of a connection.
+    /// Close the store, when the client stops.
     Close,
     /// Run a call on the store, in its place in the queue, for the event
     /// loop's connect-time work (open, read back, clear), which it would
@@ -146,8 +146,10 @@ impl Progress {
 pub(crate) struct PersistWorker {
     tx: Sender<Op>,
     progress: Arc<Progress>,
-    /// The sequence number given to the next put.
-    next_seq: u64,
+    /// The sequence number given to the last put. Atomic so that a put
+    /// needs only `&self`: the event loop stores publishes buffered while
+    /// disconnected while a connect attempt also has the store.
+    next_seq: AtomicU64,
     /// How long the session waits for this store before giving up on the
     /// connection; zero means forever.
     timeout: Duration,
@@ -172,7 +174,7 @@ impl PersistWorker {
         Ok(Self {
             tx,
             progress,
-            next_seq: 0,
+            next_seq: AtomicU64::new(0),
             timeout,
         })
     }
@@ -184,9 +186,10 @@ impl PersistWorker {
 
     /// Queues a put and returns its sequence number, which the caller holds
     /// against the frame that must not go out before it.
-    pub(crate) fn put(&mut self, key: String, parts: Vec<Bytes>) -> u64 {
-        self.next_seq += 1;
-        let seq = self.next_seq;
+    pub(crate) fn put(&self, key: String, parts: Vec<Bytes>) -> u64 {
+        // Only the event loop's task puts, so the order of the numbers is
+        // the order of the sends.
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.tx.send(Op::Put { seq, key, parts });
         seq
     }
@@ -194,11 +197,11 @@ impl PersistWorker {
     /// Queues a remove. Nothing waits for it: a message that is gone from
     /// the session is gone whether or not the store has caught up, and the
     /// queue keeps it behind the put it undoes.
-    pub(crate) fn remove(&mut self, key: String) {
+    pub(crate) fn remove(&self, key: String) {
         let _ = self.tx.send(Op::Remove { key });
     }
 
-    /// Queues a close, for the end of a connection.
+    /// Queues a close, for when the client stops.
     pub(crate) fn close(&mut self) {
         let _ = self.tx.send(Op::Close);
     }
@@ -561,7 +564,7 @@ mod tests {
     #[test]
     fn test_worker_survives_a_panicking_store() {
         let (store, stored) = panicky(1);
-        let mut w = PersistWorker::start(store, Duration::from_secs(30)).unwrap();
+        let w = PersistWorker::start(store, Duration::from_secs(30)).unwrap();
         let first = w.put("s1".into(), vec![Bytes::from_static(b"x")]);
         assert!(wait_done(&w, first), "the panicked batch counts as done");
         let second = w.put("s2".into(), vec![Bytes::from_static(b"x")]);
@@ -574,7 +577,7 @@ mod tests {
     #[test]
     fn test_consecutive_puts_are_batched() {
         let (store, log) = spy(Duration::from_millis(20));
-        let mut w = PersistWorker::start(store, Duration::from_secs(30)).unwrap();
+        let w = PersistWorker::start(store, Duration::from_secs(30)).unwrap();
         // The first put occupies the worker; the rest pile up behind it and
         // go together.
         let mut last = 0;
@@ -601,7 +604,7 @@ mod tests {
     #[test]
     fn test_remove_stays_behind_its_put() {
         let (store, log) = spy(Duration::from_millis(10));
-        let mut w = PersistWorker::start(store, Duration::from_secs(30)).unwrap();
+        let w = PersistWorker::start(store, Duration::from_secs(30)).unwrap();
         w.put("s1".into(), vec![Bytes::from_static(b"x")]);
         w.remove("s1".into());
         let seq = w.put("s2".into(), vec![Bytes::from_static(b"y")]);
@@ -619,7 +622,7 @@ mod tests {
     #[test]
     fn test_run_waits_for_the_queue() {
         let (store, log) = spy(Duration::from_millis(30));
-        let mut w = PersistWorker::start(store, Duration::from_secs(30)).unwrap();
+        let w = PersistWorker::start(store, Duration::from_secs(30)).unwrap();
         for i in 0..3u8 {
             w.put(format!("s{i}"), vec![Bytes::from_static(b"x")]);
         }

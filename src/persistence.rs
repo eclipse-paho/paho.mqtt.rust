@@ -104,6 +104,14 @@ pub enum Durability {
 ///
 /// The default is [`None`](Self::None).
 ///
+/// The store holds the messages in flight, and the publishes the client has
+/// taken on but not yet sent, such as those buffered while disconnected.
+/// The client keeps them there as it goes, but it only reads them back
+/// after a restart with
+/// [`restore_messages`](crate::CreateOptionsBuilder::restore_messages)
+/// on. **Without it, which is the default, a restart discards whatever was
+/// stored.**
+///
 /// The persistence type can be created from any string, OS string, or path,
 /// owned or by reference, to indicate file persistence to that directory.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]

@@ -60,8 +60,8 @@ use paho_mqtt_codec::{
 use super::{
     backend::{Backend, READ_CHUNK, Sleep},
     commands::{
-        Command, ConnectParams, Event, MAX_PACKET_IDS, OfflineConfig, SessionExpiry, SessionLimits,
-        StateCell, StateView, assigned_client_id, negotiated_keep_alive,
+        Accepted, Command, ConnectParams, Event, MAX_PACKET_IDS, OfflineConfig, SessionExpiry,
+        SessionLimits, StateCell, StateView, assigned_client_id, negotiated_keep_alive,
     },
     outbox::Outbox,
     persist::{self, PersistWorker, Store},
@@ -655,8 +655,9 @@ pub(crate) struct StoredEntry {
 }
 
 /// Reads back a store that is about to be restored: lists it, and reads
-/// every entry this client wrote. Runs as one call on the store (see
-/// [`store_op`]), so that a blocking store is read on its own thread.
+/// every entry this client wrote, the session's and the unsent
+/// publishes'. Runs as one call on the store (see [`store_op`]), so that a
+/// blocking store is read on its own thread.
 ///
 /// A failure to list ends the connect. Carrying on would treat a store that
 /// holds messages as one that holds none, leaving them unsent with nothing
@@ -674,7 +675,8 @@ fn read_store(store: &mut dyn ClientPersistence) -> Result<Vec<StoredEntry>> {
     Ok(keys
         .into_iter()
         .map(|key| {
-            let data = parse_persist_key(&key).map(|_| store.get(&key));
+            let ours = parse_persist_key(&key).is_some() || parse_unsent_key(&key).is_some();
+            let data = ours.then(|| store.get(&key));
             StoredEntry { key, data }
         })
         .collect())
@@ -756,9 +758,13 @@ fn restore_entry(
             }
             pub_pkt.properties.remove(PropertyId::TopicAlias);
             state.next_id = state.next_id.max(id);
+            let what = format!(
+                "Message {id} to {:?} restored from the persistence store",
+                pub_pkt.topic
+            );
             state.insert_at(
                 id,
-                Completer::orphan(),
+                Completer::orphan_logged(what),
                 PublishPhase::AwaitingAck(Box::new(pub_pkt)),
                 false,
                 seq,
@@ -768,9 +774,10 @@ fn restore_entry(
         (b's', Packet::PubRel(rel)) => {
             let id = check_id(Some(rel.packet_id))?;
             state.next_id = state.next_id.max(id);
+            let what = format!("QoS 2 message {id} restored from the persistence store");
             state.insert_at(
                 id,
-                Completer::orphan(),
+                Completer::orphan_logged(what),
                 PublishPhase::AwaitingPubComp,
                 false,
                 seq,
@@ -868,6 +875,177 @@ impl PersistKey {
     fn as_str(&self) -> &str {
         // ASCII by construction: `kind` is always `b's'` or `b'r'`.
         std::str::from_utf8(&self.buf[..self.len]).unwrap_or_default()
+    }
+}
+
+/// The store key for a publish the client has taken on but not yet sent:
+/// `q` and its place in the send order ([`Accepted::order`]) in decimal,
+/// as in `q17`. Distinct from the session's `s{id}` and `r{id}` entries,
+/// and from the `q-N` keys v0.14 wrote, which are not read.
+fn unsent_key(order: u64) -> String {
+    format!("q{order}")
+}
+
+/// The order in an [`unsent_key`], or `None` for any other key.
+fn parse_unsent_key(key: &str) -> Option<u64> {
+    let digits = key.strip_prefix('q')?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let order = digits.parse::<u64>().ok()?;
+    (unsent_key(order) == key).then_some(order)
+}
+
+/// The first byte of an unsent publish's entry, saying how the rest is
+/// laid out.
+const UNSENT_FORMAT: u8 = 1;
+
+/// Encodes a publish taken on but not yet sent, for its [`unsent_key`]
+/// entry: [`UNSENT_FORMAT`], the QoS, and the message as an MQTT v5
+/// PUBLISH at QoS 0, which carries its topic, properties, payload, and
+/// RETAIN flag.
+///
+/// v5 whatever the connection: the version may not be known before the
+/// client first connects, and v5 holds everything an earlier version can.
+/// QoS 0 because the message has no packet identifier yet, which a QoS 1
+/// or 2 PUBLISH must have; its QoS is the byte before.
+fn encode_unsent(
+    topic: &str,
+    payload: &Bytes,
+    qos: QoS,
+    retain: bool,
+    props: &Properties,
+) -> Result<Vec<Bytes>> {
+    let packet = Packet::Publish(paho_mqtt_codec::Publish {
+        dup: false,
+        qos: QoS::QoS0,
+        retain,
+        topic: topic.to_string(),
+        packet_id: None,
+        payload: payload.clone(),
+        properties: props.clone(),
+    });
+    let mut hdr = BytesMut::with_capacity(16 + topic.len());
+    hdr.extend_from_slice(&[UNSENT_FORMAT, qos as u8]);
+    Ok(match packet.encode_split(&mut hdr, MqttVersion::V5)? {
+        Some(payload) => vec![hdr.freeze(), payload],
+        None => vec![hdr.freeze()],
+    })
+}
+
+/// Reads back an [`encode_unsent`] entry: the QoS and the message, or why
+/// it cannot be used.
+fn decode_unsent(data: &[u8]) -> std::result::Result<(QoS, paho_mqtt_codec::Publish), String> {
+    let [format, qos, rest @ ..] = data else {
+        return Err("it is too short to hold a message".into());
+    };
+    if *format != UNSENT_FORMAT {
+        return Err(format!(
+            "it is in a format this version does not know ({format})"
+        ));
+    }
+    let qos = QoS::try_from(*qos).map_err(|_| format!("it holds an invalid QoS ({qos})"))?;
+    let mut buf = BytesMut::from(rest);
+    let raw = match RawPacket::decode(&mut buf) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return Err("it holds an incomplete packet".into()),
+        Err(e) => return Err(format!("it does not hold an MQTT packet ({e})")),
+    };
+    match Packet::from_raw(raw, MqttVersion::V5) {
+        Ok(Packet::Publish(mut pub_pkt)) => {
+            // An alias means nothing on a later connection (§3.3.2.3.4).
+            if pub_pkt.topic.is_empty() {
+                return Err("it holds a topic alias in place of its topic name".into());
+            }
+            pub_pkt.properties.remove(PropertyId::TopicAlias);
+            Ok((qos, pub_pkt))
+        }
+        Ok(pkt) => Err(format!(
+            "it holds a {}, not a PUBLISH",
+            format!("{:?}", pkt.packet_type()).to_uppercase()
+        )),
+        Err(e) => Err(format!("it is not a valid PUBLISH ({e})")),
+    }
+}
+
+/// What storing a publish the client takes on without sending it needs:
+/// the store, and the counter that gives each publish its place in the
+/// send order.
+///
+/// Such a publish waits in the send-while-disconnected buffer, or, while
+/// connected, for room in the in-flight window. Either way it would be lost
+/// with the process, so it is stored as `q{n}` ([`unsent_key`]) until it is
+/// sent, when its `s{id}` entry takes over.
+struct Stash<'a> {
+    /// `None` with no store, or one not yet opened and read: until then
+    /// the numbers already in it are unknown, so a publish is numbered and
+    /// stored once they are (see [`take_unsent`]).
+    persist: Option<&'a Persist>,
+    /// [`SessionState::next_seq`].
+    next_seq: &'a mut u64,
+    /// [`OfflineConfig::persist_qos0`].
+    qos0: bool,
+}
+
+impl Stash<'_> {
+    /// Gives `cmd`, a publish being buffered or deferred, its place in the
+    /// send order, and stores it, unless it has both already. A QoS 0
+    /// publish is stored only with `persist_qos0`. Without a store this
+    /// does nothing.
+    fn keep(&mut self, cmd: &mut Command) {
+        let Command::Publish {
+            topic,
+            payload,
+            qos,
+            retain,
+            props,
+            accepted,
+            ..
+        } = cmd
+        else {
+            return;
+        };
+        let Some(persist) = self.persist.filter(|p| p.is_some()) else {
+            return;
+        };
+        let acc = accepted.get_or_insert_with(|| {
+            let order = *self.next_seq;
+            *self.next_seq += 1;
+            Accepted {
+                order,
+                stored: false,
+            }
+        });
+        if acc.stored || (*qos == QoS::QoS0 && !self.qos0) {
+            return;
+        }
+        match encode_unsent(topic, payload, *qos, *retain, props) {
+            Ok(parts) => {
+                persist.put_now(&unsent_key(acc.order), parts);
+                acc.stored = true;
+            }
+            Err(e) => warn!("Could not store a publish to {topic:?}, which is kept in memory: {e}"),
+        }
+    }
+}
+
+/// Removes the stored copy of a publish that will never be sent from it:
+/// it has gone out, failed, or been dropped.
+fn forget_unsent(persist: &Persist, accepted: Option<Accepted>) {
+    if let Some(Accepted {
+        order,
+        stored: true,
+    }) = accepted
+    {
+        persist.remove_now(&unsent_key(order));
+    }
+}
+
+/// Removes the stored copy of `cmd`, if it is a publish that has one; see
+/// [`forget_unsent`].
+fn forget_cmd(persist: &Persist, cmd: &Command) {
+    if let Command::Publish { accepted, .. } = cmd {
+        forget_unsent(persist, *accepted);
     }
 }
 
@@ -976,10 +1154,6 @@ struct SessionState {
     next_id: u16,
     /// Counter behind [`InflightPublish::seq`] and [`PendingAck::seq`].
     next_seq: u64,
-    /// Whether a persistence store has already been read into this state
-    /// (or, with restoring off, cleared); only the first connection of a
-    /// session needs to.
-    loaded: bool,
     /// The client's own outbound topic aliases. Not session state in the
     /// specification's sense — an alias lasts one connection — but kept
     /// here because this, too, outlives the connection.
@@ -1245,9 +1419,42 @@ impl Persist {
         }
     }
 
-    /// Closes the store at the end of a connection — through the queue,
-    /// when there is one, so that it happens after the writes it follows
-    /// and not on this thread.
+    /// Stores `parts` under `key` without holding anything back for it,
+    /// for what is not being sent. A failure is logged.
+    fn put_now(&self, key: &str, parts: Vec<Bytes>) {
+        match self {
+            Self::None => {}
+            Self::Inline(store) => {
+                let res = persist::call(store, |s| {
+                    s.put(key, parts.iter().map(|p| &p[..]).collect())
+                });
+                if let Err(e) = res {
+                    warn!("Could not write {key} to the persistence store: {e}");
+                }
+            }
+            Self::Worker(w) => {
+                w.put(key.to_string(), parts);
+            }
+        }
+    }
+
+    /// Removes `key`, after everything queued before it. A failure is
+    /// logged.
+    fn remove_now(&self, key: &str) {
+        match self {
+            Self::None => {}
+            Self::Inline(store) => {
+                if let Err(e) = persist::call(store, |s| s.remove(key)) {
+                    warn!("Could not remove {key} from the persistence store: {e}");
+                }
+            }
+            Self::Worker(w) => w.remove(key.to_string()),
+        }
+    }
+
+    /// Closes the store when the client stops — through the queue, when
+    /// there is one, so that it happens after the writes it follows and
+    /// not on this thread.
     fn close(&mut self) {
         match self {
             Self::None => {}
@@ -2623,12 +2830,18 @@ impl<B: Backend> Session<B> {
                 // This client has been connected, so the rule is the one
                 // `run_event_loop` applies after a connection.
                 let should_buf = self.offline_cfg.buffers(true);
+                let mut stash = Stash {
+                    persist: Some(&self.persist),
+                    next_seq: &mut self.state.next_seq,
+                    qos0: self.offline_cfg.persist_qos0,
+                };
                 let handled = handle_offline_command(
                     cmd,
                     &mut self.buf,
                     &self.offline_cfg,
                     should_buf,
                     &mut self.sinks,
+                    &mut stash,
                 );
                 debug_assert!(matches!(handled, Offline::Handled));
             }
@@ -3163,31 +3376,56 @@ impl<B: Backend> Session<B> {
                 retain,
                 props,
                 tx,
+                accepted,
             } => {
                 // A QoS or RETAIN the server said it does not support would
                 // earn a DISCONNECT, so it fails this publish instead. It is
                 // not downgraded: that would quietly change the delivery the
                 // application asked for.
                 if let Some(rc) = self.limits.publish_refusal(qos, retain) {
+                    forget_unsent(&self.persist, accepted);
                     tx.complete(Err(Error::ReasonCode(rc, Properties::new())));
+                    return Ok(Flow::Continue);
+                }
+                // The API refuses this, but a publish restored from the
+                // store was checked against the version of an earlier
+                // connection, if any.
+                if !self.ver.is_v5() && !props.is_empty() {
+                    forget_unsent(&self.persist, accepted);
+                    tx.complete(Err(Error::WrongMqttVersion));
                     return Ok(Flow::Continue);
                 }
 
                 // QoS 1/2 publishes are deferred when the in-flight window is
                 // full or no packet identifier is free. QoS 0 is never gated
-                // (no ACK, no packet ID).
+                // (no ACK, no packet ID). One deferred is stored until it
+                // is sent, so that it outlives the process.
                 if qos != QoS::QoS0 && !(self.inflight_slot_free() && self.id_free()) {
-                    self.inflight_deferred
-                        .push_back(Deferred::Command(Command::Publish {
-                            topic,
-                            payload,
-                            qos,
-                            retain,
-                            props,
-                            tx,
-                        }));
+                    let mut cmd = Command::Publish {
+                        topic,
+                        payload,
+                        qos,
+                        retain,
+                        props,
+                        tx,
+                        accepted,
+                    };
+                    Stash {
+                        persist: Some(&self.persist),
+                        next_seq: &mut self.state.next_seq,
+                        qos0: self.offline_cfg.persist_qos0,
+                    }
+                    .keep(&mut cmd);
+                    self.inflight_deferred.push_back(Deferred::Command(cmd));
                     return Ok(Flow::Continue);
                 }
+
+                // Its place in the send order: given when it was taken on,
+                // if it had to wait, or now.
+                let order = match accepted {
+                    Some(a) => a.order,
+                    None => self.state.take_seq(),
+                };
 
                 let alias_invalid = || {
                     Err(Error::ReasonCode(
@@ -3206,6 +3444,7 @@ impl<B: Backend> Session<B> {
                     // earns a DISCONNECT, so fail this publish instead
                     // (§3.2.2.3.8).
                     if alias == 0 || alias > self.limits.server_topic_alias_max {
+                        forget_unsent(&self.persist, accepted);
                         tx.complete(alias_invalid());
                         return Ok(Flow::Continue);
                     }
@@ -3218,6 +3457,7 @@ impl<B: Backend> Session<B> {
                         // it; one never sent with a name at all would earn
                         // a DISCONNECT (§3.3.2.3.4), so it fails here.
                         let Some(name) = self.state.aliases.topics.get(&alias) else {
+                            forget_unsent(&self.persist, accepted);
                             tx.complete(alias_invalid());
                             return Ok(Flow::Continue);
                         };
@@ -3252,6 +3492,7 @@ impl<B: Backend> Session<B> {
                 let end = match self.queue(&packet) {
                     Ok(end) => end,
                     Err(e) => {
+                        forget_unsent(&self.persist, accepted);
                         tx.complete(Err(e));
                         return Ok(Flow::Continue);
                     }
@@ -3276,7 +3517,6 @@ impl<B: Backend> Session<B> {
                 //
                 // The re-send order goes into the store with it, so that it
                 // outlives the program (MQTT-4.6.0-1).
-                let order = self.state.take_seq();
                 if let Some(pid) = id {
                     match aliased {
                         None => self.persist_last_frame(pid, order),
@@ -3292,6 +3532,11 @@ impl<B: Backend> Session<B> {
                         }
                     }
                 }
+                // Its `s{id}` entry, which carries the same order, now
+                // stands in for its unsent one. Removed after the put, so
+                // that a crash in between leaves both, which a restore
+                // sorts out, and never neither.
+                forget_unsent(&self.persist, accepted);
                 match id {
                     // QoS 0 is complete once its bytes are written and flushed.
                     None => self.out.complete_when_flushed(end, tx),
@@ -3605,82 +3850,192 @@ struct Connected<B: Backend> {
     /// of being dropped here with the connect: whatever is in it is handled
     /// before the session waits on another read.
     read_buf: BytesMut,
-    /// The persistence entries to restore, from [`read_store`].
-    stored: Vec<StoredEntry>,
     /// When the handshake last wrote and when the CONNACK came.
     handshake: Handshake,
 }
 
-/// What a connect does with the persistence store once it has opened it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StoreOnOpen {
-    /// Nothing: the session state in memory is the authority.
-    Keep,
-    /// Read it back, to restore the session a previous run left there.
-    Restore,
-    /// Clear it: the first connection with `restore_messages` off, which
-    /// starts afresh, as v1.x did when the client was created.
-    Discard,
+/// The persistence store, as the event loop keeps it between sessions.
+#[derive(Default)]
+struct StoreStatus {
+    /// Whether it has been opened and read, or, with restoring off,
+    /// cleared. It then stays open until the client stops.
+    opened: bool,
+    /// The session's entries (`s{id}`, `r{id}`) read when it was opened,
+    /// until the first connection restores them, or, starting clean,
+    /// removes them.
+    pending: Option<Vec<StoredEntry>>,
 }
 
-impl StoreOnOpen {
-    /// The action for the next connection: only the first of a client's
-    /// lifetime (`loaded` still `false`) does anything with what an earlier
-    /// run left in the store.
-    fn new(restore_msgs: bool, loaded: bool) -> Self {
-        match (loaded, restore_msgs) {
-            (true, _) => Self::Keep,
-            (false, true) => Self::Restore,
-            (false, false) => Self::Discard,
+/// Opens the store for the first time, and reads back what an earlier run
+/// of the program left there, or, with restoring off, clears it, which is
+/// how v1.x started afresh. Runs as one call on the store (see
+/// [`store_op`]).
+///
+/// A store that cannot be cleared is logged and left unread, and the
+/// connect carries on: not restoring is the way to connect past a broken
+/// store. One that cannot be listed to restore it fails the connect; see
+/// [`read_store`].
+fn open_store(
+    store: &mut dyn ClientPersistence,
+    client_id: &str,
+    uri: &str,
+    restore: bool,
+) -> Result<Vec<StoredEntry>> {
+    store.open(client_id, uri)?;
+    if restore {
+        return read_store(store);
+    }
+    if let Err(e) = store.clear() {
+        warn!(
+            "Could not clear the persistence store, with restoring turned off ({e}); \
+             what it holds is left unread"
+        );
+    }
+    Ok(Vec::new())
+}
+
+/// Takes the publishes an earlier run stored without sending (`q{n}`) out
+/// of `entries`, the contents of a store just opened, into the front of
+/// `buf`, and returns the rest, the session's entries, for the first
+/// connection to restore once it knows the protocol version.
+///
+/// Each gets an orphan completer that logs its outcome, the token that
+/// started it being long gone. They go out in the order they were first
+/// taken on, ahead of anything published in this run, after the restored
+/// in-flight messages, which a resumed session re-sends first. All are
+/// restored, even past `max_buffered_msgs`, which may have been lowered
+/// since; a warning says so, and new publishes made while disconnected are
+/// refused until the buffer is back under it.
+///
+/// One whose order an `s{id}` entry also carries had been sent: the crash
+/// came between storing it as sent and removing it as unsent. It is
+/// removed rather than sent twice.
+///
+/// Publishes buffered before the store was open are then numbered after
+/// all of these, and stored.
+fn take_unsent(
+    entries: Vec<StoredEntry>,
+    buf: &mut VecDeque<Command>,
+    persist: &Persist,
+    next_seq: &mut u64,
+    cfg: &OfflineConfig,
+) -> Vec<StoredEntry> {
+    let (mut unsent, session): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|e| parse_unsent_key(&e.key).is_some());
+    unsent.sort_unstable_by_key(|e| parse_unsent_key(&e.key));
+
+    let sent: HashSet<u64> = session.iter().filter_map(stored_order).collect();
+    let mut last = sent.iter().max().copied();
+    let mut restored = Vec::new();
+    let (mut replaced, mut skipped) = (0usize, 0usize);
+    for entry in unsent {
+        let Some(order) = parse_unsent_key(&entry.key) else {
+            continue;
+        };
+        last = last.max(Some(order));
+        if sent.contains(&order) {
+            persist.remove_now(&entry.key);
+            replaced += 1;
+            continue;
         }
+        let key = entry.key.clone();
+        match restore_unsent(order, entry) {
+            Ok(cmd) => restored.push(cmd),
+            Err(why) => {
+                warn!("Skipped persisted entry {key:?} while restoring unsent messages: {why}");
+                skipped += 1;
+            }
+        }
+    }
+    if let Some(last) = last {
+        *next_seq = (*next_seq).max(last + 1);
+    }
+
+    let mut stash = Stash {
+        persist: Some(persist),
+        next_seq,
+        qos0: cfg.persist_qos0,
+    };
+    for cmd in buf.iter_mut() {
+        stash.keep(cmd);
+    }
+    let n = restored.len();
+    for cmd in restored.into_iter().rev() {
+        buf.push_front(cmd);
+    }
+
+    if replaced > 0 {
+        debug!("Removed {replaced} stored unsent message(s) that had been sent already");
+    }
+    if skipped > 0 {
+        warn!(
+            "Restored {n} unsent message(s) from the persistence store; {skipped} entr{} \
+             could not be used, and those messages are lost",
+            if skipped == 1 { "y" } else { "ies" }
+        );
+    } else if n > 0 {
+        debug!("Restored {n} unsent message(s) from the persistence store");
+    }
+    if n > 0 && buf.len() > cfg.max_buffered_msgs {
+        warn!(
+            "The {n} unsent message(s) restored from the persistence store put {} past the \
+             limit of {} buffered messages; all are kept, and publishes made while \
+             disconnected are refused until the buffer is back under it",
+            buf.len() - cfg.max_buffered_msgs,
+            cfg.max_buffered_msgs
+        );
+    }
+    session
+}
+
+/// The order an outbound (`s{id}`) entry carries after its packet, if it
+/// is one and it can be read.
+fn stored_order(entry: &StoredEntry) -> Option<u64> {
+    if !matches!(parse_persist_key(&entry.key), Some((b's', _))) {
+        return None;
+    }
+    let Some(Ok(data)) = &entry.data else {
+        return None;
+    };
+    let mut buf = BytesMut::from(data.as_slice());
+    match RawPacket::decode(&mut buf) {
+        Ok(Some(_)) => read_order_trailer(&buf),
+        _ => None,
     }
 }
 
-/// Opens persistence and the transport, sends CONNECT, waits for CONNACK.
-///
-/// With [`StoreOnOpen::Restore`], the store is listed before anything goes
-/// to the server, so that one that cannot be read fails the connect while
-/// the broker has yet to hear from this client. A clean start has nothing to
-/// restore, so it never depends on the store being readable. With
-/// [`StoreOnOpen::Discard`], the store is cleared at the same point. A store
-/// that cannot be cleared is logged and the connect carries on, as for a
-/// clean start: not restoring is the way to connect past a broken store,
-/// and its entries are left where they are, unread.
-///
-/// The store is used through [`store_op`], each call bounded by
-/// `persist_timeout`.
-async fn do_connect<B: Backend>(
-    job: &ConnectJob,
-    persist: &Persist,
-    persist_timeout: Duration,
-    on_open: StoreOnOpen,
-) -> Result<Connected<B>> {
+/// Reads one stored unsent publish, `q{order}`, back as the command that
+/// will send it, or says why it cannot be.
+fn restore_unsent(order: u64, entry: StoredEntry) -> std::result::Result<Command, String> {
+    let data = entry
+        .data
+        .ok_or("it was not read")?
+        .map_err(|e| format!("it could not be read ({e})"))?;
+    let (qos, pub_pkt) = decode_unsent(&data)?;
+    let what = format!(
+        "Message to {:?} restored from the persistence store",
+        pub_pkt.topic
+    );
+    Ok(Command::Publish {
+        topic: pub_pkt.topic,
+        payload: pub_pkt.payload,
+        qos,
+        retain: pub_pkt.retain,
+        props: pub_pkt.properties,
+        tx: Completer::orphan_logged(what),
+        accepted: Some(Accepted {
+            order,
+            stored: true,
+        }),
+    })
+}
+
+/// Opens the transport, sends CONNECT, waits for CONNACK. The store, if
+/// any, has been opened already, by [`attempt_connect`].
+async fn do_connect<B: Backend>(job: &ConnectJob) -> Result<Connected<B>> {
     let p = &job.params;
     let (addr, _) = &p.servers[job.server_idx];
-
-    // ---- Open persistence ----
-    // Always under the same name, whichever server this is: the session
-    // state carried over from the last connection, which may have been to
-    // another of them, was stored there.
-    let mut stored = Vec::new();
-    if persist.is_some() {
-        let (id, uri) = (p.client_id.clone(), p.persist_uri.clone());
-        store_op::<B, _, _>(persist, persist_timeout, move |s| s.open(&id, &uri)).await?;
-        match on_open {
-            StoreOnOpen::Restore if !p.clean_start => {
-                stored = store_op::<B, _, _>(persist, persist_timeout, read_store).await?;
-            }
-            StoreOnOpen::Discard => {
-                if let Err(e) = store_op::<B, _, _>(persist, persist_timeout, |s| s.clear()).await {
-                    warn!(
-                        "Could not clear the persistence store, with restoring turned off \
-                         ({e}); what it holds is left unread"
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
 
     // ---- Transport connect ----
     let (mut reader, mut writer) = B::open(addr, p).await?;
@@ -3716,22 +4071,31 @@ async fn do_connect<B: Backend>(
         writer,
         connack,
         read_buf,
-        stored,
         handshake,
     })
 }
 
-/// Pushes a bufferable command into the send-while-disconnected buffer.
+/// Pushes a bufferable command into the send-while-disconnected buffer,
+/// storing it (see [`Stash`]).
 ///
 /// If the buffer is already at capacity and `cfg.delete_oldest` is set, the
-/// front entry is evicted (its `Completer` drops → `Error::Disconnected`).
+/// front entry is evicted (its `Completer` drops → `Error::Disconnected`),
+/// and its stored copy removed.
 /// If `delete_oldest` is not set and the buffer is full, the incoming command
-/// is dropped instead (same effect on its completer).
-fn buf_push(buf: &mut VecDeque<Command>, cmd: Command, cfg: &OfflineConfig) {
+/// is dropped instead (same effect on its completer), never having been
+/// stored.
+fn buf_push(buf: &mut VecDeque<Command>, mut cmd: Command, cfg: &OfflineConfig, stash: &mut Stash) {
     if buf.len() < cfg.max_buffered_msgs {
+        stash.keep(&mut cmd);
         buf.push_back(cmd);
     } else if cfg.delete_oldest {
-        buf.pop_front(); // oldest Completer drops → resolves with Disconnected
+        // Its completer drops, resolving its token with `Disconnected`.
+        if let Some(old) = buf.pop_front()
+            && let Some(persist) = stash.persist
+        {
+            forget_cmd(persist, &old);
+        }
+        stash.keep(&mut cmd);
         buf.push_back(cmd);
     }
     // else: buffer full, new cmd is dropped → its Completer resolves with Disconnected
@@ -3748,11 +4112,15 @@ fn buf_push(buf: &mut VecDeque<Command>, cmd: Command, cfg: &OfflineConfig) {
 /// [`Error::Disconnected`], as a publish made while disconnected does; so
 /// does a deferred (un)subscribe, which is never buffered. A deferred
 /// retransmission needs nothing: its message is still in the session state.
+///
+/// A publish that is dropped, failed, or evicted here loses its stored copy
+/// with it; one that goes back into the buffer keeps it.
 fn requeue_deferred(
     buf: &mut VecDeque<Command>,
     deferred: VecDeque<Deferred>,
     cfg: &OfflineConfig,
     should_buf: bool,
+    persist: &Persist,
 ) {
     let mut cmds: Vec<Command> = deferred
         .into_iter()
@@ -3764,7 +4132,10 @@ fn requeue_deferred(
     while let Some(cmd) = cmds.pop() {
         match cmd {
             cmd @ Command::Publish { .. } if should_buf => buf.push_front(cmd),
-            Command::Publish { tx, .. } => tx.complete(Err(Error::Disconnected)),
+            Command::Publish { tx, accepted, .. } => {
+                forget_unsent(persist, accepted);
+                tx.complete(Err(Error::Disconnected));
+            }
             Command::Subscribe { tx, .. } => tx.complete(Err(Error::Disconnected)),
             Command::Unsubscribe { tx, .. } => tx.complete(Err(Error::Disconnected)),
             // Nothing else is ever deferred.
@@ -3774,10 +4145,13 @@ fn requeue_deferred(
     // Over the limit, a dropped command's completer resolves its token
     // with `Disconnected`, as in `buf_push`.
     while buf.len() > cfg.max_buffered_msgs {
-        if cfg.delete_oldest {
-            buf.pop_front();
+        let dropped = if cfg.delete_oldest {
+            buf.pop_front()
         } else {
-            buf.pop_back();
+            buf.pop_back()
+        };
+        if let Some(cmd) = dropped {
+            forget_cmd(persist, &cmd);
         }
     }
 }
@@ -3796,7 +4170,8 @@ enum Offline {
 
 /// Disposes of a command received while disconnected.
 ///
-/// `Publish` is buffered when `should_buf` allows it, whatever its QoS;
+/// `Publish` is buffered when `should_buf` allows it, whatever its QoS,
+/// and stored through `stash`;
 /// otherwise it, `Subscribe`, and
 /// `Unsubscribe` fail with [`Error::Disconnected`]. `Connect` and
 /// `Disconnect` are handed back to the caller: a disconnect stops whatever
@@ -3810,6 +4185,7 @@ fn handle_offline_command(
     cfg: &OfflineConfig,
     should_buf: bool,
     sinks: &mut Sinks,
+    stash: &mut Stash,
 ) -> Offline {
     match cmd {
         // A stream may be started before the first connect, and must still
@@ -3838,7 +4214,7 @@ fn handle_offline_command(
         ),
         Command::Disconnect { tx, .. } => Offline::Disconnect(tx),
         cmd @ Command::Publish { .. } if should_buf => {
-            buf_push(buf, cmd, cfg);
+            buf_push(buf, cmd, cfg, stash);
             Offline::Handled
         }
         Command::Publish { tx, .. } => {
@@ -3868,7 +4244,8 @@ enum Attempt<B: Backend> {
 }
 
 /// Runs [`do_connect`] for `job.server_idx` under the job's connect timeout
-/// while continuing to service the command channel.
+/// while continuing to service the command channel, first opening the
+/// store if it has not been yet (see [`open_store`] and [`take_unsent`]).
 ///
 /// A `Disconnect` aborts the attempt. A `Connect` during an attempt fails its
 /// own token — one connect at a time. Everything else is handled as it is
@@ -3877,11 +4254,12 @@ enum Attempt<B: Backend> {
 async fn attempt_connect<B: Backend>(
     job: &ConnectJob,
     persist: &Persist,
+    store: &mut StoreStatus,
     cmd_rx: &async_channel::Receiver<Command>,
     buf: &mut VecDeque<Command>,
     offline_cfg: &OfflineConfig,
     should_buf: bool,
-    on_open: StoreOnOpen,
+    next_seq: &mut u64,
     sinks: &mut Sinks,
 ) -> Attempt<B> {
     let timeout = job.params.connect_timeout;
@@ -3890,30 +4268,106 @@ async fn attempt_connect<B: Backend>(
     } else {
         B::Sleep::new(timeout)
     };
-    let mut conn = pin!(do_connect::<B>(job, persist, offline_cfg.persist_timeout, on_open).fuse());
 
+    // ---- Open persistence ----
+    // Once, under the name the first connect gives, whichever server this
+    // is, and then kept open, so that the session state carried from one
+    // connection to the next, and what is published between them, are
+    // stored in the one place.
+    if persist.is_some() && !store.opened {
+        let id = job.params.client_id.clone();
+        let uri = job.params.persist_uri.clone();
+        let restore = offline_cfg.restore_msgs;
+        let open = store_op::<B, _, _>(persist, offline_cfg.persist_timeout, move |s| {
+            open_store(s, &id, &uri, restore)
+        });
+        // Nothing buffered meanwhile is stored: the numbers the store
+        // already holds are not known yet.
+        let mut stash = Stash {
+            persist: None,
+            next_seq,
+            qos0: offline_cfg.persist_qos0,
+        };
+        let res = offline_while::<B, _>(
+            open,
+            &mut deadline,
+            cmd_rx,
+            buf,
+            offline_cfg,
+            should_buf,
+            sinks,
+            &mut stash,
+        )
+        .await;
+        match res {
+            Ok(Ok(entries)) => {
+                store.pending = Some(take_unsent(entries, buf, persist, next_seq, offline_cfg));
+                store.opened = true;
+            }
+            Ok(Err(e)) => return Attempt::Failed(e),
+            Err(attempt) => return attempt,
+        }
+    }
+
+    let mut stash = Stash {
+        persist: store.opened.then_some(persist),
+        next_seq,
+        qos0: offline_cfg.persist_qos0,
+    };
+    let res = offline_while::<B, _>(
+        do_connect::<B>(job),
+        &mut deadline,
+        cmd_rx,
+        buf,
+        offline_cfg,
+        should_buf,
+        sinks,
+        &mut stash,
+    )
+    .await;
+    match res {
+        Ok(Ok(conn)) => Attempt::Connected(conn),
+        Ok(Err(e)) => Attempt::Failed(e),
+        Err(attempt) => attempt,
+    }
+}
+
+/// Awaits `fut`, one step of a connect attempt, under `deadline`, while
+/// answering commands as [`handle_offline_command`] does, except that a
+/// `Connect` fails its own token. `Err` holds how the attempt ended
+/// instead: timed out, or aborted by `disconnect()` or by the API going
+/// away.
+#[allow(clippy::too_many_arguments)]
+async fn offline_while<B: Backend, T>(
+    fut: impl Future<Output = T>,
+    mut deadline: &mut B::Sleep,
+    cmd_rx: &async_channel::Receiver<Command>,
+    buf: &mut VecDeque<Command>,
+    offline_cfg: &OfflineConfig,
+    should_buf: bool,
+    sinks: &mut Sinks,
+    stash: &mut Stash<'_>,
+) -> std::result::Result<T, Attempt<B>> {
+    let mut fut = pin!(fut.fuse());
     loop {
         let cmd = select! {
-            res = conn => {
-                return match res {
-                    Ok(conn) => Attempt::Connected(conn),
-                    Err(e) => Attempt::Failed(e),
-                };
-            }
-            _ = deadline => return Attempt::Failed(Error::Timeout),
+            res = fut => return Ok(res),
+            _ = deadline => return Err(Attempt::Failed(Error::Timeout)),
             cmd = cmd_rx.recv().fuse() => cmd,
         };
         match cmd {
             // API dropped: nothing will ever use the connection.
-            Err(_) => return Attempt::Aborted(None),
+            Err(_) => return Err(Attempt::Aborted(None)),
             Ok(Command::Connect { tx, .. }) => {
                 tx.complete(Err(Error::ConnectInProgress));
             }
-            Ok(cmd) => match handle_offline_command(cmd, buf, offline_cfg, should_buf, sinks) {
-                Offline::Handled => {}
-                Offline::Disconnect(tx) => return Attempt::Aborted(Some(tx)),
-                Offline::Connect(..) => unreachable!("Connect is matched above"),
-            },
+            Ok(cmd) => {
+                match handle_offline_command(cmd, buf, offline_cfg, should_buf, sinks, stash) {
+                    Offline::Handled => {}
+                    Offline::Disconnect(tx) => return Err(Attempt::Aborted(Some(tx))),
+                    Offline::Connect(..) => unreachable!("Connect is matched above"),
+                }
+            }
         }
     }
 }
@@ -3974,6 +4428,7 @@ async fn reconnect_wait<B: Backend>(
     buf: &mut VecDeque<Command>,
     offline_cfg: &OfflineConfig,
     sinks: &mut Sinks,
+    stash: &mut Stash<'_>,
 ) -> WaitOutcome {
     let mut sleep = B::Sleep::new(delay);
 
@@ -3993,6 +4448,7 @@ async fn reconnect_wait<B: Backend>(
                     // been connected.
                     offline_cfg.buffers(true),
                     sinks,
+                    stash,
                 ) {
                     Offline::Handled => {}
                     Offline::Disconnect(tx) => return WaitOutcome::Abort(Some(tx)),
@@ -4117,9 +4573,12 @@ pub(crate) async fn run_event_loop<B: Backend>(
     // and taken back when it ends.
     let mut sinks = Sinks::default();
     // So does the persistence store, and the thread it runs on if it needs
-    // one: built when the first connection brings a store, kept for as
-    // long as the client, and lent to each session the same way.
+    // one: built when the first connection brings a store, opened by the
+    // first connect attempt, kept for as long as the client, and lent to
+    // each session the same way. Publishes buffered between sessions are
+    // stored in it too.
     let mut persist = Persist::None;
+    let mut store = StoreStatus::default();
     // A `connect()` made while a disconnect was in progress, run as soon as
     // it has completed.
     let mut held_connect: Option<Command> = None;
@@ -4148,11 +4607,28 @@ pub(crate) async fn run_event_loop<B: Backend>(
                 Some(cmd) => cmd,
                 None => match cmd_rx.recv().await {
                     Ok(cmd) => cmd,
-                    Err(_) => return,
+                    Err(_) => {
+                        // The client is gone. What is still buffered stays
+                        // in the store, for the next run to send.
+                        persist.close();
+                        return;
+                    }
                 },
             };
             let should_buf = offline_cfg.buffers(ever_connected);
-            match handle_offline_command(cmd, &mut buf, &offline_cfg, should_buf, &mut sinks) {
+            let mut stash = Stash {
+                persist: store.opened.then_some(&persist),
+                next_seq: &mut state.next_seq,
+                qos0: offline_cfg.persist_qos0,
+            };
+            match handle_offline_command(
+                cmd,
+                &mut buf,
+                &offline_cfg,
+                should_buf,
+                &mut sinks,
+                &mut stash,
+            ) {
                 Offline::Handled => {}
                 Offline::Disconnect(tx) => {
                     finish_disconnect::<B>(&conn_state, &event_tx, &mut sinks, Some(tx)).await
@@ -4170,10 +4646,6 @@ pub(crate) async fn run_event_loop<B: Backend>(
 
         'retry: loop {
             let should_buf = offline_cfg.buffers(ever_connected);
-            // Only the first connection reads (or, with `restore_messages`
-            // off, clears) the store: from then on the in-memory state is the
-            // authority and the store mirrors it.
-            let on_open = StoreOnOpen::new(offline_cfg.restore_msgs, state.loaded);
 
             if !persist.is_some()
                 && let Some(store) = &job.persist
@@ -4214,11 +4686,12 @@ pub(crate) async fn run_event_loop<B: Backend>(
                     match attempt_connect::<B>(
                         &job,
                         &persist,
+                        &mut store,
                         &cmd_rx,
                         &mut buf,
                         &offline_cfg,
                         should_buf,
-                        on_open,
+                        &mut state.next_seq,
                         &mut sinks,
                     )
                     .await
@@ -4252,8 +4725,20 @@ pub(crate) async fn run_event_loop<B: Backend>(
                     ),
                 }
             } else {
-                match reconnect_wait::<B>(retry_delay, &cmd_rx, &mut buf, &offline_cfg, &mut sinks)
-                    .await
+                let mut stash = Stash {
+                    persist: store.opened.then_some(&persist),
+                    next_seq: &mut state.next_seq,
+                    qos0: offline_cfg.persist_qos0,
+                };
+                match reconnect_wait::<B>(
+                    retry_delay,
+                    &cmd_rx,
+                    &mut buf,
+                    &offline_cfg,
+                    &mut sinks,
+                    &mut stash,
+                )
+                .await
                 {
                     WaitOutcome::Abort(tx) => {
                         finish_disconnect::<B>(&conn_state, &event_tx, &mut sinks, tx).await;
@@ -4277,11 +4762,12 @@ pub(crate) async fn run_event_loop<B: Backend>(
                 match attempt_connect::<B>(
                     &job,
                     &persist,
+                    &mut store,
                     &cmd_rx,
                     &mut buf,
                     &offline_cfg,
                     should_buf,
-                    on_open,
+                    &mut state.next_seq,
                     &mut sinks,
                 )
                 .await
@@ -4302,7 +4788,6 @@ pub(crate) async fn run_event_loop<B: Backend>(
                 writer,
                 connack,
                 read_buf,
-                stored,
                 handshake,
             } = match attempt {
                 Attempt::Aborted(tx) => {
@@ -4336,26 +4821,33 @@ pub(crate) async fn run_event_loop<B: Backend>(
             let expiry = SessionExpiry::negotiated(&job.params, &connack);
             let resumed = session_resumed(&job.params, &connack);
 
-            // A clean start throws away whatever the previous session left
-            // behind: the server has already discarded its half, so the
-            // store holds nothing that can still be completed. The
-            // in-memory state is discarded with it — tokens failed, the
-            // (un)subscribes kept — by `discard_unresumable` once the session
-            // starts, since a clean start is never a resumption; that is the
-            // same path a session the server lost takes, with or without a
-            // store.
-            if job.params.clean_start
-                && persist.is_some()
-                && let Err(e) =
-                    store_op::<B, _, _>(&persist, offline_cfg.persist_timeout, |s| s.clear()).await
-            {
-                warn!("Could not clear the persistence store for a clean start: {e}");
+            // The first connection restores the session an earlier run of
+            // the program left in the store, read when it was opened. A
+            // clean start removes it instead: the server has discarded its
+            // half, so nothing in it can be completed. Publishes that were
+            // stored without being sent are not part of it, and stay. From
+            // here on the in-memory state is the authority and the store
+            // mirrors it; a later clean start, or a session the server
+            // lost, is dealt with by `discard_unresumable` once the session
+            // starts.
+            if let Some(entries) = store.pending.take() {
+                if job.params.clean_start {
+                    let mut n = 0;
+                    for entry in entries {
+                        if parse_persist_key(&entry.key).is_some() {
+                            persist.remove_now(&entry.key);
+                            n += 1;
+                        }
+                    }
+                    if n > 0 {
+                        debug!(
+                            "Removed {n} entries of an earlier session from the store, for a clean start"
+                        );
+                    }
+                } else {
+                    load_persisted(&mut state, entries, job.params.ver);
+                }
             }
-
-            // Read a store written by an earlier run of the program into the
-            // session state. `stored` is empty unless there is one to read.
-            load_persisted(&mut state, stored, job.params.ver);
-            state.loaded = true;
 
             // An assigned identifier replaces the empty one we sent, so that
             // `client_id()` reports it and a later reconnect resumes the same
@@ -4425,11 +4917,10 @@ pub(crate) async fn run_event_loop<B: Backend>(
             // discarded its half, so nothing in flight can be completed and
             // no PUBREL will come for what was received. The tokens are
             // told now, rather than at a next connection that may never be
-            // made, and the store entries go before the store is closed.
+            // made, and their store entries go with them.
             if session.expiry.ends_with_connection() {
                 session.discard_unresumable();
             }
-            session.persist.close();
             // Carry what is still in flight into the next connection of this
             // session, however it is made.
             state = session.state;
@@ -4443,6 +4934,7 @@ pub(crate) async fn run_event_loop<B: Backend>(
                 std::mem::take(&mut session.inflight_deferred),
                 &offline_cfg,
                 offline_cfg.buffers(ever_connected),
+                &persist,
             );
             held_connect = session.held_connect;
             deliver_offline::<B>(flushed).await;
@@ -4855,6 +5347,7 @@ mod tests {
             retain: false,
             props: Properties::new(),
             tx,
+            accepted: None,
         };
         (tok, cmd)
     }
@@ -5102,11 +5595,13 @@ mod tests {
         );
     }
 
-    /// The store is opened under the client's creation URI for every server
-    /// in the list. It used to be opened under each server's own URI, while
-    /// the session state went from one server to the next: a message stored
-    /// under one and acknowledged by another stayed in the first store, to
-    /// be published again by the next process to reach it.
+    /// The store is opened once, under the client's creation URI, whichever
+    /// servers are tried, and however many connects are made. It used to be
+    /// opened under each server's own URI, while the session state went
+    /// from one server to the next: a message stored under one and
+    /// acknowledged by another stayed in the first store, to be published
+    /// again by the next process to reach it. It stays open between
+    /// connections, since publishes buffered then are stored in it.
     #[test]
     fn test_store_is_opened_under_one_uri_for_every_server() {
         type Opens = Arc<Mutex<Vec<(String, String)>>>;
@@ -5161,28 +5656,31 @@ mod tests {
             };
             (addr, format!("tcp://{host}:1883"))
         };
-        let mut p = params(MqttVersion::V5, false);
-        p.client_id = "me".into();
-        p.persist_uri = "tcp://created:1883".into();
-        p.servers = vec![server("a"), server("b"), server("c")];
-        let (mut tok, tx) = Token::new();
-        cmd_tx
-            .send_blocking(Command::Connect {
-                params: Box::new(p),
-                tx,
-                assigned_id: Arc::new(RwLock::new(None)),
-                persist: Some(store),
-            })
-            .unwrap();
+        for _ in 0..2 {
+            let mut p = params(MqttVersion::V5, false);
+            p.client_id = "me".into();
+            p.persist_uri = "tcp://created:1883".into();
+            p.servers = vec![server("a"), server("b"), server("c")];
+            let (mut tok, tx) = Token::new();
+            cmd_tx
+                .send_blocking(Command::Connect {
+                    params: Box::new(p),
+                    tx,
+                    assigned_id: Arc::new(RwLock::new(None)),
+                    persist: Some(store.clone()),
+                })
+                .unwrap();
 
-        assert!(poll_until(task.as_mut(), Duration::from_millis(100)).is_none());
-        assert!(tok.try_wait().expect("the connect has finished").is_err());
+            assert!(poll_until(task.as_mut(), Duration::from_millis(100)).is_none());
+            assert!(tok.try_wait().expect("the connect has finished").is_err());
+        }
 
         let opens = opens.lock().unwrap();
-        assert_eq!(opens.len(), 3, "one open per server tried: {opens:?}");
-        for (id, uri) in opens.iter() {
-            assert_eq!((id.as_str(), uri.as_str()), ("me", "tcp://created:1883"));
-        }
+        assert_eq!(
+            *opens,
+            [("me".to_string(), "tcp://created:1883".to_string())],
+            "one open, for two connects to three servers"
+        );
     }
 
     /// v3.1.1 and v5 are told by the CONNACK; v3.1 has no such flag, so the
@@ -6260,6 +6758,12 @@ mod tests {
 
         let (mut tok, c) = publish_cmd("t", QoS::QoS1, Bytes::from_static(b"x"));
         cmd_tx.try_send(c).unwrap();
+        let mut next_seq = 0;
+        let mut stash = Stash {
+            persist: None,
+            next_seq: &mut next_seq,
+            qos0: true,
+        };
         let outcome = {
             let wait = pin!(reconnect_wait::<MockBackend>(
                 Duration::from_millis(20),
@@ -6267,6 +6771,7 @@ mod tests {
                 &mut buf,
                 &cfg,
                 &mut sinks,
+                &mut stash,
             ));
             poll_until(wait, Duration::from_secs(1))
         };
@@ -6405,6 +6910,7 @@ mod tests {
                 retain: true,
                 props: Properties::new(),
                 tx,
+                accepted: None,
             })
             .unwrap();
         let (mut ok, c) = publish_cmd("q1", QoS::QoS1, Bytes::from_static(b"x"));
@@ -6608,6 +7114,7 @@ mod tests {
                 retain: false,
                 props,
                 tx,
+                accepted: None,
             };
             (tok, cmd)
         };
@@ -6727,7 +7234,7 @@ mod tests {
 
         // Buffered, in the order they were handed over.
         let (deferred, mut buf, mut toks, mut sub) = setup();
-        requeue_deferred(&mut buf, deferred, &cfg(10, false), true);
+        requeue_deferred(&mut buf, deferred, &cfg(10, false), true, &Persist::None);
         let order: Vec<String> = buf.iter().map(topic).collect();
         assert_eq!(order, ["d1", "d2", "later"]);
         assert!(toks.iter_mut().all(|t| t.try_wait().is_none()));
@@ -6735,7 +7242,7 @@ mod tests {
 
         // Not buffering: they fail, as a publish made while disconnected.
         let (deferred, mut buf, mut toks, _) = setup();
-        requeue_deferred(&mut buf, deferred, &cfg(10, false), false);
+        requeue_deferred(&mut buf, deferred, &cfg(10, false), false, &Persist::None);
         assert_eq!(buf.len(), 1);
         for t in &mut toks[..2] {
             assert!(matches!(t.try_wait(), Some(Err(Error::Disconnected))));
@@ -6744,11 +7251,11 @@ mod tests {
         // Over the limit: the newest goes, or with `delete_oldest` the
         // oldest.
         let (deferred, mut buf, mut toks, _) = setup();
-        requeue_deferred(&mut buf, deferred, &cfg(2, false), true);
+        requeue_deferred(&mut buf, deferred, &cfg(2, false), true, &Persist::None);
         assert_eq!(buf.iter().map(topic).collect::<Vec<_>>(), ["d1", "d2"]);
         assert!(matches!(toks[2].try_wait(), Some(Err(Error::Disconnected))));
         let (deferred, mut buf, mut toks, _) = setup();
-        requeue_deferred(&mut buf, deferred, &cfg(2, true), true);
+        requeue_deferred(&mut buf, deferred, &cfg(2, true), true, &Persist::None);
         assert_eq!(buf.iter().map(topic).collect::<Vec<_>>(), ["d2", "later"]);
         assert!(matches!(toks[0].try_wait(), Some(Err(Error::Disconnected))));
     }
@@ -7814,5 +8321,401 @@ mod tests {
         assert_eq!(max, next_retry_delay(max, max));
         let fixed = Duration::from_secs(5);
         assert_eq!(fixed, next_retry_delay(fixed, fixed));
+    }
+
+    // ---- Unsent publishes in the store ----
+
+    /// A store in memory, for the event loop and a session to share.
+    fn mem_store() -> Store {
+        Arc::new(Mutex::new(Box::new(crate::MemPersistence::new())))
+    }
+
+    /// The keys in `store`, sorted.
+    fn sorted_keys(store: &Store) -> Vec<String> {
+        let mut keys = stored_keys(store).unwrap();
+        keys.sort();
+        keys
+    }
+
+    /// The order an `s{id}` entry in `store` carries.
+    fn stored_order_of(store: &Store, key: &str) -> Option<u64> {
+        let data = persist::call(store, |s| s.get(key)).unwrap();
+        stored_order(&StoredEntry {
+            key: key.into(),
+            data: Some(Ok(data)),
+        })
+    }
+
+    /// Only the keys the client writes for unsent publishes are taken for
+    /// one: `q`, then the order in canonical decimal.
+    #[test]
+    fn test_unsent_key() {
+        for n in [0, 7, 17, u64::MAX] {
+            assert_eq!(parse_unsent_key(&unsent_key(n)), Some(n));
+        }
+        for key in [
+            "q",
+            "q-1",
+            "q01",
+            "qx",
+            "q1x",
+            "s1",
+            "r1",
+            "Q1",
+            "q18446744073709551616",
+        ] {
+            assert_eq!(parse_unsent_key(key), None, "{key}");
+        }
+        // Nor is one taken for a session entry.
+        assert_eq!(parse_persist_key("q1"), None);
+    }
+
+    /// An unsent publish is stored with its QoS and everything a v5
+    /// PUBLISH carries, whatever version the client uses, and read back
+    /// the same.
+    #[test]
+    fn test_unsent_round_trip() {
+        let mut props = Properties::new();
+        props.push(Property::UserProperty("k".into(), "v".into()));
+        props.push(Property::TopicAlias(3));
+        let payload = Bytes::from_static(b"payload");
+        for (qos, retain) in [(QoS::QoS0, false), (QoS::QoS1, true), (QoS::QoS2, false)] {
+            let data = encode_unsent("a/b", &payload, qos, retain, &props)
+                .unwrap()
+                .concat();
+            assert_eq!(data[..2], [UNSENT_FORMAT, qos as u8]);
+            let (q, p) = decode_unsent(&data).unwrap();
+            assert_eq!((q, p.retain, p.topic.as_str()), (qos, retain, "a/b"));
+            assert_eq!(p.payload, payload);
+            assert_eq!(p.packet_id, None);
+            // The alias would mean nothing on a later connection.
+            assert_eq!(p.properties.get_u16(PropertyId::TopicAlias), None);
+            assert!(
+                p.properties
+                    .iter()
+                    .any(|p| matches!(p, Property::UserProperty(..)))
+            );
+        }
+
+        // An empty payload is stored too.
+        let data = encode_unsent("t", &Bytes::new(), QoS::QoS1, false, &Properties::new())
+            .unwrap()
+            .concat();
+        assert!(decode_unsent(&data).unwrap().1.payload.is_empty());
+
+        // What cannot be used says why.
+        let good = encode_unsent("t", &payload, QoS::QoS1, false, &Properties::new())
+            .unwrap()
+            .concat();
+        let bad = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut d = good.clone();
+            f(&mut d);
+            decode_unsent(&d).unwrap_err()
+        };
+        assert!(bad(&|d| d.truncate(1)).contains("too short"));
+        assert!(bad(&|d| d[0] = 2).contains("format"));
+        assert!(bad(&|d| d[1] = 3).contains("QoS"));
+        assert!(bad(&|d| d.truncate(6)).contains("incomplete"));
+        let alias_only = {
+            let mut props = Properties::new();
+            props.push(Property::TopicAlias(1));
+            encode_unsent("", &payload, QoS::QoS1, false, &props)
+                .unwrap()
+                .concat()
+        };
+        assert!(decode_unsent(&alias_only).unwrap_err().contains("alias"));
+    }
+
+    /// A publish buffered while disconnected is numbered and stored; one
+    /// evicted to make room loses its entry; one refused for want of room
+    /// never had one. QoS 0 is stored only with `persist_qos0`.
+    #[test]
+    fn test_buffered_publishes_are_stored() {
+        let store = mem_store();
+        let persist = Persist::Inline(store.clone());
+        let mut buf = VecDeque::new();
+        let mut next_seq = 5;
+        let cfg = |delete_oldest, qos0| OfflineConfig {
+            send_while_disconnected: true,
+            max_buffered_msgs: 2,
+            delete_oldest,
+            persist_qos0: qos0,
+            ..OfflineConfig::default()
+        };
+        let push = |buf: &mut VecDeque<Command>, next_seq: &mut u64, cfg: &OfflineConfig, qos| {
+            let (tok, cmd) = publish_cmd("t", qos, Bytes::from_static(b"x"));
+            let mut stash = Stash {
+                persist: Some(&persist),
+                next_seq,
+                qos0: cfg.persist_qos0,
+            };
+            buf_push(buf, cmd, cfg, &mut stash);
+            tok
+        };
+
+        let _a = push(&mut buf, &mut next_seq, &cfg(true, false), QoS::QoS1);
+        let _b = push(&mut buf, &mut next_seq, &cfg(true, false), QoS::QoS0);
+        assert_eq!(sorted_keys(&store), ["q5"], "QoS 0 is not stored");
+        let Some(Command::Publish { accepted, .. }) = buf.back() else {
+            panic!()
+        };
+        assert_eq!(
+            *accepted,
+            Some(Accepted {
+                order: 6,
+                stored: false
+            })
+        );
+
+        // Full: the oldest goes, and its entry with it.
+        let _c = push(&mut buf, &mut next_seq, &cfg(true, false), QoS::QoS2);
+        assert_eq!(sorted_keys(&store), ["q7"]);
+
+        // Full, keeping the oldest: the new one is refused, unstored.
+        let mut d = push(&mut buf, &mut next_seq, &cfg(false, true), QoS::QoS1);
+        assert!(matches!(d.try_wait(), Some(Err(Error::Disconnected))));
+        assert_eq!(sorted_keys(&store), ["q7"]);
+        assert_eq!(buf.len(), 2);
+
+        // With `persist_qos0`, QoS 0 is stored as well.
+        buf.clear();
+        let _e = push(&mut buf, &mut next_seq, &cfg(false, true), QoS::QoS0);
+        assert_eq!(
+            sorted_keys(&store),
+            ["q7", "q8"],
+            "the refused one has no number"
+        );
+        assert_eq!(next_seq, 9);
+    }
+
+    /// Without a store, or before it has been read, nothing is numbered or
+    /// stored.
+    #[test]
+    fn test_buffered_publishes_wait_for_the_store() {
+        let mut buf = VecDeque::new();
+        let mut next_seq = 0;
+        let cfg = OfflineConfig {
+            send_while_disconnected: true,
+            max_buffered_msgs: 10,
+            ..OfflineConfig::default()
+        };
+        for persist in [None, Some(&Persist::None)] {
+            let (_tok, cmd) = publish_cmd("t", QoS::QoS1, Bytes::new());
+            let mut stash = Stash {
+                persist,
+                next_seq: &mut next_seq,
+                qos0: true,
+            };
+            buf_push(&mut buf, cmd, &cfg, &mut stash);
+        }
+        assert_eq!(next_seq, 0);
+        assert!(
+            buf.iter()
+                .all(|c| matches!(c, Command::Publish { accepted: None, .. }))
+        );
+    }
+
+    /// Opening the store takes the unsent publishes an earlier run left in
+    /// it to the front of the buffer, in their order, ahead of what was
+    /// buffered before it opened, which is then numbered after them and
+    /// stored. One that had been sent, as an `s{id}` entry with its order
+    /// shows, is removed instead; one that cannot be used is skipped.
+    #[test]
+    fn test_take_unsent() {
+        let store = mem_store();
+        let persist = Persist::Inline(store.clone());
+        let unsent = |topic: &str, qos| {
+            encode_unsent(
+                topic,
+                &Bytes::from_static(b"x"),
+                qos,
+                false,
+                &Properties::new(),
+            )
+            .unwrap()
+            .concat()
+        };
+        // `q4` was sent as `s1`, which carries its order.
+        let sent = {
+            let mut data = wire_publish("sent", QoS::QoS1, Some(1), &Bytes::from_static(b"x"));
+            data.extend_from_slice(&order_trailer(4));
+            data
+        };
+        persist::call(&store, |s| {
+            s.put("q9", vec![&unsent("second", QoS::QoS2)])?;
+            s.put("q4", vec![&unsent("sent", QoS::QoS1)])?;
+            s.put("q2", vec![&unsent("first", QoS::QoS0)])?;
+            s.put("q3", vec![b"junk"])?;
+            s.put("s1", vec![&sent])?;
+            s.put(
+                "r2",
+                vec![&wire_publish("in", QoS::QoS2, Some(2), &Bytes::new())],
+            )?;
+            s.put("other", vec![b"?"])
+        })
+        .unwrap();
+
+        let entries = persist::call(&store, read_store).unwrap();
+        let mut buf = VecDeque::new();
+        let (_tok, early) = publish_cmd("early", QoS::QoS1, Bytes::new());
+        buf.push_back(early);
+        let mut next_seq = 0;
+        let cfg = OfflineConfig {
+            max_buffered_msgs: 2,
+            ..OfflineConfig::default()
+        };
+        let mut session = take_unsent(entries, &mut buf, &persist, &mut next_seq, &cfg);
+
+        // In order, ahead of the one buffered before; all kept, past the
+        // limit.
+        let got: Vec<(String, QoS, Option<Accepted>)> = buf
+            .iter()
+            .map(|c| match c {
+                Command::Publish {
+                    topic,
+                    qos,
+                    accepted,
+                    ..
+                } => (topic.clone(), *qos, *accepted),
+                _ => panic!(),
+            })
+            .collect();
+        let acc = |order| {
+            Some(Accepted {
+                order,
+                stored: true,
+            })
+        };
+        assert_eq!(
+            got,
+            [
+                ("first".into(), QoS::QoS0, acc(2)),
+                ("second".into(), QoS::QoS2, acc(9)),
+                ("early".into(), QoS::QoS1, acc(10)),
+            ]
+        );
+        assert_eq!(next_seq, 11);
+
+        // The one sent is gone; the unusable one stays, as a session entry
+        // that cannot be used does.
+        assert_eq!(
+            sorted_keys(&store),
+            ["other", "q10", "q2", "q3", "q9", "r2", "s1"]
+        );
+        // The session's entries are left for the first connection.
+        session.sort_by(|a, b| a.key.cmp(&b.key));
+        let keys: Vec<&str> = session.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["other", "r2", "s1"]);
+    }
+
+    /// A publish deferred for want of room in the in-flight window is
+    /// stored as unsent; once sent, its `s{id}` entry carries the same
+    /// order, and the unsent entry goes.
+    #[test]
+    fn test_deferred_publish_is_stored_until_sent() {
+        let store = mem_store();
+        let mut h = session_with_buffered(BytesMut::new());
+        h.session.persist = Persist::Inline(store.clone());
+        h.session.limits.max_inflight = 1;
+        let s = &mut h.session;
+
+        let (_a, cmd) = publish_cmd("a", QoS::QoS1, Bytes::from_static(b"x"));
+        s.handle_command(cmd).unwrap();
+        let (_b, cmd) = publish_cmd("b", QoS::QoS2, Bytes::from_static(b"y"));
+        s.handle_command(cmd).unwrap();
+        let id_a = *s.state.inflight.keys().next().unwrap();
+        let sa = format!("s{id_a}");
+        assert_eq!(sorted_keys(&store), ["q1", sa.as_str()]);
+        assert_eq!(stored_order_of(&store, &sa), Some(0));
+
+        // PUBACK for a: b goes out, as `s{id}` with order 1, and `q1` goes.
+        s.handle_packet(Packet::PubAck(PubAck::new(id_a))).unwrap();
+        let id_b = *s.state.inflight.keys().next().unwrap();
+        let sb = format!("s{id_b}");
+        assert_eq!(sorted_keys(&store), [sb.as_str()]);
+        assert_eq!(stored_order_of(&store, &sb), Some(1));
+    }
+
+    /// A deferred publish that the session cannot keep loses its stored
+    /// copy with it; one that goes back to the buffer keeps it.
+    #[test]
+    fn test_requeue_keeps_or_forgets_stored_publishes() {
+        let store = mem_store();
+        let persist = Persist::Inline(store.clone());
+        let mut next_seq = 0;
+        let deferred = |next_seq: &mut u64| {
+            let mut d = VecDeque::new();
+            let mut toks = Vec::new();
+            for t in ["a", "b"] {
+                let (tok, mut cmd) = publish_cmd(t, QoS::QoS1, Bytes::new());
+                Stash {
+                    persist: Some(&persist),
+                    next_seq,
+                    qos0: true,
+                }
+                .keep(&mut cmd);
+                d.push_back(Deferred::Command(cmd));
+                toks.push(tok);
+            }
+            (d, toks)
+        };
+        let cfg = |max| OfflineConfig {
+            send_while_disconnected: true,
+            max_buffered_msgs: max,
+            ..OfflineConfig::default()
+        };
+
+        let (d, _toks) = deferred(&mut next_seq);
+        let mut buf = VecDeque::new();
+        requeue_deferred(&mut buf, d, &cfg(1), true, &persist);
+        assert_eq!(buf.len(), 1);
+        assert_eq!(sorted_keys(&store), ["q0"], "the one dropped is forgotten");
+
+        buf.clear();
+        persist::call(&store, |s| s.clear()).unwrap();
+        let (d, _toks) = deferred(&mut next_seq);
+        requeue_deferred(&mut buf, d, &cfg(10), false, &persist);
+        assert!(buf.is_empty());
+        assert!(sorted_keys(&store).is_empty(), "failed, so forgotten");
+    }
+
+    /// A publish restored from the store that the connection cannot carry
+    /// fails, and loses its stored copy; so does one the server refuses.
+    #[test]
+    fn test_restored_publish_with_properties_on_v3() {
+        let store = mem_store();
+        let mut h = session_with_buffered(BytesMut::new());
+        h.session.persist = Persist::Inline(store.clone());
+        h.session.ver = MqttVersion::V3_1_1;
+        persist::call(&store, |s| s.put("q3", vec![b"x"])).unwrap();
+        let mut props = Properties::new();
+        props.push(Property::UserProperty("k".into(), "v".into()));
+        let (mut tok, tx) = Token::new();
+        h.session
+            .handle_command(Command::Publish {
+                topic: "t".into(),
+                payload: Bytes::new(),
+                qos: QoS::QoS1,
+                retain: false,
+                props,
+                tx,
+                accepted: Some(Accepted {
+                    order: 3,
+                    stored: true,
+                }),
+            })
+            .unwrap();
+        assert!(matches!(tok.try_wait(), Some(Err(Error::WrongMqttVersion))));
+        assert!(sorted_keys(&store).is_empty());
+        assert!(h.session.out.is_empty());
+    }
+
+    /// An orphan that logs its outcome still frees its state, completed or
+    /// dropped.
+    #[test]
+    fn test_orphan_logged() {
+        Completer::<()>::orphan_logged("a".into()).complete(Ok(()));
+        Completer::<()>::orphan_logged("b".into()).complete(Err(Error::Timeout));
+        drop(Completer::<()>::orphan_logged("c".into()));
     }
 }

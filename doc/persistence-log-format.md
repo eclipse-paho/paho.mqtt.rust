@@ -185,6 +185,9 @@ The Paho MQTT Rust client writes:
 |---|---|
 | `s{id}` (e.g. `s17`) | An outbound QoS 1 or QoS 2 message with packet identifier `id`: the MQTT PUBLISH packet, or the PUBREL once the PUBREC has come, encoded for the connection's protocol version, followed by its place in the re-send order as an 8-byte big-endian integer |
 | `r{id}` | An inbound QoS 2 message awaiting its PUBREL: the MQTT PUBLISH packet, encoded for the connection's protocol version |
+| `q{n}` (e.g. `q4`) | A publish taken on but not yet sent: buffered while disconnected, or waiting for room in the in-flight window. A format byte (1), the QoS (0, 1 or 2), then the message as an MQTT v5 PUBLISH encoded at QoS 0, with no packet identifier, whatever the connection's protocol version. `n` is its place in the send order, in decimal with no leading zeros |
+
+When a `q{n}` message is sent, its `s{id}` entry is written first, with `n` as its order, and `q{n}` is removed after. A crash in between leaves both, and a restore drops any `q{n}` whose `n` an `s{id}` entry carries. This relies on the store applying a client's writes in the order they were made, which this format does.
 
 `paho_dump_store`, built with the `utils` feature, prints a log's records and decodes these entries.
 

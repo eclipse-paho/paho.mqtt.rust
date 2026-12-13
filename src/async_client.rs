@@ -956,6 +956,7 @@ impl AsyncClient {
             retain,
             props,
             tx: comp,
+            accepted: None,
         };
 
         if let Err(err) = self.inner.cmd_tx.send_blocking(cmd) {

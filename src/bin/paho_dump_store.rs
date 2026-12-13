@@ -34,12 +34,14 @@
 //! would see them, with the MQTT packet each holds. With `--all` it prints
 //! every record in the order written, and why reading stopped where it did.
 //! Packets are decoded as MQTT v5, or v3.1.1 with `--v3`; the log doesn't
-//! say which the client used.
+//! say which the client used. Publishes stored before they were sent
+//! (`q{n}` keys) are always v5, and are shown with the QoS they will be
+//! sent at.
 //!
 //! This reads the file format itself, rather than through the library, so
 //! that it can show what the library hides: removed and overwritten
 //! records, and a damaged tail. The format is described in the library's
-//! `src/persistence/log.rs`.
+//! `doc/persistence-log-format.md`.
 
 use paho_mqtt::paho_mqtt_codec::{MqttVersion, Packet, RawPacket};
 use std::{collections::BTreeMap, path::PathBuf, process::ExitCode};
@@ -123,9 +125,31 @@ fn scan(log: &[u8]) -> (Vec<Record>, usize, Stop) {
     (records, at, stop)
 }
 
-/// Describes an entry's data: the MQTT packet the client stored, and the
-/// re-send order it keeps after an outbound one.
-fn describe(data: &[u8], ver: MqttVersion) -> String {
+/// Describes the entry `key`: the MQTT packet the client stored, and the
+/// re-send order it keeps after an outbound one. A publish stored before
+/// it was sent (`q{n}`) has a format byte and its QoS ahead of a v5
+/// PUBLISH encoded at QoS 0.
+fn describe(key: &str, data: &[u8], ver: MqttVersion) -> String {
+    let unsent =
+        key.len() > 1 && key.starts_with('q') && key[1..].bytes().all(|b| b.is_ascii_digit());
+    if unsent {
+        return match data {
+            [1, qos @ 0..=2, rest @ ..] => {
+                format!(
+                    "unsent, QoS {qos}: {}",
+                    describe_packet(rest, MqttVersion::V5)
+                )
+            }
+            [1, ..] => "unsent, with an invalid QoS".into(),
+            [format, ..] => format!("unsent, in unknown format {format}"),
+            [] => "unsent, empty".into(),
+        };
+    }
+    describe_packet(data, ver)
+}
+
+/// Describes an MQTT packet, and what follows it.
+fn describe_packet(data: &[u8], ver: MqttVersion) -> String {
     let mut buf = bytes::BytesMut::from(data);
     let raw = match RawPacket::decode(&mut buf) {
         Ok(Some(raw)) => raw,
@@ -228,7 +252,7 @@ fn main() -> ExitCode {
         for r in &records {
             let data = &log[r.data.clone()];
             let what = match r.kind {
-                PUT => format!("{}: {}", r.key, describe(data, ver)),
+                PUT => format!("{}: {}", r.key, describe(&r.key, data, ver)),
                 REMOVE => r.key.clone(),
                 _ => format!("salt {}", hex(data)),
             };
@@ -280,7 +304,7 @@ fn main() -> ExitCode {
         println!(
             "  {key:<width$}  {:>8} bytes  {}",
             data.len(),
-            describe(data, ver)
+            describe(key, data, ver)
         );
     }
     ExitCode::SUCCESS
