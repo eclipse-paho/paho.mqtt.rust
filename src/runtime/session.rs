@@ -37,7 +37,7 @@
 //! blocked on a full socket no longer stops reads.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, IoSlice},
     pin::pin,
     sync::{
@@ -781,6 +781,7 @@ fn restore_entry(
             let id = check_id(pub_pkt.packet_id)?;
             state.next_id = state.next_id.max(id);
             state.pending_pub2_in.insert(id, Message::from(pub_pkt));
+            state.restored_pub2_in.insert(id);
             Ok((Restore::Inbound, None))
         }
         (b's', pkt) => Err(format!(
@@ -955,6 +956,18 @@ struct SessionState {
     /// Inbound QoS 2 messages that have been PUBREC'd, held until PUBREL
     /// says to deliver them.
     pending_pub2_in: HashMap<u16, Message>,
+    /// The identifiers in `pending_pub2_in` that were read from the
+    /// persistence store, and have not been seen on a connection since.
+    ///
+    /// A store can bring back an entry whose message was already delivered
+    /// and completed, when its removal never reached the disk: a power
+    /// loss, or a store that writes removals late. No PUBREL will come for
+    /// such an entry, so it must not count against our Receive Maximum,
+    /// where it would take a slot until the server reused the identifier
+    /// and make a server that fills its window look like it broke the
+    /// limit. An entry that is still pending is not lost by this: its
+    /// PUBREL delivers it as before.
+    restored_pub2_in: HashSet<u16>,
     /// SUBSCRIBEs awaiting SUBACK, by packet ID.
     pending_sub: HashMap<u16, PendingAck<SubscribeResponse>>,
     /// UNSUBSCRIBEs awaiting UNSUBACK, by packet ID.
@@ -2128,6 +2141,7 @@ impl<B: Backend> Session<B> {
             self.persist_remove(b'r', id);
         }
         self.state.pending_pub2_in.clear();
+        self.state.restored_pub2_in.clear();
     }
 
     /// Brings a freshly connected session up and runs it to completion:
@@ -2943,6 +2957,9 @@ impl<B: Backend> Session<B> {
                         };
                         let msg = Message::from(pub_pkt);
                         self.state.pending_pub2_in.insert(id, msg);
+                        // Seen on this connection: a message the server
+                        // holds, whatever the store said, so it counts.
+                        self.state.restored_pub2_in.remove(&id);
                         let rec = PubAck::new(id);
                         self.queue_reply(&Packet::PubRec(rec))?;
                     }
@@ -2951,6 +2968,7 @@ impl<B: Backend> Session<B> {
 
             // ---- QoS 2 inbound: PUBREL → send PUBCOMP, deliver message ----
             Packet::PubRel(rel) => {
+                self.state.restored_pub2_in.remove(&rel.packet_id);
                 match self.state.pending_pub2_in.remove(&rel.packet_id) {
                     Some(msg) => {
                         self.persist_remove(b'r', rel.packet_id);
@@ -3049,21 +3067,28 @@ impl<B: Backend> Session<B> {
 
     /// How many inbound QoS 1/2 messages have not had their PUBACK or
     /// PUBCOMP: those held for delivery, the one whose acknowledgement
-    /// waits on a full stream, and the QoS 2 ones awaiting their PUBREL.
+    /// waits on a full stream, and the QoS 2 ones awaiting their PUBREL,
+    /// except those only the store says are; see
+    /// [`SessionState::restored_pub2_in`].
     fn inbound_unacked(&self) -> usize {
         self.held.len() - self.held_qos0.0
             + usize::from(self.pending_ack.is_some())
             + self.state.pending_pub2_in.len()
+            - self.state.restored_pub2_in.len()
     }
 
     /// A server may have no more than our Receive Maximum of QoS 1/2
     /// PUBLISHes unacknowledged; one more is a DISCONNECT 0x93 (§3.3.4).
     /// A QoS 2 message sent again under an identifier already awaiting its
-    /// PUBREL is the same message, and adds nothing.
+    /// PUBREL is the same message, and adds nothing, unless only the store
+    /// said it was awaiting one: that entry isn't counted until now.
     fn check_receive_max(&self, p: &paho_mqtt_codec::Publish) -> Result<()> {
         let new = match (p.qos, p.packet_id) {
             (QoS::QoS0, _) => false,
-            (QoS::QoS2, Some(id)) => !self.state.pending_pub2_in.contains_key(&id),
+            (QoS::QoS2, Some(id)) => {
+                !self.state.pending_pub2_in.contains_key(&id)
+                    || self.state.restored_pub2_in.contains(&id)
+            }
             _ => true,
         };
         if new && self.inbound_unacked() >= usize::from(self.limits.receive_max) {
@@ -5705,6 +5730,56 @@ mod tests {
         // A PUBREL releases one, and makes room.
         s.handle_packet(Packet::PubRel(PubAck::new(1))).unwrap();
         s.handle_packet(inbound(QoS::QoS1, Some(3))).unwrap();
+    }
+
+    /// An inbound QoS 2 entry read back from the store doesn't count against
+    /// our Receive Maximum: it may be one whose removal was lost, and then
+    /// no PUBREL will come for it. It counts from when the server sends a
+    /// PUBLISH under its identifier, and it still delivers on its PUBREL.
+    #[test]
+    fn test_restored_inbound_not_counted() {
+        let entries = |ids: &[u16]| -> Vec<StoredEntry> {
+            ids.iter()
+                .map(|&id| {
+                    let key = format!("r{id}");
+                    stored(
+                        &key,
+                        wire_publish("t", QoS::QoS2, Some(id), &Bytes::from_static(b"old")),
+                        None,
+                    )
+                })
+                .collect()
+        };
+        let mut h = session_with_buffered(BytesMut::new());
+        h.session.limits.receive_max = 2;
+        let restored = load_persisted(&mut h.session.state, entries(&[7, 8]), MqttVersion::V5);
+        assert_eq!(restored.inbound, 2);
+        let s = &mut h.session;
+        assert_eq!(s.inbound_unacked(), 0);
+
+        // The server's full window, as well as the two from the store.
+        s.handle_packet(inbound(QoS::QoS2, Some(1))).unwrap();
+        s.handle_packet(inbound(QoS::QoS2, Some(2))).unwrap();
+        let res = s.handle_packet(inbound(QoS::QoS1, Some(3)));
+        let rc = res.as_ref().err().and_then(disconnect_reason);
+        assert_eq!(rc, Some(ReasonCode::ReceiveMaximumExceeded), "{res:?}");
+
+        // A PUBLISH reusing a restored identifier is a new message, and
+        // past the limit like any other.
+        let res = s.handle_packet(inbound(QoS::QoS2, Some(7)));
+        let rc = res.as_ref().err().and_then(disconnect_reason);
+        assert_eq!(rc, Some(ReasonCode::ReceiveMaximumExceeded), "{res:?}");
+
+        // Room made, it is taken and counted.
+        s.handle_packet(Packet::PubRel(PubAck::new(1))).unwrap();
+        s.handle_packet(inbound(QoS::QoS2, Some(7))).unwrap();
+        assert_eq!(s.inbound_unacked(), 2);
+        assert!(!s.state.restored_pub2_in.contains(&7));
+
+        // A restored entry still pending is delivered on its PUBREL.
+        s.handle_packet(Packet::PubRel(PubAck::new(8))).unwrap();
+        assert!(!s.state.pending_pub2_in.contains_key(&8));
+        assert!(s.state.restored_pub2_in.is_empty());
     }
 
     /// With Request Problem Information 0, a Reason String or User Property
