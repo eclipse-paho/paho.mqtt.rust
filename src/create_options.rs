@@ -180,7 +180,7 @@ pub enum RuntimeMode {
 
 /// The options for creating an MQTT client.
 /// This can be constructed using a
-/// [CreateOptionsBuilder](struct.CreateOptionsBuilder.html).
+/// [`CreateOptionsBuilder`].
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 #[derive(Debug)]
