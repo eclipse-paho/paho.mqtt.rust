@@ -639,10 +639,9 @@ impl AsyncClient {
             return Err(Error::MissingTlsOptions);
         }
 
-        // A proxy URI is otherwise read only when a WebSocket connection is
-        // opened, so a bad one would fail every attempt — auto-reconnect's
-        // included — rather than this call.
-        #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
+        // A proxy URI is otherwise read only when a connection is opened, so
+        // a bad one would fail every attempt — auto-reconnect's included —
+        // rather than this call.
         for uri in [&opts.http_proxy, &opts.https_proxy] {
             if !uri.is_empty() {
                 crate::runtime::proxy::Proxy::parse(uri)?;
@@ -681,12 +680,8 @@ impl AsyncClient {
             tls: opts.tls,
             #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
             http_headers: opts.http_headers,
-            #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
             http_proxy: opts.http_proxy,
-            #[cfg(any(
-                all(feature = "websocket", any(feature = "tls", feature = "openssl")),
-                all(feature = "smol-websocket", feature = "smol-tls")
-            ))]
+            #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
             https_proxy: opts.https_proxy,
             auto_reconnect: opts.auto_reconnect,
             min_retry_interval: opts.min_retry_interval,

@@ -19,12 +19,12 @@
  *******************************************************************************/
 //! HTTP `CONNECT` tunnelling, for reaching a broker through a proxy.
 //!
-//! A WebSocket connection to a broker is often the only one a corporate
-//! network will carry, and it usually has to go through an HTTP proxy. The
-//! client opens a TCP connection to the proxy, asks it with `CONNECT` for a
-//! tunnel to the broker, and from then on the socket behaves as if it were
-//! connected to the broker directly — TLS and the WebSocket upgrade included,
-//! both of which happen inside the tunnel.
+//! A network may let traffic out only through an HTTP proxy. The client
+//! opens a TCP connection to the proxy, asks it with `CONNECT` for a tunnel
+//! to the broker, and from then on the socket behaves as if it were
+//! connected to the broker directly: MQTT, a TLS handshake and a WebSocket
+//! upgrade all happen inside the tunnel. `tcp://` and `ws://` use the
+//! `http_proxy`, `ssl://` and `wss://` the `https_proxy`, as in v1.x.
 //!
 //! This module is the protocol half: parsing the proxy URI, building the
 //! request, reading the reply. The socket work belongs to whichever backend

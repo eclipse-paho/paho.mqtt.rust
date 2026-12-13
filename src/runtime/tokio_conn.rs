@@ -54,11 +54,10 @@ pub(crate) struct TcpConnection {
 }
 
 impl TcpConnection {
-    /// Opens a TCP connection to `host` on `port`.
-    pub(crate) async fn connect(host: &str, port: u16) -> io::Result<Self> {
-        let stream = TcpStream::connect((host, port)).await?;
-        stream.set_nodelay(true)?;
-        Ok(Self { stream })
+    /// Wraps a connected stream: to the broker, or a tunnel to it through a
+    /// proxy.
+    pub(crate) fn new(stream: TcpStream) -> Self {
+        Self { stream }
     }
 }
 

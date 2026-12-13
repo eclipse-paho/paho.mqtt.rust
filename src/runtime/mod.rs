@@ -57,7 +57,6 @@ pub(crate) mod session;
 #[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
 pub(crate) mod tls_config;
 
-#[cfg(any(feature = "websocket", feature = "smol-websocket"))]
 pub(crate) mod proxy;
 
 #[cfg(any(feature = "websocket", feature = "smol-websocket"))]

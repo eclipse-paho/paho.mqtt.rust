@@ -35,7 +35,6 @@ use std::{
 
 use bytes::BytesMut;
 use futures::future::FusedFuture;
-#[cfg(any(feature = "tls", feature = "openssl", feature = "websocket"))]
 use tokio::net::TcpStream;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
@@ -279,9 +278,8 @@ impl Sleep for TokioSleep {
 /// Opens a TCP connection to `host:port`, tunnelling through `proxy_uri` if
 /// one is configured.
 ///
-/// See [`super::proxy`]; the tunnel is transparent once established, so a
-/// TLS handshake or WebSocket upgrade runs over it unchanged.
-#[cfg(feature = "websocket")]
+/// See [`super::proxy`]; the tunnel is transparent once established, so
+/// MQTT, a TLS handshake or a WebSocket upgrade runs over it unchanged.
 async fn tcp_maybe_proxied(proxy_uri: &str, host: &str, port: u16) -> Result<TcpStream> {
     use super::proxy;
 
@@ -345,12 +343,11 @@ impl Backend for TokioBackend {
     type Writer = WriteHalf<Box<dyn Connection>>;
     type Sleep = TokioSleep;
 
-    async fn open(
-        addr: &ServerAddr,
-        #[allow(unused_variables)] p: &ConnectParams, // only TLS/WS arms use it
-    ) -> Result<(Self::Reader, Self::Writer)> {
+    async fn open(addr: &ServerAddr, p: &ConnectParams) -> Result<(Self::Reader, Self::Writer)> {
         let conn: Box<dyn Connection> = match addr {
-            ServerAddr::Tcp { host, port } => Box::new(TcpConnection::connect(host, *port).await?),
+            ServerAddr::Tcp { host, port } => Box::new(TcpConnection::new(
+                tcp_maybe_proxied(&p.http_proxy, host, *port).await?,
+            )),
             #[cfg(feature = "tls")]
             ServerAddr::Tls { host, port } => {
                 let tls = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
@@ -359,8 +356,7 @@ impl Backend for TokioBackend {
                 let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
                     .map_err(|_| invalid_server_name(host))?
                     .to_owned();
-                let tcp = TcpStream::connect((host.as_str(), *port)).await?;
-                tcp.set_nodelay(true)?;
+                let tcp = tcp_maybe_proxied(&p.https_proxy, host.as_str(), *port).await?;
                 let tls = connector
                     .connect(server_name, tcp)
                     .await
@@ -372,8 +368,7 @@ impl Backend for TokioBackend {
                 let tls_opts = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
                 let connector = make_openssl_config(tls_opts)?;
                 let ssl = openssl_ssl_for(&connector, tls_opts, host.as_str())?;
-                let tcp = TcpStream::connect((host.as_str(), *port)).await?;
-                tcp.set_nodelay(true)?;
+                let tcp = tcp_maybe_proxied(&p.https_proxy, host.as_str(), *port).await?;
                 let mut stream = tokio_openssl::SslStream::new(ssl, tcp).map_err(config_err)?;
                 Pin::new(&mut stream)
                     .connect()

@@ -2627,6 +2627,146 @@ mod tls_verify {
 // HTTP proxy tunnelling (ws://)
 /////////////////////////////////////////////////////////////////////////////
 
+/// The `host:port` a scripted broker listens on, without its scheme.
+#[cfg(test)]
+fn authority(uri: &str) -> String {
+    uri.split_once("://").map_or(uri, |(_, a)| a).to_string()
+}
+
+/// A `tcp://` connection goes through the `http_proxy`, as in v1.x: the
+/// client asks for a tunnel to the broker with `CONNECT`, then speaks MQTT
+/// inside it.
+#[test]
+fn test_tcp_through_http_proxy() {
+    use mqtt::paho_mqtt_codec::Packet;
+
+    let broker = common::spawn_broker(acking_handler);
+    let target = authority(&broker.uri);
+    let proxy = common::spawn_proxy("200 Connection established", Some(target.clone()));
+
+    let opts = mqtt::ConnectOptionsBuilder::new()
+        .http_proxy(proxy.uri.clone())
+        .connect_timeout(Duration::from_secs(5))
+        .finalize();
+    let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+    cli.connect(opts)
+        .wait_for(Duration::from_secs(10))
+        .expect("connect through the proxy failed");
+    cli.publish(mqtt::Message::new(
+        topic!("proxy/tcp"),
+        "through",
+        mqtt::QOS_1,
+    ))
+    .wait_for(TIMEOUT)
+    .expect("publish through the proxy failed");
+    assert!(
+        broker
+            .received()
+            .iter()
+            .any(|p| matches!(p, Packet::Publish(_)))
+    );
+
+    let reqs = proxy.requests();
+    assert_eq!(reqs.len(), 1, "expected one CONNECT, got {reqs:?}");
+    assert!(
+        reqs[0].starts_with(&format!("CONNECT {target} ")),
+        "unexpected request: {}",
+        reqs[0]
+    );
+
+    cli.disconnect(None).wait().ok();
+    broker.join();
+}
+
+/// A proxy that refuses a `tcp://` tunnel fails the connect with its reason.
+#[test]
+fn test_tcp_proxy_refusal_is_reported() {
+    let proxy = common::spawn_proxy("403 Forbidden", None);
+    let opts = mqtt::ConnectOptionsBuilder::new()
+        .http_proxy(proxy.uri.clone())
+        .connect_timeout(Duration::from_secs(5))
+        .finalize();
+    let cli = mqtt::AsyncClient::new("tcp://127.0.0.1:1").unwrap();
+    let res = cli.connect(opts).wait_for(Duration::from_secs(10));
+    assert!(
+        matches!(
+            &res,
+            Err(mqtt::Error::Proxy(mqtt::ProxyError::Refused {
+                status: 403,
+                ..
+            }))
+        ),
+        "{res:?}"
+    );
+    assert_eq!(proxy.requests().len(), 1);
+}
+
+/// Each proxy serves its own kind of connection: a `tcp://` connection
+/// ignores the `https_proxy` and goes direct.
+#[test]
+fn test_tcp_ignores_the_https_proxy() {
+    let broker = common::spawn_broker(acking_handler);
+    let proxy = common::spawn_proxy("403 Forbidden", None);
+    let opts = mqtt::ConnectOptionsBuilder::new()
+        .https_proxy(proxy.uri.clone())
+        .connect_timeout(Duration::from_secs(5))
+        .finalize();
+    let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+    cli.connect(opts)
+        .wait_for(Duration::from_secs(10))
+        .expect("a tcp:// connect does not use the https_proxy");
+    assert!(proxy.requests().is_empty());
+    cli.disconnect(None).wait().ok();
+    broker.join();
+}
+
+/// An `ssl://` connection goes through the `https_proxy`, and the TLS
+/// handshake runs inside the tunnel, end to end with the broker. The
+/// `http_proxy`, set to one that would refuse, is not used.
+#[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
+#[test]
+fn test_tls_through_https_proxy() {
+    let certs = common::TestCerts::new("broker.invalid");
+    let broker = common::spawn_tls_broker(&certs, acking_handler);
+    let target = authority(&broker.uri);
+    let proxy = common::spawn_proxy("200 Connection established", Some(target.clone()));
+    let wrong = common::spawn_proxy("403 Forbidden", None);
+
+    let tls = mqtt::TlsOptionsBuilder::new()
+        .trust_store(certs.ca_path())
+        .verify(false) // the certificate names broker.invalid, we dial 127.0.0.1
+        .finalize();
+    let opts = mqtt::ConnectOptionsBuilder::new()
+        .tls_options(tls)
+        .https_proxy(proxy.uri.clone())
+        .http_proxy(wrong.uri.clone())
+        .connect_timeout(Duration::from_secs(5))
+        .finalize();
+    let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+    cli.connect(opts)
+        .wait_for(Duration::from_secs(10))
+        .expect("tls connect through the proxy failed");
+    cli.publish(mqtt::Message::new(
+        topic!("proxy/tls"),
+        "through",
+        mqtt::QOS_1,
+    ))
+    .wait_for(TIMEOUT)
+    .expect("publish through the proxy failed");
+
+    let reqs = proxy.requests();
+    assert_eq!(reqs.len(), 1, "expected one CONNECT, got {reqs:?}");
+    assert!(
+        reqs[0].starts_with(&format!("CONNECT {target} ")),
+        "{}",
+        reqs[0]
+    );
+    assert!(wrong.requests().is_empty());
+
+    cli.disconnect(None).wait().ok();
+    broker.join();
+}
+
 /// A `ws://` connection can be made through an HTTP proxy, which the client
 /// reaches with a `CONNECT` request before speaking MQTT.
 #[cfg(any(feature = "websocket", feature = "smol-websocket"))]

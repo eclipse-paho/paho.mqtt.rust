@@ -420,6 +420,11 @@ impl Fnv1a {
 /// keeps the stores of different clients apart. A client that connects to
 /// several servers keeps one store for all of them; see
 /// [`ClientPersistence::open`].
+///
+/// An entry is written to a temporary file, `<key>.tmp`, and renamed into
+/// place, so a crash while one is being written or replaced leaves the
+/// previous value, never a partial one. Keys may not end in `.tmp`, and a
+/// temporary file left by a crash is removed when the store is opened.
 pub struct FilePersistence {
     /// Root directory supplied at construction time.
     base_dir: PathBuf,
@@ -449,7 +454,8 @@ impl FilePersistence {
     /// is written and left in the kernel's page cache, so it survives the
     /// process dying but not the machine losing power. Turning it on makes
     /// a stored message durable in the stronger sense, at the cost of
-    /// waiting for the disk — set it through
+    /// waiting for the disk. Each entry is flushed, and then the store's
+    /// directory, so that the entry's name is on the disk too. Set it through
     /// [`CreateOptionsBuilder::persistence_sync`](crate::CreateOptionsBuilder::persistence_sync)
     /// rather than here, unless you are building the store yourself.
     pub fn with_sync(mut self, sync: bool) -> Self {
@@ -461,25 +467,93 @@ impl FilePersistence {
         self.dir.join(key)
     }
 
-    /// Writes one entry, returning the file so that a batch can flush them
-    /// together afterwards.
-    fn write_file<'a>(
-        &self,
-        key: &str,
-        parts: impl Iterator<Item = &'a [u8]>,
-    ) -> Result<std::fs::File> {
-        let mut f = std::fs::File::create(self.key_path(key))?;
-        for buf in parts {
-            f.write_all(buf)?;
+    fn tmp_path(&self, key: &str) -> PathBuf {
+        self.dir.join(format!("{key}{TMP_SUFFIX}"))
+    }
+
+    /// Writes one entry to its temporary file, flushed to the disk when
+    /// [`sync`](Self::with_sync) is on. It is not visible under its key
+    /// until [`commit`](Self::commit) renames it.
+    fn write_tmp<'a>(&self, key: &str, parts: impl Iterator<Item = &'a [u8]>) -> Result<()> {
+        if key.ends_with(TMP_SUFFIX) {
+            return Err(Error::Persistence(format!(
+                "key {key:?} ends in {TMP_SUFFIX:?}, which this store keeps for itself"
+            )));
         }
-        Ok(f)
+        let path = self.tmp_path(key);
+        let res = (|| {
+            let mut f = std::fs::File::create(&path)?;
+            for buf in parts {
+                f.write_all(buf)?;
+            }
+            if self.sync {
+                f.sync_all()?;
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+        res
+    }
+
+    /// Renames each key's temporary file over its entry, then, with
+    /// [`sync`](Self::with_sync) on, flushes the directory so that the
+    /// renames survive a power loss too. A rename replaces the old entry
+    /// in one step, so a crash leaves either the old value or the new one.
+    fn commit<'a>(&self, keys: impl Iterator<Item = &'a str>) -> Result<()> {
+        for key in keys {
+            std::fs::rename(self.tmp_path(key), self.key_path(key))?;
+        }
+        if self.sync {
+            sync_dir(&self.dir)?;
+        }
+        Ok(())
     }
 }
 
+/// The suffix of an entry's temporary file; see [`FilePersistence`].
+const TMP_SUFFIX: &str = ".tmp";
+
+/// Flushes a directory, so that the names of the files just created in it,
+/// or renamed into it, survive a power loss. POSIX promises this only for a
+/// directory that is itself flushed. Windows has no way to open a
+/// directory as a file for this, and does not need one, so it does
+/// nothing there.
+fn sync_dir(dir: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 impl ClientPersistence for FilePersistence {
+    /// Creates the store's directory if need be — with
+    /// [`sync`](Self::with_sync) on, flushing the parent of each directory
+    /// it creates — and removes any temporary file a crash left behind.
     fn open(&mut self, client_id: &str, server_uri: &str) -> Result<()> {
         self.dir = self.base_dir.join(store_dir_name(client_id, server_uri));
+        let created: Vec<PathBuf> = self
+            .dir
+            .ancestors()
+            .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+            .map(PathBuf::from)
+            .collect();
         std::fs::create_dir_all(&self.dir)?;
+        if self.sync {
+            for dir in created.iter().rev() {
+                if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    sync_dir(parent)?;
+                }
+            }
+        }
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().ends_with(TMP_SUFFIX) {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
         Ok(())
     }
 
@@ -488,30 +562,25 @@ impl ClientPersistence for FilePersistence {
     }
 
     fn put(&mut self, key: &str, buffers: Vec<&[u8]>) -> Result<()> {
-        let f = self.write_file(key, buffers.into_iter())?;
-        if self.sync {
-            f.sync_all()?;
-        }
-        Ok(())
+        self.write_tmp(key, buffers.into_iter())?;
+        self.commit(std::iter::once(key))
     }
 
-    /// Writes every entry, then — with
+    /// Writes every entry, then renames them all into place, then — with
     /// [`persistence_sync`](crate::CreateOptionsBuilder::persistence_sync)
-    /// on — flushes them all to the disk. Doing the writes first lets the
-    /// kernel start them together, so a batch costs one wait rather than
-    /// one per message.
+    /// on — flushes the directory once for the whole batch. If a write
+    /// fails, none of the batch is renamed, and the entries it would have
+    /// replaced keep their old values.
     fn put_many(&mut self, items: Vec<(String, Vec<Bytes>)>) -> Result<()> {
-        let mut files = Vec::with_capacity(if self.sync { items.len() } else { 0 });
-        for (key, parts) in items {
-            let f = self.write_file(&key, parts.iter().map(|b| &b[..]))?;
-            if self.sync {
-                files.push(f);
+        for (n, (key, parts)) in items.iter().enumerate() {
+            if let Err(e) = self.write_tmp(key, parts.iter().map(|b| &b[..])) {
+                for (key, _) in &items[..n] {
+                    let _ = std::fs::remove_file(self.tmp_path(key));
+                }
+                return Err(e);
             }
         }
-        for f in files {
-            f.sync_all()?;
-        }
-        Ok(())
+        self.commit(items.iter().map(|(key, _)| key.as_str()))
     }
 
     fn get(&mut self, key: &str) -> Result<Vec<u8>> {
@@ -531,7 +600,9 @@ impl ClientPersistence for FilePersistence {
         let mut keys = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
-            if let Some(name) = entry.file_name().to_str() {
+            if let Some(name) = entry.file_name().to_str()
+                && !name.ends_with(TMP_SUFFIX)
+            {
                 keys.push(name.to_string());
             }
         }
@@ -637,6 +708,88 @@ mod tests {
         let mut p2 = FilePersistence::new(tmp.path());
         p2.open("cli", "tcp://localhost:1883").expect("reopen");
         assert_eq!(p2.get("persist_me").expect("get"), b"data");
+    }
+
+    /// A replacement that fails part way leaves the old value, as a crash
+    /// in the middle of one would: the new value is written to a temporary
+    /// file and renamed over the entry only once it is complete. Here the
+    /// temporary file's name is taken by a directory, so it cannot be
+    /// created.
+    #[test]
+    fn test_failed_replacement_keeps_old_value() {
+        let (mut p, _tmp) = open_temp();
+        p.put("s1", vec![b"PUBLISH"]).expect("put");
+        std::fs::create_dir(p.tmp_path("s1")).expect("mkdir");
+        assert!(p.put("s1", vec![b"PUBREL"]).is_err());
+        assert_eq!(p.get("s1").expect("get"), b"PUBLISH");
+        assert_eq!(p.keys().expect("keys"), ["s1"]);
+    }
+
+    /// A batch that fails part way renames none of its entries, and leaves
+    /// no temporary files behind.
+    #[test]
+    fn test_failed_batch_changes_nothing() {
+        let (mut p, _tmp) = open_temp();
+        p.put("s1", vec![b"old"]).expect("put");
+        std::fs::create_dir(p.tmp_path("s2")).expect("mkdir");
+        let batch = vec![
+            ("s1".to_string(), vec![Bytes::from_static(b"new")]),
+            ("s2".to_string(), vec![Bytes::from_static(b"new")]),
+        ];
+        assert!(p.put_many(batch).is_err());
+        assert_eq!(p.get("s1").expect("get"), b"old");
+        assert!(!p.tmp_path("s1").exists());
+        assert!(!p.contains_key("s2"));
+    }
+
+    /// A temporary file left by a crash is not an entry, and the next open
+    /// removes it.
+    #[test]
+    fn test_leftover_tmp_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut p = FilePersistence::new(tmp.path());
+        p.open("cli", "tcp://localhost:1883").expect("open");
+        p.put("s1", vec![b"whole"]).expect("put");
+        std::fs::write(p.tmp_path("s1"), b"wh").expect("write");
+        assert_eq!(p.keys().expect("keys"), ["s1"]);
+
+        let mut p2 = FilePersistence::new(tmp.path());
+        p2.open("cli", "tcp://localhost:1883").expect("reopen");
+        assert!(!p2.tmp_path("s1").exists());
+        assert_eq!(p2.get("s1").expect("get"), b"whole");
+    }
+
+    /// A key ending in the temporary suffix would be mistaken for a
+    /// leftover file, so it is refused.
+    #[test]
+    fn test_tmp_suffix_is_reserved() {
+        let (mut p, _tmp) = open_temp();
+        assert!(matches!(
+            p.put("s1.tmp", vec![b"v"]),
+            Err(Error::Persistence(_))
+        ));
+        assert!(p.keys().expect("keys").is_empty());
+    }
+
+    /// With sync on, the store works the same, including when `open` has
+    /// to create several levels of directory and flush each one's parent.
+    #[test]
+    fn test_sync_round_trip() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().join("a").join("b");
+        let mut p = FilePersistence::new(&base).with_sync(true);
+        p.open("cli", "tcp://localhost:1883").expect("open");
+        p.put("s1", vec![b"one"]).expect("put");
+        p.put("s1", vec![b"two"]).expect("replace");
+        p.put_many(vec![
+            ("s2".to_string(), vec![Bytes::from_static(b"x")]),
+            ("r3".to_string(), vec![Bytes::from_static(b"y")]),
+        ])
+        .expect("put_many");
+        assert_eq!(p.get("s1").expect("get"), b"two");
+        let keys: HashSet<String> = p.keys().expect("keys").into_iter().collect();
+        assert_eq!(keys.len(), 3);
+        sync_dir(&base).expect("sync a directory");
     }
 
     /// The hash is FNV-1a, checked against its published test vectors, so

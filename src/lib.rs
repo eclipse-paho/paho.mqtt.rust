@@ -86,8 +86,9 @@
 //! | `wss://` | WebSocket over TLS | the two above together |
 //! | `unix://` | Unix-domain socket (\*nix) | — |
 //!
-//! TLS is configured with [`TlsOptions`]; `ws://` and `wss://` can be
-//! tunnelled through an HTTP proxy set on [`ConnectOptions`].
+//! TLS is configured with [`TlsOptions`]. Every scheme but `unix://` can be
+//! tunnelled through an HTTP proxy set on [`ConnectOptions`]: `http_proxy`
+//! for `tcp://` and `ws://`, `https_proxy` for `ssl://` and `wss://`.
 //!
 //! # Runtimes
 //!

@@ -96,9 +96,9 @@ pub struct ConnectOptions {
     pub auth_handler: Option<AuthHandler>,
     /// HTTP headers for websocket connections
     pub http_headers: HashMap<String, String>,
-    /// The HTTP proxy (insecure), if any
+    /// The HTTP proxy for `tcp://` and `ws://` connections, if any
     pub http_proxy: String,
-    /// The HTTPS proxy (secure), if any
+    /// The HTTP proxy for `ssl://` and `wss://` connections, if any
     pub https_proxy: String,
 }
 
@@ -787,17 +787,26 @@ impl ConnectOptionsBuilder {
         self.http_headers(hdrs)
     }
 
-    /// Sets an HTTP proxy for websockets.
+    /// Sets the HTTP proxy for unencrypted connections: `tcp://` (and
+    /// `mqtt://`) and `ws://`, as in v1.x.
+    ///
+    /// The client asks the proxy with an HTTP `CONNECT` for a tunnel to the
+    /// broker, and speaks MQTT, or upgrades to a WebSocket, inside it.
+    /// Encrypted connections use [`https_proxy`](Self::https_proxy)
+    /// instead, and a `unix://` connection none. Environment variables such
+    /// as `http_proxy` are not read.
     ///
     /// # Arguments
     ///
     /// `proxy` The HTTP proxy, as `http://user:password@host:port`, the
-    /// credentials and port optional. Characters the user name or password
-    /// cannot hold in a URI, such as `@` or `:`, are percent-encoded
-    /// (`%40`, `%3A`), and are decoded before they are sent to the proxy.
+    /// credentials and port optional; the port is 8080 if not given.
+    /// Characters the user name or password cannot hold in a URI, such as
+    /// `@` or `:`, are percent-encoded (`%40`, `%3A`), and are decoded
+    /// before they are sent to the proxy.
     ///
     /// `connect()` fails with [`Error::InvalidArgument`]
-    /// if this cannot be parsed as a proxy URI.
+    /// if this cannot be parsed as a proxy URI, and with [`Error::Proxy`]
+    /// if the proxy refuses the tunnel.
     ///
     pub fn http_proxy<S>(&mut self, proxy: S) -> &mut Self
     where
@@ -807,14 +816,23 @@ impl ConnectOptionsBuilder {
         self
     }
 
-    /// Sets a secure HTTPS proxy for websockets.
+    /// Sets the HTTP proxy for encrypted connections: `ssl://` (and
+    /// `mqtts://`, `tls://`) and `wss://`, as in v1.x.
+    ///
+    /// The tunnel is opened as for [`http_proxy`](Self::http_proxy), and
+    /// the TLS handshake runs inside it, end to end with the broker: the
+    /// proxy sees only encrypted bytes, and the broker's certificate is
+    /// verified as on a direct connection. The proxy itself is reached over
+    /// plain HTTP, as the URI's `http://` says.
     ///
     /// # Arguments
     ///
-    /// `proxy` The HTTPS proxy
+    /// `proxy` The proxy, in the same form as for
+    /// [`http_proxy`](Self::http_proxy).
     ///
     /// `connect()` fails with [`Error::InvalidArgument`]
-    /// if this cannot be parsed as a proxy URI.
+    /// if this cannot be parsed as a proxy URI, and with [`Error::Proxy`]
+    /// if the proxy refuses the tunnel.
     ///
     pub fn https_proxy<S>(&mut self, proxy: S) -> &mut Self
     where
