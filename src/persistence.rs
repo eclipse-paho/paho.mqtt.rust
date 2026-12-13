@@ -192,9 +192,12 @@ impl From<Option<PersistenceType>> for PersistenceType {
 pub trait ClientPersistence: Send {
     /// Open and initialize the persistent store.
     ///
-    /// Called at the start of every connection attempt, always with the
-    /// same arguments for a given client, so it must be safe to call again
-    /// on a store that is already open.
+    /// Called once, by the client's first connect attempt, before anything
+    /// goes to the server; the store then stays open until the client is
+    /// dropped. If that attempt fails before the store has been read, the
+    /// next one calls this again, always with the same arguments for a
+    /// given client, so it must be safe to call again on a store that is
+    /// already open.
     ///
     /// * `client_id` The unique client identifier.
     /// * `server_uri` The server URI the client was created with
@@ -205,7 +208,9 @@ pub trait ClientPersistence: Send {
     ///   store must be the same for all of them.
     fn open(&mut self, client_id: &str, server_uri: &str) -> Result<()>;
 
-    /// Close the persistence store.
+    /// Close the persistence store. Called when the client stops, after
+    /// everything it wrote; what is still stored then is there for the next
+    /// run of the program.
     fn close(&mut self) -> Result<()>;
 
     /// Put data into the persistence store.

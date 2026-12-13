@@ -284,10 +284,9 @@ pub struct CreateOptions {
     /// nothing else touches the store, so the next session's work simply
     /// queues behind it.
     ///
-    /// The same limit applies to each call a connection attempt makes on
-    /// the store — opening it, reading it back, clearing it for a clean
-    /// start — which run on the store's thread behind whatever is queued
-    /// there. A store that does not answer fails the attempt with
+    /// The same limit applies to the calls the first connection attempt
+    /// makes on the store — opening it, and reading it back or clearing it
+    /// — which run on the store's thread behind whatever is queued there. A store that does not answer fails the attempt with
     /// [`Error::Persistence`](crate::Error), and a `disconnect()` made
     /// meanwhile is answered at once, rather than either waiting for as
     /// long as the store stays stuck.

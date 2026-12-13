@@ -1,4 +1,4 @@
-# Paho MQTT persistence log: file format
+# Paho MQTT Persistence Log: File Format
 
 **Format version 1.**
 
@@ -16,11 +16,11 @@ A store is a directory holding up to three files:
 |---|---|
 | `store.log` | The log. |
 | `store.lock` | Locked by the process using the store; see [Locking](#locking). Its contents are unused. |
-| `store.log.new` | A replacement log being written; see [Replacing the log](#replacing-the-log). |
+| `store.log.new` | A replacement log being written; see [Replacing the Log](#replacing-the-log). |
 
 How the directory is named and where it is placed is up to the client library, not part of this format. Other files in the directory are not part of the log.
 
-## Byte order and types
+## Byte Order and Types
 
 All integers are unsigned and little-endian. `u8`, `u16`, and `u32` are 1, 2, and 4 bytes. Offsets are counted in bytes from the start of `store.log`.
 
@@ -74,7 +74,7 @@ It is computed over, in order:
 1. the previous record's checksum, as 4 little-endian bytes. For the first record after the header, this is 4 zero bytes;
 2. this record from its length field to its end: length, kind, key length, key, and data.
 
-The checksums form a **chain**: a record is valid only after the record it was written after. That is what lets a reader tell the end of the log from records left in the file by earlier use of the same space; see [Why the chain and the salt](#why-the-chain-and-the-salt).
+The checksums form a **chain**: a record is valid only after the record it was written after. That is what lets a reader tell the end of the log from records left in the file by earlier use of the same space; see [Why the Chain and the Salt](#why-the-chain-and-the-salt).
 
 ### Kinds
 
@@ -129,7 +129,7 @@ When the log holds no live entries, a writer may start it again from the beginni
 
 To make a restart take effect on the disk at once, for instance so that entries cleared on a clean start can't come back after a crash, write the `START` immediately rather than with the next entry.
 
-### Replacing the log
+### Replacing the Log
 
 To compact the log, grow it, or shrink it, a writer builds a new log and puts it in place of the old one:
 
@@ -141,20 +141,20 @@ To compact the log, grow it, or shrink it, a writer builds a new log and puts it
 
 A crash before step 3 completes leaves the old log whole. When a store is opened, it must delete any `store.log.new` it finds, since it is a replacement that never took place.
 
-### Preallocation *(informative)*
+### Preallocation *(Informative)*
 
 The Rust implementation creates the log at a fixed size (256 KiB by default) by writing zeros, so that appending doesn't change the file's size and needs no update to the file system's metadata. When a write doesn't fit, it replaces the log: with one of the same size if the live entries fill less than half the file, otherwise with one twice the size, doubling until the write fits. When the log empties after growing, it is replaced with one of the initial size. None of this is required. A log may also be written without preallocation and extended by each append; the reader only needs the file to end, or to have zeros, after the last record.
 
-### Durability *(informative)*
+### Durability *(Informative)*
 
 The format makes no demand on flushing. The Rust implementation has two modes:
 
 - **Buffered:** records are written to the operating system and not flushed. They survive the process dying, but not a power loss.
 - **Durable:** each write of records is flushed (`fdatasync`, `FlushFileBuffers`) before the entries in it are reported stored. Puts issued together share one write and one flush.
 
-If a flush fails, the operating system may have discarded the pages it couldn't write, and a second flush may report success without writing them. The Rust implementation never retries. It writes the live entries into a new log, as in [Replacing the log](#replacing-the-log), using data it holds in memory for the batch whose flush failed. If that fails too, it refuses all writes until the store is opened again.
+If a flush fails, the operating system may have discarded the pages it couldn't write, and a second flush may report success without writing them. The Rust implementation never retries. It writes the live entries into a new log, as in [Replacing the Log](#replacing-the-log), using data it holds in memory for the batch whose flush failed. If that fails too, it refuses all writes until the store is opened again.
 
-### Held removals *(informative)*
+### Held Removals *(Informative)*
 
 A `REMOVE` doesn't have to be written at once. The Rust implementation holds removals back and writes them before the next `PUT` in the same write, when the store is closed, or once 64 are waiting, and never flushes them on their own. A crash can then bring back entries whose removal wasn't written. For the Rust client these are messages already acknowledged, which it may send again. A client library that holds removals must make sure that its own entries can come back harmlessly.
 
@@ -169,7 +169,7 @@ If the lock is held by another process, the store must refuse to open. If the fi
 
 A tool that only reads the log, such as a dump tool, may read it without the lock. What it shows may then be cut short by a write in progress.
 
-## Versions and compatibility
+## Versions and Compatibility
 
 - The version changes only for a change that an existing reader would misread: the header, the record layout, the checksum, or the meaning of an existing kind. A reader refuses a log with a greater version.
 - A new kind of record doesn't need a new version. An older reader refuses a log that contains it, by the rule in [Kinds](#kinds), so a writer should write a new kind only when the feature that needs it is in use.
@@ -191,14 +191,14 @@ When a `q{n}` message is sent, its `s{id}` entry is written first, with `n` as i
 
 `paho_dump_store`, built with the `utils` feature, prints a log's records and decodes these entries.
 
-## Why the chain and the salt
+## Why the Chain and the Salt
 
 *(Informative.)* A log reuses its space, by restarting at offset 16 and by preallocation, so the file can hold old records past the end of the log, and some of them may be whole and have valid checksums of their own. A reader must not take them for part of the log.
 
 - **The chain** makes a record valid only after its own predecessor. A new record written over the start of old ones ends with a different checksum from the record the old ones followed, so the first old record left after it fails to verify.
 - **The salt** handles the case the chain alone misses: a writer that writes the very same records again, byte for byte, such as the same key and value after a restart. Without it, the new records would end with the same checksum as the old ones, and the old records after them would verify. Starting each run with a fresh salt changes every checksum in it.
 
-## Test vector
+## Test Vector
 
 A store created with an initial size of 4,096 bytes, whose `START` uses the salt `ef cd ab 89 67 45 23 01`, then given:
 
