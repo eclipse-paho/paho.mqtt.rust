@@ -48,6 +48,40 @@ pub const PERSISTENCE_ERROR: i32 = -2;
 pub type ClientPersistenceBox = Box<dyn ClientPersistence>;
 
 /////////////////////////////////////////////////////////////////////////////
+//                            Durability
+/////////////////////////////////////////////////////////////////////////////
+
+/// How far the built-in file store goes to keep a stored message.
+///
+/// A QoS 1 or 2 message is stored before it is sent, so that a client that
+/// restarts can send it again if it was never acknowledged. This decides
+/// which failures a stored message survives, and what each message pays
+/// for that.
+///
+/// Set it with
+/// [`CreateOptionsBuilder::persistence_durability`](crate::CreateOptionsBuilder::persistence_durability).
+/// It applies to [`PersistenceType::File`] and
+/// [`FilePath`](PersistenceType::FilePath); a store of your own decides its
+/// own durability.
+///
+/// More levels may be added, so a `match` on it needs a wildcard arm.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Durability {
+    /// The message is written to the operating system's file cache before
+    /// it is sent. It survives the process dying, but not the machine
+    /// losing power or the kernel crashing. The default.
+    #[default]
+    Buffered,
+    /// The message is flushed to the disk before it is sent, so it survives
+    /// a power loss too. A flush can take milliseconds, and each publish
+    /// waits for one, but messages published together share it: publishing
+    /// several before waiting for any is much faster than one at a time.
+    Durable,
+}
+
+/////////////////////////////////////////////////////////////////////////////
 //                          PersistenceType
 /////////////////////////////////////////////////////////////////////////////
 
@@ -430,9 +464,9 @@ pub struct FilePersistence {
     base_dir: PathBuf,
     /// Active store directory; set by [`open`](Self::open).
     dir: PathBuf,
-    /// Whether each batch is flushed to the disk before it is reported
-    /// stored; see [`with_sync`](Self::with_sync).
-    sync: bool,
+    /// How far a write goes before it is reported stored; see
+    /// [`with_durability`](Self::with_durability).
+    durability: Durability,
 }
 
 impl FilePersistence {
@@ -444,23 +478,30 @@ impl FilePersistence {
         Self {
             base_dir: base_dir.into(),
             dir: PathBuf::new(),
-            sync: false,
+            durability: Durability::default(),
         }
     }
 
-    /// Whether to flush each batch to the disk before reporting it stored.
+    /// Sets how far a write goes before it is reported stored. Defaults to
+    /// [`Durability::Buffered`].
     ///
-    /// Off by default, which is what this store has always done: an entry
-    /// is written and left in the kernel's page cache, so it survives the
-    /// process dying but not the machine losing power. Turning it on makes
-    /// a stored message durable in the stronger sense, at the cost of
-    /// waiting for the disk. Each entry is flushed, and then the store's
-    /// directory, so that the entry's name is on the disk too. Set it through
-    /// [`CreateOptionsBuilder::persistence_sync`](crate::CreateOptionsBuilder::persistence_sync)
+    /// With [`Durability::Durable`], each entry is flushed to the disk, and
+    /// then the store's directory, so that the entry's name is on the disk
+    /// as well as its contents. Set it through
+    /// [`CreateOptionsBuilder::persistence_durability`](crate::CreateOptionsBuilder::persistence_durability)
     /// rather than here, unless you are building the store yourself.
-    pub fn with_sync(mut self, sync: bool) -> Self {
-        self.sync = sync;
+    pub fn with_durability(mut self, durability: Durability) -> Self {
+        self.durability = durability;
         self
+    }
+
+    /// Whether each write is flushed to the disk before it counts as
+    /// stored.
+    fn flushes(&self) -> bool {
+        match self.durability {
+            Durability::Buffered => false,
+            Durability::Durable => true,
+        }
     }
 
     fn key_path(&self, key: &str) -> PathBuf {
@@ -472,7 +513,7 @@ impl FilePersistence {
     }
 
     /// Writes one entry to its temporary file, flushed to the disk when
-    /// [`sync`](Self::with_sync) is on. It is not visible under its key
+    /// the store is [`Durable`](Durability::Durable). It is not visible under its key
     /// until [`commit`](Self::commit) renames it.
     fn write_tmp<'a>(&self, key: &str, parts: impl Iterator<Item = &'a [u8]>) -> Result<()> {
         if key.ends_with(TMP_SUFFIX) {
@@ -486,7 +527,7 @@ impl FilePersistence {
             for buf in parts {
                 f.write_all(buf)?;
             }
-            if self.sync {
+            if self.flushes() {
                 f.sync_all()?;
             }
             Ok(())
@@ -497,15 +538,15 @@ impl FilePersistence {
         res
     }
 
-    /// Renames each key's temporary file over its entry, then, with
-    /// [`sync`](Self::with_sync) on, flushes the directory so that the
+    /// Renames each key's temporary file over its entry, then, when the
+    /// store is [`Durable`](Durability::Durable), flushes the directory so that the
     /// renames survive a power loss too. A rename replaces the old entry
     /// in one step, so a crash leaves either the old value or the new one.
     fn commit<'a>(&self, keys: impl Iterator<Item = &'a str>) -> Result<()> {
         for key in keys {
             std::fs::rename(self.tmp_path(key), self.key_path(key))?;
         }
-        if self.sync {
+        if self.flushes() {
             sync_dir(&self.dir)?;
         }
         Ok(())
@@ -529,9 +570,9 @@ fn sync_dir(dir: &std::path::Path) -> Result<()> {
 }
 
 impl ClientPersistence for FilePersistence {
-    /// Creates the store's directory if need be — with
-    /// [`sync`](Self::with_sync) on, flushing the parent of each directory
-    /// it creates — and removes any temporary file a crash left behind.
+    /// Creates the store's directory if need be — when the store is
+    /// [`Durable`](Durability::Durable), flushing the parent of each
+    /// directory it creates — and removes any temporary file a crash left behind.
     fn open(&mut self, client_id: &str, server_uri: &str) -> Result<()> {
         self.dir = self.base_dir.join(store_dir_name(client_id, server_uri));
         let created: Vec<PathBuf> = self
@@ -541,7 +582,7 @@ impl ClientPersistence for FilePersistence {
             .map(PathBuf::from)
             .collect();
         std::fs::create_dir_all(&self.dir)?;
-        if self.sync {
+        if self.flushes() {
             for dir in created.iter().rev() {
                 if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
                     sync_dir(parent)?;
@@ -566,9 +607,9 @@ impl ClientPersistence for FilePersistence {
         self.commit(std::iter::once(key))
     }
 
-    /// Writes every entry, then renames them all into place, then — with
-    /// [`persistence_sync`](crate::CreateOptionsBuilder::persistence_sync)
-    /// on — flushes the directory once for the whole batch. If a write
+    /// Writes every entry, then renames them all into place, then — when
+    /// the store is [`Durable`](Durability::Durable) — flushes the
+    /// directory once for the whole batch. If a write
     /// fails, none of the batch is renamed, and the entries it would have
     /// replaced keep their old values.
     fn put_many(&mut self, items: Vec<(String, Vec<Bytes>)>) -> Result<()> {
@@ -771,13 +812,13 @@ mod tests {
         assert!(p.keys().expect("keys").is_empty());
     }
 
-    /// With sync on, the store works the same, including when `open` has
-    /// to create several levels of directory and flush each one's parent.
+    /// A durable store works the same, including when `open` has to create
+    /// several levels of directory and flush each one's parent.
     #[test]
     fn test_sync_round_trip() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let base = tmp.path().join("a").join("b");
-        let mut p = FilePersistence::new(&base).with_sync(true);
+        let mut p = FilePersistence::new(&base).with_durability(Durability::Durable);
         p.open("cli", "tcp://localhost:1883").expect("open");
         p.put("s1", vec![b"one"]).expect("put");
         p.put("s1", vec![b"two"]).expect("replace");

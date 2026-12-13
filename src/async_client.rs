@@ -45,8 +45,8 @@
 
 use crate::{
     AsyncReceiver, ConnectOptions, ConnectResponse, ConnectToken, ConnectionState, CreateOptions,
-    DeliveryToken, DisconnectOptions, Event, FilePersistence, Message, PersistenceType, Properties,
-    ReasonCode, SubscribeManyToken, SubscribeOptions, SubscribeToken, SyncReceiver,
+    DeliveryToken, DisconnectOptions, Durability, Event, FilePersistence, Message, PersistenceType,
+    Properties, ReasonCode, SubscribeManyToken, SubscribeOptions, SubscribeToken, SyncReceiver,
     UnsubscribeManyToken, UnsubscribeToken, UserData,
     error::{Error, Result, TlsError},
     persistence::ClientPersistence,
@@ -118,12 +118,14 @@ fn check_packet_props(props: &Properties, ty: paho_mqtt_codec::PacketType) -> Re
 /// Returns `None` when `typ` is `PersistenceType::None`.
 fn make_persistence(
     typ: PersistenceType,
-    sync: bool,
+    durability: Durability,
 ) -> Option<Arc<Mutex<Box<dyn ClientPersistence>>>> {
     let store: Box<dyn ClientPersistence> = match typ {
         PersistenceType::None => return None,
-        PersistenceType::File => Box::new(FilePersistence::new(".").with_sync(sync)),
-        PersistenceType::FilePath(p) => Box::new(FilePersistence::new(p).with_sync(sync)),
+        PersistenceType::File => Box::new(FilePersistence::new(".").with_durability(durability)),
+        PersistenceType::FilePath(p) => {
+            Box::new(FilePersistence::new(p).with_durability(durability))
+        }
         // A store of the application's own decides its own durability.
         PersistenceType::User(up) => up.into_inner(),
     };
@@ -540,7 +542,7 @@ impl AsyncClient {
         // Extract persistence before moving opts into inner, so we can consume
         // PersistenceType::User without cloning the trait object.
         let persist_type = std::mem::replace(&mut opts.persistence, PersistenceType::None);
-        let persist = make_persistence(persist_type, opts.persistence_sync);
+        let persist = make_persistence(persist_type, opts.persistence_durability);
 
         let inner = Arc::new(InnerAsyncClient::new(
             cmd_tx,

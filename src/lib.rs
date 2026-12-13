@@ -248,7 +248,7 @@ pub use crate::{
     event::Event,
     message::{IntoPayload, Message, MessageBuilder},
     persistence::{
-        ClientPersistence, ClientPersistenceBox, FilePersistence, MemPersistence,
+        ClientPersistence, ClientPersistenceBox, Durability, FilePersistence, MemPersistence,
         PERSISTENCE_ERROR, PERSISTENCE_SUCCESS, PersistenceType, UserPersistence,
     },
     properties::{Properties, PropertiesBuilder, Property, PropertyCode, PropertyId, PropertyType},

@@ -22,7 +22,9 @@
 
 #[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::{AsyncClient, Client, Result};
-use crate::{ClientPersistence, MqttVersion, PersistenceType, UserData, UserPersistence};
+use crate::{
+    ClientPersistence, Durability, MqttVersion, PersistenceType, UserData, UserPersistence,
+};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::{cmp, time::Duration};
@@ -251,20 +253,20 @@ pub struct CreateOptions {
     /// [`ClientPersistence`] store. The option is kept for v1.x
     /// compatibility, and for when the offline buffer is persisted.
     pub persist_qos0: bool,
-    /// Whether the file persistence store flushes each batch to the disk
-    /// before the client treats a message as stored. Defaults to `false`.
+    /// How far the file persistence store goes to keep a message before
+    /// the client sends it. Defaults to [`Durability::Buffered`].
     ///
-    /// Off, an entry is written and left in the kernel's page cache: it
-    /// survives the process dying, which is what the store has always
-    /// promised, but not the machine losing power. On, a stored message is
-    /// durable in the stronger sense, at the cost of waiting for the disk
-    /// — which the client does on the store's own thread, so the event
-    /// loop is not held up, but the publish it belongs to is.
+    /// [`Buffered`](Durability::Buffered): an entry is written and left in
+    /// the kernel's page cache, so it survives the process dying, but not
+    /// the machine losing power. [`Durable`](Durability::Durable): it is
+    /// flushed to the disk as well, at the cost of waiting for the disk —
+    /// which the client does on the store's own thread, so the event loop
+    /// is not held up, but the publish it belongs to is.
     ///
     /// Applies to [`PersistenceType::File`] and
     /// [`FilePath`](PersistenceType::FilePath). A store of your own decides
     /// its own durability.
-    pub persistence_sync: bool,
+    pub persistence_durability: Durability,
     /// How long the client waits for the persistence store before giving
     /// up on the connection. Defaults to 30 seconds; zero means forever.
     ///
@@ -373,7 +375,7 @@ impl Default for CreateOptions {
             max_held_qos0_bytes: 16 * 1024 * 1024,
             restore_msgs: true,
             persist_qos0: true,
-            persistence_sync: false,
+            persistence_durability: Durability::default(),
             persist_timeout: Duration::from_secs(30),
             mqtt_version: MqttVersion::Default,
             persistence: PersistenceType::default(),
@@ -654,12 +656,12 @@ impl CreateOptionsBuilder {
         self
     }
 
-    /// Whether the file persistence store flushes each batch to the disk
-    /// before the client treats a message as stored. Defaults to `false`.
+    /// How far the file persistence store goes to keep a message before
+    /// the client sends it. Defaults to [`Durability::Buffered`].
     ///
-    /// See [`CreateOptions::persistence_sync`].
-    pub fn persistence_sync(mut self, sync: bool) -> Self {
-        self.opts.persistence_sync = sync;
+    /// See [`CreateOptions::persistence_durability`].
+    pub fn persistence_durability(mut self, durability: Durability) -> Self {
+        self.opts.persistence_durability = durability;
         self
     }
 
@@ -759,6 +761,7 @@ mod tests {
         assert!(!opts.send_while_disconnected);
         assert_eq!(100, opts.max_buffered_msgs);
         assert!(matches!(opts.persistence, PersistenceType::None));
+        assert_eq!(opts.persistence_durability, Durability::Buffered);
         assert_eq!(opts.max_held_qos0_msgs, 1024);
         assert_eq!(opts.max_held_qos0_bytes, 16 * 1024 * 1024);
     }
@@ -840,6 +843,7 @@ mod tests {
             .max_buffered_messages(50)
             .delete_oldest_messages(true)
             .persist_qos0(false)
+            .persistence_durability(Durability::Durable)
             .mqtt_version(MqttVersion::V3_1_1)
             .persistence(PersistenceType::FilePath("/var/mqtt".into()))
             .shared_runtime(2)
@@ -855,6 +859,7 @@ mod tests {
         assert_eq!(back.max_buffered_msgs, 50);
         assert!(back.delete_oldest);
         assert!(!back.persist_qos0);
+        assert_eq!(back.persistence_durability, Durability::Durable);
         assert_eq!(back.mqtt_version, MqttVersion::V3_1_1);
         assert!(
             matches!(back.persistence, PersistenceType::FilePath(ref p) if p.as_os_str() == "/var/mqtt")
