@@ -32,7 +32,7 @@ use crate::{
 use paho_mqtt_codec::types::*;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, fmt, time::Duration};
 
 /// The default keep alive interval for MQTT (TCP) & MQTTS (TLS) connections.
 const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(60);
@@ -46,7 +46,12 @@ const DEFAULT_KEEP_ALIVE_INTERVAL_WS: Duration = Duration::from_secs(45);
 /// The options for connecting to an MQTT broker.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
+///
+/// Its `Debug` output leaves out the secrets it may hold, so that options
+/// can be logged: the password, the values of the HTTP headers, the user
+/// name and password in a proxy URI, and the v5 Authentication Data
+/// property. It shows only that each is there.
 ///
 /// The type is `#[non_exhaustive]`, so that a field can be added without a
 /// breaking change: outside this crate, start from the builder or
@@ -405,6 +410,106 @@ impl Default for ConnectOptions {
             http_proxy: String::new(),
             https_proxy: String::new(),
         }
+    }
+}
+
+impl fmt::Debug for ConnectOptions {
+    /// Written by hand to keep secrets out of logs; see [`ConnectOptions`].
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Every field is listed, so that a new one is a compile error here
+        // until it is decided whether it can hold a secret.
+        let Self {
+            keep_alive_interval,
+            clean_start,
+            max_inflight,
+            will,
+            tls,
+            user_name,
+            password,
+            timeout,
+            server_uris,
+            mqtt_version,
+            auto_reconnect,
+            min_retry_interval,
+            max_retry_interval,
+            props,
+            auth_handler,
+            http_headers,
+            http_proxy,
+            https_proxy,
+        } = self;
+        f.debug_struct("ConnectOptions")
+            .field("keep_alive_interval", keep_alive_interval)
+            .field("clean_start", clean_start)
+            .field("max_inflight", max_inflight)
+            .field("will", will)
+            .field("tls", tls)
+            .field("user_name", user_name)
+            .field("password", &password.as_ref().map(|_| Redacted))
+            .field("timeout", timeout)
+            .field("server_uris", server_uris)
+            .field("mqtt_version", mqtt_version)
+            .field("auto_reconnect", auto_reconnect)
+            .field("min_retry_interval", min_retry_interval)
+            .field("max_retry_interval", max_retry_interval)
+            .field("props", &RedactedProps(props))
+            .field("auth_handler", auth_handler)
+            .field(
+                "http_headers",
+                &http_headers
+                    .keys()
+                    .map(|k| (k, Redacted))
+                    .collect::<HashMap<_, _>>(),
+            )
+            .field("http_proxy", &redact_userinfo(http_proxy))
+            .field("https_proxy", &redact_userinfo(https_proxy))
+            .finish()
+    }
+}
+
+/// Stands in for a secret in `Debug` output.
+struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Properties as a `Debug` list, with the Authentication Data left out.
+struct RedactedProps<'a>(&'a Properties);
+
+impl fmt::Debug for RedactedProps<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use paho_mqtt_codec::Property;
+        struct AuthData;
+        impl fmt::Debug for AuthData {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_tuple("AuthenticationData")
+                    .field(&Redacted)
+                    .finish()
+            }
+        }
+        let mut list = f.debug_list();
+        for prop in self.0.iter() {
+            match prop {
+                Property::AuthenticationData(_) => list.entry(&AuthData),
+                prop => list.entry(prop),
+            };
+        }
+        list.finish()
+    }
+}
+
+/// A URI with the user name and password in its authority, if any,
+/// replaced: `http://user:pass@proxy:3128` becomes
+/// `http://<redacted>@proxy:3128`.
+fn redact_userinfo(uri: &str) -> std::borrow::Cow<'_, str> {
+    let start = uri.find("://").map_or(0, |i| i + 3);
+    let end = uri[start..].find('/').map_or(uri.len(), |i| start + i);
+    match uri[start..end].rfind('@') {
+        Some(at) => format!("{}<redacted>{}", &uri[..start], &uri[start + at..]).into(),
+        None => uri.into(),
     }
 }
 
@@ -862,6 +967,68 @@ mod tests {
 
     fn assert_implements_send<T: Send>() {}
     fn assert_implements_sync<T: Sync>() {}
+
+    /// `Debug` output shows that each secret is set, never what it is, so
+    /// that options can be logged.
+    #[test]
+    fn test_debug_hides_secrets() {
+        let mut props = Properties::new();
+        props.push(Property::AuthenticationMethod("SCRAM-SHA-256".into()));
+        props.push(Property::AuthenticationData("auth-data-secret".into()));
+        props.push(Property::SessionExpiryInterval(30));
+        let opts = ConnectOptionsBuilder::new_v5()
+            .user_name_password(NAME, PSWD)
+            .properties(props)
+            .http_headers_from_coll(&[("Authorization", "Bearer header-secret")])
+            .http_proxy("http://proxy-user:proxy-secret@proxy.example:3128")
+            .https_proxy("proxy-user:tls-proxy-secret@proxy.example:3129")
+            .finalize();
+        let dbg = format!("{opts:?}");
+        for secret in [
+            PSWD,
+            "auth-data-secret",
+            "header-secret",
+            "proxy-secret",
+            "tls-proxy-secret",
+            "proxy-user",
+        ] {
+            assert!(!dbg.contains(secret), "{secret:?} in {dbg}");
+        }
+        // What isn't secret is still there, so the output stays useful.
+        for shown in [
+            NAME,
+            "SCRAM-SHA-256",
+            "SessionExpiryInterval(30)",
+            "AuthenticationData(<redacted>)",
+            "\"Authorization\": <redacted>",
+            "http://<redacted>@proxy.example:3128",
+            "<redacted>@proxy.example:3129",
+            "password: Some(<redacted>)",
+        ] {
+            assert!(dbg.contains(shown), "{shown:?} not in {dbg}");
+        }
+
+        let dbg = format!("{:?}", ConnectOptions::new());
+        assert!(dbg.contains("password: None"), "{dbg}");
+        assert!(dbg.contains("http_proxy: \"\""), "{dbg}");
+    }
+
+    #[test]
+    fn test_redact_userinfo() {
+        for (uri, want) in [
+            ("", ""),
+            ("proxy:3128", "proxy:3128"),
+            ("http://proxy:3128", "http://proxy:3128"),
+            ("http://u:p@proxy:3128", "http://<redacted>@proxy:3128"),
+            ("u:p@proxy:3128", "<redacted>@proxy:3128"),
+            // A password may hold an `@`; the last one ends it.
+            ("http://u:p@ss@proxy", "http://<redacted>@proxy"),
+            // An `@` in the path is not userinfo.
+            ("http://proxy:3128/a@b", "http://proxy:3128/a@b"),
+        ] {
+            assert_eq!(redact_userinfo(uri), want, "{uri}");
+        }
+    }
 
     #[test]
     fn test_new_versions() {

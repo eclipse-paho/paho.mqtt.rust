@@ -33,8 +33,9 @@
 use super::commands::{host_port, split_host_port};
 use crate::{Error, ProxyError, Result};
 
-/// A proxy to tunnel through.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A proxy to tunnel through. Its `Debug` output leaves out the
+/// credentials.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Proxy {
     /// Host name or address of the proxy itself.
     pub host: String,
@@ -43,6 +44,16 @@ pub(crate) struct Proxy {
     pub port: u16,
     /// `Proxy-Authorization` header value, when the URI carried credentials.
     pub auth: Option<String>,
+}
+
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Proxy")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("auth", &self.auth.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Proxy {
@@ -274,6 +285,16 @@ mod tests {
             Proxy::parse("http://"),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    /// `Debug` shows that there are credentials, not what they are.
+    #[test]
+    fn test_debug_hides_credentials() {
+        let p = Proxy::parse("http://user:pass@proxy.example:3128").unwrap();
+        let dbg = format!("{p:?}");
+        assert!(!dbg.contains(p.auth.as_deref().unwrap()), "{dbg}");
+        assert!(dbg.contains("auth: Some(\"<redacted>\")"), "{dbg}");
+        assert!(dbg.contains("proxy.example"), "{dbg}");
     }
 
     #[test]
