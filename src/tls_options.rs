@@ -83,32 +83,50 @@ pub type SslVersion = TlsVersion;
 /// [`verify`](Self::verify) start `true`. The v1.x client checked the
 /// chain by default but not the host name; `verify(false)` restores that.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
 #[derive(Clone)]
 ///
 /// The type is `#[non_exhaustive]`, so that a field can be added without a
 /// breaking change: outside this crate, start from the builder or
 /// [`Default`] and set the public fields, rather than writing a struct
 /// literal.
+//
+// The `serde` defaults are given field by field, and not for the struct from
+// `Default`: that would move fields out of a default value, which `Drop`
+// (it wipes the password) rules out. A field with no default would be
+// required in the input, so each new field needs one; the tests deserialize
+// `{}` to catch one that is missing.
 #[non_exhaustive]
 pub struct TlsOptions {
     /// File name of the trust store.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub trust_store: PathBuf,
     /// File name of the client's public key store.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub key_store: PathBuf,
     /// File name for the private key, if not in key store.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub private_key: PathBuf,
     /// Password for the private key, if any.
+    ///
+    /// Wiped from memory when the options are dropped, as is each clone's
+    /// copy. That shortens how long the password stays in memory, no more:
+    /// the string it was set from is the application's to wipe, and the
+    /// client keeps a copy of the options for as long as it may reconnect.
+    /// With `serde`, the password is serialized as it is.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub private_key_password: String,
     /// The list of cipher suites that the client presents to the server.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub enabled_cipher_suites: String,
     /// Whether to enable verification of the server certificate.
     ///
     /// Defaults to `true`. Turning it off accepts *any* certificate from
     /// *any* issuer, which also makes [`verify`](Self::verify) irrelevant;
     /// it exists for test rigs, not for production.
+    #[cfg_attr(feature = "serde", serde(default = "enabled"))]
     pub enable_server_cert_auth: bool,
     /// The TLS version to use.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub version: TlsVersion,
     /// Whether the broker's certificate must name the host connected to.
     ///
@@ -120,8 +138,10 @@ pub struct TlsOptions {
     ///
     /// Defaults to `true`. Turning it off is a real weakening: any host
     /// holding any certificate from a trusted CA is then accepted.
+    #[cfg_attr(feature = "serde", serde(default = "enabled"))]
     pub verify: bool,
     /// The path to the CA certificates, if specified.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub ca_path: PathBuf,
     /// The TLS error callback.
     ///
@@ -150,9 +170,18 @@ pub struct TlsOptions {
     // rustls, the default backend, does not expose external PSKs at all;
     // implementing them for OpenSSL alone would mean an option that silently
     // does nothing on the backend most builds use. Deferred past 2.0.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub disable_default_trust_store: bool,
     /// The list of ALPN protocols available to be negotiated.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub protos: Vec<String>,
+}
+
+/// The `serde` default of the two verification switches: on. A field left
+/// out of the input must not turn verification off.
+#[cfg(feature = "serde")]
+fn enabled() -> bool {
+    true
 }
 
 impl Default for TlsOptions {
@@ -279,13 +308,28 @@ impl TlsOptions {
 
 // We manually define a Debug implementation to get around
 // the callback function fields.
+impl Drop for TlsOptions {
+    /// Wipes the private key password.
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.private_key_password.zeroize();
+    }
+}
+
 impl fmt::Debug for TlsOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsOptions")
             .field("trust_store", &self.trust_store)
             .field("key_store", &self.key_store)
             .field("private_key", &self.private_key)
-            .field("private_key_password", &self.private_key_password)
+            .field(
+                "private_key_password",
+                &if self.private_key_password.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
             .field("enabled_cipher_suites", &self.enabled_cipher_suites)
             .field("enable_server_cert_auth", &self.enable_server_cert_auth)
             .field("version", &self.version)
@@ -355,10 +399,26 @@ impl TlsOptionsBuilder {
     }
 
     /// The password to load the client's private key if it's encrypted.
+    ///
+    /// With rustls, decrypting the key takes the `encrypted-keys` build
+    /// feature; without it an encrypted key fails the connect with
+    /// [`TlsErrorKind::Unsupported`](crate::TlsErrorKind). The key must be
+    /// encrypted PKCS#8 (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, PBES2 with
+    /// AES-CBC or 3DES-CBC); the legacy OpenSSL encryption
+    /// (`Proc-Type: 4,ENCRYPTED`) is `Unsupported` as well, and can be
+    /// converted with `openssl pkcs8 -topk8 -v2 aes-256-cbc`. OpenSSL reads
+    /// both, with no extra feature. A key that is not encrypted ignores the
+    /// password.
+    ///
+    /// The password protects the key file, not the running process: once
+    /// decrypted, the key is in the process's memory like any other client
+    /// key, and is not wiped when the client is dropped.
     pub fn private_key_password<S>(&mut self, private_key_password: S) -> &mut Self
     where
         S: Into<String>,
     {
+        // Wiped first: an assignment would free the old password as it is.
+        zeroize::Zeroize::zeroize(&mut self.0.private_key_password);
         self.0.private_key_password = private_key_password.into();
         self
     }

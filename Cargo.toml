@@ -30,6 +30,9 @@ smol = ["dep:smol", "_runtime"]
 smol-tls = ["smol", "dep:futures-rustls", "dep:rustls", "dep:rustls-pemfile", "dep:rustls-native-certs"]
 smol-websocket = ["smol", "dep:async-tungstenite"]
 tls = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pemfile", "dep:rustls-native-certs", "tokio"]
+# Decrypts encrypted PKCS#8 client keys for rustls, with `tls` or `smol-tls`.
+# Opt-in, as it adds RustCrypto ciphers and KDFs beside the TLS crypto provider.
+encrypted-keys = ["dep:pkcs8"]
 openssl = ["dep:openssl", "dep:tokio-openssl", "tokio"]
 openssl-vendored = ["openssl", "openssl/vendored"]
 websocket = ["dep:tokio-tungstenite", "tokio"]
@@ -63,6 +66,11 @@ tokio-tungstenite = { version = "0.24", optional = true }
 rustls = { version = "0.23", features = ["ring"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
 rustls-native-certs = { version = "0.7", optional = true }
+# Wipes the private key password in `TlsOptions` when the options are dropped
+zeroize = "1"
+# For `encrypted-keys`: decrypts encrypted PKCS#8 client keys for rustls (PBES2: PBKDF2
+# with HMAC-SHA-1/2 or scrypt, AES-CBC or 3DES-CBC; SHA-1 for the keys of OpenSSL 1.0)
+pkcs8 = { version = "0.11", features = ["encryption", "3des", "sha1-insecure", "pem"], optional = true }
 openssl = { version = "0.10", optional = true }
 tokio-openssl = { version = "0.6", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
@@ -71,6 +79,7 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 env_logger = "0.11"
 tempfile = "3"
 rcgen = "0.14"
+pkcs8 = { version = "0.11", features = ["encryption", "pem", "getrandom"] }
 rustls = { version = "0.23", features = ["ring"] }
 tungstenite = "0.24"
 toml = "0.9"

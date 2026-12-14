@@ -35,6 +35,7 @@ done
 FEATURE_SETS=(
     "tokio"
     "tokio,tls,websocket,serde"
+    "tokio,tls,encrypted-keys"
     "smol,smol-tls,smol-websocket,serde"
     "openssl,websocket"
 )

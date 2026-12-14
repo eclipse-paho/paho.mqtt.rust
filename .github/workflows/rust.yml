@@ -72,6 +72,7 @@ jobs:
           - tokio
           - tokio,tls,websocket,serde
           - openssl,websocket
+          - tokio,tls,encrypted-keys
           - smol,smol-tls,smol-websocket,serde
     steps:
       - uses: actions/checkout@v6
@@ -113,6 +114,7 @@ jobs:
           - "1.89.0"  # MSRV — keep in sync with env.MSRV
         features:
           - tokio,tls,websocket,serde
+          - tokio,tls,encrypted-keys
           - smol,smol-tls,smol-websocket,serde
     steps:
       - uses: actions/checkout@v6
