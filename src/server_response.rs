@@ -73,9 +73,9 @@ pub enum RequestResponse {
     Subscribe(i32),
     /// The granted QoS of all the subscriptions
     SubscribeMany(Vec<i32>),
-    /// The granted QoS of the subscription
+    /// The reason code of the unsubscribe request
     Unsubscribe(i32),
-    /// The granted QoS of all the subscriptions
+    /// The reason codes of all the topics in the unsubscribe request
     UnsubscribeMany(Vec<i32>),
 }
 
@@ -208,17 +208,21 @@ impl ServerResponse {
                 debug_assert!(n == ncode);
                 let n = std::cmp::min(n, ncode);
 
-                let mut qosv = Vec::new();
+                let mut rcv = Vec::new();
                 if n == 1 {
-                    qosv.push(rsp.reasonCode as i32);
+                    rcv.push(rsp.reasonCode as i32);
                 }
-                else if !rsp.alt.sub.reasonCodes.is_null() {
+                else if !rsp.alt.unsub.reasonCodes.is_null() {
                     for i in 0..n {
-                        qosv.push(*rsp.alt.unsub.reasonCodes.add(i) as i32);
+                        rcv.push(*rsp.alt.unsub.reasonCodes.add(i) as i32);
                     }
                 }
-                debug!("Subscribed to {} topics w/ Qos: {:?}", qosv.len(), qosv);
-                RequestResponse::SubscribeMany(qosv)
+                debug!(
+                    "Unsubscribed from {} topics w/ reason codes: {:?}",
+                    rcv.len(),
+                    rcv
+                );
+                RequestResponse::UnsubscribeMany(rcv)
             }
             _ => RequestResponse::None,
         };
@@ -282,5 +286,44 @@ impl ServerResponse {
     /// Gets the reason code returned from the server.
     pub fn reason_code(&self) -> ReasonCode {
         self.reason_code
+    }
+}
+
+/////////////////////////////////////////////////////////////////////////////
+//                              Unit Tests
+/////////////////////////////////////////////////////////////////////////////
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Creates a v5 success data struct with the reason codes for a
+    // multi-topic unsubscribe, as the C library would deliver it.
+    fn unsub_success_data5(codes: &mut [ffi::MQTTReasonCodes]) -> ffi::MQTTAsync_successData5 {
+        let mut data: ffi::MQTTAsync_successData5 = unsafe { std::mem::zeroed() };
+        data.properties = ffi::MQTTProperties::default();
+        data.alt.unsub.reasonCodeCount = codes.len() as i32;
+        data.alt.unsub.reasonCodes = codes.as_mut_ptr();
+        data
+    }
+
+    #[test]
+    fn test_unsubscribe_many_response5() {
+        let mut codes = [
+            ffi::MQTTReasonCodes_MQTTREASONCODE_SUCCESS,
+            ffi::MQTTReasonCodes_MQTTREASONCODE_NO_SUBSCRIPTION_FOUND,
+            ffi::MQTTReasonCodes_MQTTREASONCODE_SUCCESS,
+        ];
+        let data = unsub_success_data5(&mut codes);
+
+        let rsp =
+            unsafe { ServerResponse::from_success5(ServerRequest::UnsubscribeMany(3), &data) };
+
+        assert!(matches!(
+            rsp.request_response(),
+            RequestResponse::UnsubscribeMany(_)
+        ));
+        assert_eq!(rsp.unsubscribe_many_response(), Some(vec![0, 0x11, 0]));
+        assert_eq!(rsp.subscribe_many_response(), None);
     }
 }

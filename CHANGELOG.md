@@ -15,6 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
     - For MQTT v3.1.1, `max_inflight` now also limits the number of incoming QoS 1 and 2 messages.
     - Strings and binary fields longer than 65535 bytes (topics, client ID, user name, password, will payload, property values) are now rejected with a "bad structure" error.
 - `CreateOptionsBuilder::persist_qos0()` is still honoured with Paho C v1.3.17, which now only reads the fields that exist in the stated version of the C create options struct.
+- [#270](https://github.com/eclipse-paho/paho.mqtt.rust/issues/270) Bad unsubscribe return codes
+    - For MQTT v5, `ServerResponse::unsubscribe_many_response()` now returns the UNSUBACK reason codes. It always returned `None`, because they were reported as a `SubscribeMany` response.
 - [#253](https://github.com/eclipse-paho/paho.mqtt.rust/issues/253) TopicFilter::new misses some validations as per the MQTT standard
     - New `is_topic_filter_valid()` function to check a topic filter against the MQTT rules.
     - `TopicFilter::new()` now rejects filters with a `+` or `#` that isn't a whole level by itself (like `foo+` or `foo/bar#`), a `#` that isn't the last level, and filters containing a null character.
