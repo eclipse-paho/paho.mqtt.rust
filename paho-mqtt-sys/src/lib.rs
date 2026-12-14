@@ -44,7 +44,7 @@ include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 // Client creation
 
 /// The currently supported version of the C create options struct.
-pub const CREATE_OPTIONS_STRUCT_VERSION: i32 = 2;
+pub const CREATE_OPTIONS_STRUCT_VERSION: i32 = 3;
 
 impl Default for MQTTAsync_createOptions {
     /// Creates a client that can connect using MQTT v3.x or v5
