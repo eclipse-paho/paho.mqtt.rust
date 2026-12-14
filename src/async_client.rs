@@ -445,11 +445,22 @@ impl AsyncClient {
     /// * `opts` The connect options. This can be `None`, in which case the
     ///   default options are used.
     ///
+    /// If the client is already connected, the request is ignored, and the
+    /// token completes immediately with an [`Error::CommandIgnored`] error.
+    ///
     pub fn connect<T>(&self, opts: T) -> ConnectToken
     where
         T: Into<Option<ConnectOptions>>,
     {
         debug!("Connecting. Handle: {:?}", self.inner.handle);
+
+        // The C library (as of v1.3.17) accepts a connect request when the
+        // client is already connected, but never completes it, so the token
+        // would never be signaled. (#234)
+        if self.is_connected() {
+            warn!("Connect requested, but the client is already connected");
+            return ConnectToken::from(Error::CommandIgnored);
+        }
 
         let mut opts = opts.into().unwrap_or_default();
 
@@ -487,6 +498,11 @@ impl AsyncClient {
     /// * `opts` The connect options
     /// * `success_cb` The callback for a successful connection.
     /// * `failure_cb` The callback for a failed connection attempt.
+    ///
+    /// If the client is already connected, the request is ignored, and the
+    /// token completes immediately with an [`Error::CommandIgnored`] error.
+    /// Neither callback is called.
+    ///
     pub fn connect_with_callbacks<FS, FF>(
         &self,
         mut opts: ConnectOptions,
@@ -505,6 +521,12 @@ impl AsyncClient {
             if !opts.copts.will.is_null() {
                 debug!("Will: {:?}", *(opts.copts.will));
             }
+        }
+
+        // See connect() for why this is needed (#234)
+        if self.is_connected() {
+            warn!("Connect requested, but the client is already connected");
+            return ConnectToken::from(Error::CommandIgnored);
         }
 
         if crate::is_secure_uri(&self.server_uri()) && !opts.has_ssl_options() {
