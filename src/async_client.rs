@@ -457,13 +457,6 @@ impl AsyncClient {
         // The C library (as of v1.3.17) accepts a connect request when the
         // client is already connected, but never completes it, so the token
         // would never be signaled. (#234)
-        //
-        // This includes a request made from the disconnected callback, which
-        // the C lib calls while the client still reports being connected. It
-        // can't be allowed through: the C lib would then complete it twice,
-        // failing it as it closes the connection, then succeeding when it
-        // connects, which would release the token twice. Reconnect from the
-        // connection lost callback instead.
         if self.is_connected() {
             warn!("Connect requested, but the client is already connected");
             return ConnectToken::from(Error::CommandIgnored);

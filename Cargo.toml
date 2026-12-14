@@ -1,6 +1,6 @@
 [package]
 name = "paho-mqtt"
-version = "0.14.1-pre.0"
+version = "0.14.1"
 edition = "2021"
 rust-version = "1.75.0"
 authors = ["Frank Pagliughi <fpagliughi@mindspring.com>"]

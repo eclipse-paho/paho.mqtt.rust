@@ -48,20 +48,19 @@ See the [Discussion Here](https://github.com/eclipse-paho/paho.mqtt.rust/discuss
 
 ### What's New in v0.14
 
-Version v0.14.0 now wraps Paho C v1.3.16, which was mainly concerned with internal performance improvements. For many applications, there is a noticeable decrease in latency for a number of operations.
+Version v0.14.1 now wraps Paho C v1.3.17. This fixed some latency issues, particularly on disconnect, and a number of other bugs.
 
-Some additional updates:
+For the complete list of updates and bug fixes, see the [CHANGELOG](https://github.com/eclipse-paho/paho.mqtt.rust/blob/master/CHANGELOG.md)
 
-- Support for Paho C v1.3.16
-    - Improved performance and lower latency for connect and publish operations.
+Version v0.14.0 wrapped Paho C v1.3.16, which was mainly concerned with internal performance improvements. For many applications, there is a noticeable decrease in latency for a number of operations.
+
+Some additional updates from v0.14.0:
+
 - Added synchronous (blocking) and async event streams.
     - All events from the client flow through the stream:
       Connect, Connection Lost, Disconnected, Incoming Message
 - Adds some tokio examples.
 - Fixed up some MQTT v5 error handling to properly report reason code errors.
-
-For the complete list of updates and bug fixes, see the [CHANGELOG](https://github.com/eclipse-paho/paho.mqtt.rust/blob/master/CHANGELOG.md)
-
 
 ## A Note on Async Runtimes
 
@@ -225,9 +224,9 @@ The second option is to tell Cargo to always link the C library when compiling f
 
 ### Minimum Supported Rust Version (MSRV)
 
-**v1.73.0**
+**v1.75.0**
 
-This package uses Rust Edition 2021, and requires an MSRV of 1.73.0. Although it may build and work with slightly older versions of the compiler, this is the oldest version being tested and maintained by the developers.
+This package uses Rust Edition 2021, and requires an MSRV of 1.75.0. Although it may build and work with slightly older versions of the compiler, this is the oldest version being tested and maintained by the developers.
 
 ## Developing the Crate
 
