@@ -16,54 +16,45 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: actions-rs/toolchain@v1
+      - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly
-          override: true
           components: rustfmt
       - run: cargo fmt --all --check
 
   check:
-    name: Rust Build Check
-    runs-on: ${{ matrix.os }}
+    name: Rust Build Check (${{ matrix.target.os }}, ${{ matrix.rust }}, ${{ matrix.target.features }})
+    runs-on: ${{ matrix.target.os }}
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
-          - macos-latest
         rust:
           - stable
           - "1.75.0"  # MSRV — keep in sync with env.MSRV
-        include:
-          - os: windows-latest
-            features: bundled,vendored-ssl
-          - os: ubuntu-latest
-            features: bundled,ssl
-          - os: macos-latest
-            features: bundled,ssl
+        target:
+          - { os: ubuntu-latest, features: "bundled,ssl" }
+          - { os: windows-latest, features: "bundled,vendored-ssl" }
+          - { os: windows-latest, features: "bundled" }
+          - { os: macos-latest, features: "bundled,ssl" }
     steps:
       - uses: actions/checkout@v6
-      - uses: actions-rs/toolchain@v1
+      - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.rust }}
-          override: true
 
       - uses: ./.github/actions/msrv-resolve
 
       - name: Build check
-        run: cargo check --no-default-features --features ${{ matrix.features }} --all-targets
+        run: cargo check --no-default-features --features ${{ matrix.target.features }} --all-targets
 
   clippy:
     name: Rust Clippy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: actions-rs/toolchain@v1
+      - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.MSRV }}
-          override: true
           components: clippy
 
       - uses: ./.github/actions/msrv-resolve
@@ -72,34 +63,27 @@ jobs:
         run: cargo +${{ env.MSRV }} clippy --no-deps --all-targets -- -D warnings
 
   test:
-    name: Rust Tests
-    runs-on: ${{ matrix.os }}
+    name: Rust Tests (${{ matrix.target.os }}, ${{ matrix.rust }}, ${{ matrix.target.features }})
+    runs-on: ${{ matrix.target.os }}
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
-          - macos-latest
         rust:
           - stable
           - "1.75.0"  # MSRV — keep in sync with env.MSRV
-        include:
-          - os: windows-latest
-            features: bundled,vendored-ssl
-          - os: ubuntu-latest
-            features: bundled,ssl
-          - os: macos-latest
-            features: bundled,ssl
+        target:
+          - { os: ubuntu-latest, features: "bundled,ssl" }
+          - { os: windows-latest, features: "bundled,vendored-ssl" }
+          - { os: windows-latest, features: "bundled" }
+          - { os: macos-latest, features: "bundled,ssl" }
     steps:
       - uses: actions/checkout@v6
-      - uses: actions-rs/toolchain@v1
+      - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.rust }}
-          override: true
 
       - uses: ./.github/actions/msrv-resolve
 
       - name: Run tests
-        run: cargo test --no-default-features --features ${{ matrix.features }} --no-fail-fast
+        run: cargo test --no-default-features --features ${{ matrix.target.features }} --no-fail-fast
 

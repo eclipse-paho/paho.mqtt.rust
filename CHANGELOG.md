@@ -19,7 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
     - New `is_topic_filter_valid()` function to check a topic filter against the MQTT rules.
     - `TopicFilter::new()` now rejects filters with a `+` or `#` that isn't a whole level by itself (like `foo+` or `foo/bar#`), a `#` that isn't the last level, and filters containing a null character.
 - The `async_subscribe` and `async_subscribe_v5` examples can take the topic filters to subscribe to on the command line, after the server URI.
-- Windows builds now link to `advapi32`, which is needed by the OpenSSL SHA1 implementation.
+- Windows bundled builds now always link to `advapi32`, which is needed by the Paho C SHA1 code in non-SSL builds, and by a statically linked OpenSSL.
 - The `ssl_publish` example now requires the _ssl_ feature.
 - The GitHub Actions CI now runs the build and tests on Windows and macOS, as well as Linux.
 - Added a README announcement of the upcoming 100% Rust rewrite.

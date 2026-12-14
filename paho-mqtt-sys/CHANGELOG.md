@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
     - Public API is identical to v1.3.16, so this is a minor update.
     - For MQTT v3.1.1, `maxInflight` now also limits the number of incoming QoS 1 and 2 messages.
 - Bumped `CREATE_OPTIONS_STRUCT_VERSION` to 3 so that `persistQoS0` is still honoured by Paho C v1.3.17, which now only reads the fields that exist in the stated version of the create options struct.
-- Windows builds now link to `advapi32`, which is needed by the OpenSSL SHA1 implementation.
+- Windows bundled builds now always link to `advapi32`, which is needed by the Paho C SHA1 code in non-SSL builds, and by a statically linked OpenSSL.
 
 
 ## Version 0.11.0  (2026-03-25)

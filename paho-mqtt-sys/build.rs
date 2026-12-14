@@ -355,11 +355,16 @@ mod build {
                     println!("cargo:rustc-link-lib{}=crypt32", linkage);
                     println!("cargo:rustc-link-lib{}=rpcrt4", linkage);
                 }
-                // advapi32 provides the CryptAcquireContext/CryptHashData/etc.
-                // symbols used by OpenSSL's SHA1 implementation on Windows
-                println!("cargo:rustc-link-lib=advapi32");
                 println!("cargo:rustc-link-lib=User32");
             }
+        }
+
+        // advapi32 is needed on Windows for every bundled build. Without SSL,
+        // Paho's own SHA1 (SHA1.c) uses the CryptoAPI functions
+        // (CryptAcquireContext, CryptHashData, etc). With SSL, a statically
+        // linked OpenSSL uses it as well.
+        if is_windows() {
+            println!("cargo:rustc-link-lib=advapi32");
         }
 
         // we add the folder where all the libraries are built to the path search
