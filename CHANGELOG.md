@@ -7,6 +7,24 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.14.1](https://github.com/eclipse/paho.mqtt.rust/compare/v0.14.0..v0.14.1) - (unreleased)
+
+- Support for Paho C v1.3.17, via paho-mqtt-sys v0.11.1
+    - [Release Notes C v1.3.17](https://github.com/eclipse-paho/paho.mqtt.c/releases/tag/v1.3.17)
+    - Faster shutdowns, and numerous bug fixes.
+    - For MQTT v3.1.1, `max_inflight` now also limits the number of incoming QoS 1 and 2 messages.
+    - Strings and binary fields longer than 65535 bytes (topics, client ID, user name, password, will payload, property values) are now rejected with a "bad structure" error.
+- `CreateOptionsBuilder::persist_qos0()` is still honoured with Paho C v1.3.17, which now only reads the fields that exist in the stated version of the C create options struct.
+- [#253](https://github.com/eclipse-paho/paho.mqtt.rust/issues/253) TopicFilter::new misses some validations as per the MQTT standard
+    - New `is_topic_filter_valid()` function to check a topic filter against the MQTT rules.
+    - `TopicFilter::new()` now rejects filters with a `+` or `#` that isn't a whole level by itself (like `foo+` or `foo/bar#`), a `#` that isn't the last level, and filters containing a null character.
+- The `async_subscribe` and `async_subscribe_v5` examples can take the topic filters to subscribe to on the command line, after the server URI.
+- Windows builds now link to `advapi32`, which is needed by the OpenSSL SHA1 implementation.
+- The `ssl_publish` example now requires the _ssl_ feature.
+- The GitHub Actions CI now runs the build and tests on Windows and macOS, as well as Linux.
+- Added a README announcement of the upcoming 100% Rust rewrite.
+
+
 ## [v0.14.0](https://github.com/eclipse/paho.mqtt.rust/compare/v0.13.4..v0.14.0) - (2026-03-25)
 
 - Support for Paho C v1.3.16

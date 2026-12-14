@@ -30,7 +30,7 @@ The initial version of this crate is a wrapper for the Paho C library, and inclu
     - Traditional asynchronous (token/wait) API
     - Synchronous/blocking  API
 
-Requires Paho C v1.3.16, or possibly later.
+Requires Paho C v1.3.17, or possibly later.
 
 ## Latest News
 
@@ -48,7 +48,7 @@ See the [Discussion Here](https://github.com/eclipse-paho/paho.mqtt.rust/discuss
 
 ### What's New in v0.14
 
-Version v0.14.0 now wraps Paho C v0.3.16, which was mainly concerned with internal performance improvements. For may aplications, there is a noticable decrease in latency for a number of operations.
+Version v0.14.0 now wraps Paho C v1.3.16, which was mainly concerned with internal performance improvements. For many applications, there is a noticeable decrease in latency for a number of operations.
 
 Some additional updates:
 
@@ -251,7 +251,7 @@ Generates reference documentation.
 
 ###  The Paho C Library and _paho-mqtt-sys_
 
-The Paho Rust crate is a wrapper around the Paho C library. This version is **specifically matched to Paho C v 1.3.x**, and is currently using version 1.3.16. It will generally not build against newer versions of the C library, as the C lib expands functionality by extending structures, thus breaking the Rust build.
+The Paho Rust crate is a wrapper around the Paho C library. This version is **specifically matched to Paho C v 1.3.x**, and is currently using version 1.3.17. It will generally not build against newer versions of the C library, as the C lib expands functionality by extending structures, thus breaking the Rust build.
 
 The project includes a Rust _-sys_ crate, called _paho-mqtt-sys_, which provides unsafe bindings to the C library.  The repository contains a Git submodule pointing to the specific version of the C library that the Rust crate requires, and by default, it will automatically build and link to that library, using pre-generated C bindings that are also included in the repo.
 
@@ -355,13 +355,13 @@ The crate comes with a number of pre-built bindings for several popular targets 
 
 Some of these include:
 
-    bindings_paho_mqtt_c_1.3.16-x86_64-unknown-linux-gnu.rs
-    bindings_paho_mqtt_c_1.3.16-x86_64-pc-windows-msvc.rs
-    bindings_paho_mqtt_c_1.3.16-aarch64-unknown-linux-gnu.rs
-    bindings_paho_mqtt_c_1.3.16-armv7-unknown-linux-gnueabihf.rs
-    bindings_paho_mqtt_c_1.3.16-x86_64-apple-darwin.rs
-    bindings_paho_mqtt_c_1.3.16-default-32.rs
-    bindings_paho_mqtt_c_1.3.16-default-64.rs
+    bindings_paho_mqtt_c_1.3.17-x86_64-unknown-linux-gnu.rs
+    bindings_paho_mqtt_c_1.3.17-x86_64-pc-windows-msvc.rs
+    bindings_paho_mqtt_c_1.3.17-aarch64-unknown-linux-gnu.rs
+    bindings_paho_mqtt_c_1.3.17-armv7-unknown-linux-gnueabihf.rs
+    bindings_paho_mqtt_c_1.3.17-x86_64-apple-darwin.rs
+    bindings_paho_mqtt_c_1.3.17-default-32.rs
+    bindings_paho_mqtt_c_1.3.17-default-64.rs
 
 Bindings can be created for new versions of the Paho C library or for different target platforms using the command-line _bindgen_ tool. For example on an x86 version of Windows using MSVC, you can re-generate the bindings like this:
 

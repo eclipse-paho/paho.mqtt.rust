@@ -263,9 +263,9 @@ impl CreateOptionsBuilder {
     /// # Arguments
     ///
     /// * `server_uri` The URI string to specify the server in the form
-    ///              _protocol://host:port_, where the protocol can be
-    ///              _tcp_ or _ssl_, and the host can be an IP address
-    ///              or domain name.
+    ///   _protocol://host:port_, where the protocol can be
+    ///   _tcp_ or _ssl_, and the host can be an IP address
+    ///   or domain name.
     pub fn server_uri<S>(mut self, server_uri: S) -> Self
     where
         S: Into<String>,
@@ -379,10 +379,10 @@ impl CreateOptionsBuilder {
     /// # Arguments
     ///
     /// * `ver` The version of MQTT to use when connecting to the broker.
-    ///       * (0) try the latest version (3.1.1) and work backwards
-    ///       * (3) only try v3.1
-    ///       * (4) only try v3.1.1
-    ///       * (5) only try v5
+    ///   * (0) try the latest version (3.1.1) and work backwards
+    ///   * (3) only try v3.1
+    ///   * (4) only try v3.1.1
+    ///   * (5) only try v5
     ///
     pub fn mqtt_version<V>(mut self, ver: V) -> Self
     where

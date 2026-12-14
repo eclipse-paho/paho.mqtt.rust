@@ -810,7 +810,7 @@ impl Property {
                 let sc = s.clone();
                 let _ = s.into_raw();
                 let valopt = sc.into_string().ok();
-                keyopt.and_then(|key| valopt.map(|val| (key, val)))
+                keyopt.zip(valopt)
             }
             else {
                 None
