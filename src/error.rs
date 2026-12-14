@@ -256,8 +256,9 @@ pub enum TlsErrorKind {
     /// certificate or key the backend rejects, no recognized cipher suite, or
     /// a missing private key.
     Config,
-    /// An option the TLS backend does not support, such as a private key in
-    /// the legacy OpenSSL encryption with rustls.
+    /// An option the TLS backend does not support, such as an encrypted
+    /// private key with rustls built without the `encrypted-keys` feature,
+    /// or one in the legacy OpenSSL encryption.
     Unsupported,
 }
 

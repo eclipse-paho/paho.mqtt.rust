@@ -111,6 +111,7 @@
 //! |---|---|
 //! | `tokio` *(default)* | Tokio-based internal runtime |
 //! | `tls` | TLS via [rustls](https://docs.rs/rustls); implies `tokio` |
+//! | `encrypted-keys` | Password-protected (encrypted PKCS#8) client keys with rustls (`tls` or `smol-tls`); OpenSSL reads them without it |
 //! | `openssl` | TLS via the system OpenSSL; implies `tokio` |
 //! | `openssl-vendored` | As `openssl`, building OpenSSL from source |
 //! | `websocket` | WebSocket transport; implies `tokio` |

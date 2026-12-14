@@ -1486,9 +1486,11 @@ fn test_mutual_tls() {
 }
 
 /// An encrypted PKCS#8 client key is decrypted with the private key password,
-/// with rustls as with OpenSSL. A missing or wrong password fails the connect
-/// with a TLS error before anything is sent, and so does the legacy OpenSSL
-/// key encryption with rustls, which cannot read it.
+/// by OpenSSL, and by rustls with the `encrypted-keys` feature. A missing or
+/// wrong password fails the connect with a TLS error before anything is sent,
+/// and so does the legacy OpenSSL key encryption with rustls, which cannot
+/// read it. rustls without the feature refuses every encrypted key, with an
+/// error that names the feature.
 #[cfg(any(feature = "tls", feature = "openssl"))]
 #[test]
 fn test_mutual_tls_encrypted_key() {
@@ -1537,6 +1539,29 @@ fn test_mutual_tls_encrypted_key() {
         _ => None,
     };
 
+    // A plaintext key with a password set is used as it is.
+    {
+        let broker = common::spawn_mtls_broker(&certs, accepting);
+        connect(&broker.uri, &certs.client_key_file, "secret")
+            .expect("a plaintext key ignores the password");
+        broker.join();
+    }
+
+    // rustls (which the tokio backend prefers to OpenSSL) decrypts keys only
+    // with the `encrypted-keys` feature. Without it, the key is refused
+    // before the connection is made (nothing listens on port 1), whatever
+    // the password.
+    if cfg!(all(feature = "tls", not(feature = "encrypted-keys"))) {
+        for password in ["secret", ""] {
+            let res = connect("ssl://127.0.0.1:1", &encrypted_file, password);
+            assert_eq!(kind(&res), Some(Unsupported), "no feature: {res:?}");
+            let msg = res.unwrap_err().to_string();
+            assert!(msg.contains("`encrypted-keys` feature"), "got: {msg}");
+            assert!(msg.contains("openssl pkcs8"), "got: {msg}");
+        }
+        return;
+    }
+
     // The right password, and the key in the key store file next to the
     // certificate.
     {
@@ -1564,14 +1589,6 @@ fn test_mutual_tls_encrypted_key() {
             .connect(opts)
             .wait_for(Duration::from_secs(10))
             .expect("an encrypted key in the key store should connect");
-        broker.join();
-    }
-
-    // A plaintext key with a password set is used as it is.
-    {
-        let broker = common::spawn_mtls_broker(&certs, accepting);
-        connect(&broker.uri, &certs.client_key_file, "secret")
-            .expect("a plaintext key ignores the password");
         broker.join();
     }
 

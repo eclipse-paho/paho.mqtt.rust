@@ -272,8 +272,9 @@ fn filter_cipher_suites(spec: &str) -> Result<Vec<rustls::SupportedCipherSuite>>
 /// * `trust_store` — PEM file of trusted CA certificates.
 /// * `ca_path` — directory of PEM CA certificate files (all files loaded).
 /// * `key_store` / `private_key` — client certificate and private key.
-/// * `private_key_password` — decrypts an encrypted PKCS#8 key
-///   (`ENCRYPTED PRIVATE KEY`, PBES2); see [`load_private_key`].
+/// * `private_key_password` — with the `encrypted-keys` feature, decrypts an
+///   encrypted PKCS#8 key (`ENCRYPTED PRIVATE KEY`, PBES2); see
+///   [`load_private_key`].
 /// * `enable_server_cert_auth` — when `false`, installs [`NoCertVerifier`].
 /// * `version` — selects allowed TLS protocol versions; TLS 1.0 and 1.1
 ///   are not supported by rustls and fall back to TLS 1.2 with a warning.
@@ -402,77 +403,39 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
     Ok(StdArc::new(config))
 }
 
+/// How to turn a key that rustls cannot read into one that it can.
+#[cfg(any(feature = "tls", feature = "smol-tls"))]
+const CONVERT_KEY: &str = "convert it with `openssl pkcs8 -topk8 -v2 aes-256-cbc`";
+
 /// Reads the client's private key from a PEM file for rustls.
 ///
-/// rustls takes only plaintext keys, so an encrypted PKCS#8 key
-/// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, PBES2 with PBKDF2 (HMAC-SHA-1 or
-/// SHA-2) or scrypt and AES-CBC or 3DES-CBC: what `openssl pkcs8 -topk8 -v2 aes-256-cbc` writes,
-/// and the default of OpenSSL 3) is decrypted here with `password`; the
-/// plaintext stays in memory. A key that is not encrypted is used as it is, whether or
-/// not a password is set, as OpenSSL does.
+/// rustls takes only plaintext keys. With the `encrypted-keys` feature, an
+/// encrypted PKCS#8 key (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, PBES2 with
+/// PBKDF2 (HMAC-SHA-1 or SHA-2) or scrypt and AES-CBC or 3DES-CBC: what
+/// `openssl pkcs8 -topk8 -v2 aes-256-cbc` writes, and the default of
+/// OpenSSL 3) is decrypted here with `password`; see [`decrypt_private_key`].
+/// Without the feature it is refused, with an error that names the feature.
+/// A key that is not encrypted is used as it is, whether or not a password is
+/// set, as OpenSSL does.
 ///
 /// Errors (all [`Error::Tls`]): an encrypted key without a password, or one
-/// the password does not decrypt, is [`TlsErrorKind::Config`]; the legacy
-/// OpenSSL encryption (`Proc-Type: 4,ENCRYPTED` headers) and the PBES1 /
-/// PKCS#12 schemes are [`TlsErrorKind::Unsupported`].
+/// the password does not decrypt, is [`TlsErrorKind::Config`]; an encrypted
+/// key without the `encrypted-keys` feature, the legacy OpenSSL encryption
+/// (`Proc-Type: 4,ENCRYPTED` headers) and the PBES1 / PKCS#12 schemes are
+/// [`TlsErrorKind::Unsupported`].
 #[cfg(any(feature = "tls", feature = "smol-tls"))]
 fn load_private_key(
     path: &std::path::Path,
     password: &str,
 ) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
-    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-
     const BEGIN: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----";
-    const END: &str = "-----END ENCRYPTED PRIVATE KEY-----";
-    const CONVERT: &str = "convert it with `openssl pkcs8 -topk8 -v2 aes-256-cbc`";
 
     let pem = std::fs::read(path).map_err(Error::Io)?;
     // PEM is ASCII; anything else around the blocks does not matter here.
     let text = String::from_utf8_lossy(&pem);
 
     if let Some(start) = text.find(BEGIN) {
-        if password.is_empty() {
-            return Err(config_err(
-                "the private key is encrypted, but no private key password is set",
-            ));
-        }
-        let end = text[start..]
-            .find(END)
-            .map(|i| start + i + END.len())
-            .ok_or_else(|| config_err("the encrypted private key has no END line"))?;
-        let (_, der) = pkcs8::der::pem::decode_vec(text[start..end].as_bytes())
-            .map_err(|e| config_err(format!("the encrypted private key is not valid PEM: {e}")))?;
-        // A scheme pkcs5 does not know at all (such as the PKCS#12 PBEs of
-        // `openssl pkcs8 -topk8` in OpenSSL 1.x) fails already here.
-        let info = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der.as_slice()).map_err(|e| {
-            TlsError::new(
-                TlsErrorKind::Unsupported,
-                format!(
-                    "the encrypted private key is not PKCS#8 with a supported \
-                     encryption scheme ({e}); {CONVERT}"
-                ),
-            )
-        })?;
-        let key = info.decrypt(password).map_err(|e| match e {
-            pkcs8::Error::EncryptedPrivateKey(
-                pkcs8::pkcs5::Error::UnsupportedAlgorithm { .. }
-                | pkcs8::pkcs5::Error::NoPbes1CryptSupport,
-            ) => TlsError::new(
-                TlsErrorKind::Unsupported,
-                format!(
-                    "the private key's encryption scheme is not supported \
-                     (PBES2 with AES-CBC or 3DES-CBC is); {CONVERT}"
-                ),
-            )
-            .into(),
-            pkcs8::Error::EncryptedPrivateKey(_) => {
-                config_err("the private key could not be decrypted: wrong private key password?")
-            }
-            e => config_err(format!("the private key could not be decrypted: {e}")),
-        })?;
-        return Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            key.as_bytes().to_vec(),
-        )));
+        return decrypt_private_key(&text[start..], password);
     }
 
     if text.contains("Proc-Type: 4,ENCRYPTED") {
@@ -480,7 +443,7 @@ fn load_private_key(
             TlsErrorKind::Unsupported,
             format!(
                 "the private key uses the legacy OpenSSL encryption \
-                 (Proc-Type: 4,ENCRYPTED), which rustls cannot read; {CONVERT}"
+                 (Proc-Type: 4,ENCRYPTED), which rustls cannot read; {CONVERT_KEY}"
             ),
         )
         .into());
@@ -489,6 +452,96 @@ fn load_private_key(
     rustls_pemfile::private_key(&mut pem.as_slice())
         .map_err(Error::Io)?
         .ok_or_else(|| config_err("no private key found in key store"))
+}
+
+/// Refuses an encrypted PKCS#8 key: decrypting it takes the `encrypted-keys`
+/// feature, which this build does not have.
+#[cfg(all(
+    any(feature = "tls", feature = "smol-tls"),
+    not(feature = "encrypted-keys")
+))]
+fn decrypt_private_key(
+    _pem: &str,
+    _password: &str,
+) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
+    Err(TlsError::new(
+        TlsErrorKind::Unsupported,
+        "the private key is encrypted, which rustls cannot read: enable the \
+         `encrypted-keys` feature of paho-mqtt to decrypt it with the private \
+         key password, or decrypt it beforehand with \
+         `openssl pkcs8 -in encrypted.pem -out plain.pem`",
+    )
+    .into())
+}
+
+/// Decrypts an encrypted PKCS#8 key with `password`. `pem` starts at the
+/// key's `-----BEGIN ENCRYPTED PRIVATE KEY-----` line.
+///
+/// The decrypted key is not protected in memory. The buffer it is decrypted
+/// into is handed to rustls as it is, with no copy made here, but rustls and
+/// its crypto provider make copies of their own and wipe none of them when
+/// they are freed, so the plaintext key can outlive the connection in freed
+/// memory, and is in the process's memory (and in a core dump of it) for as
+/// long as the client configuration lives. That is the same exposure as a
+/// key file that was never encrypted: the encryption protects the key at
+/// rest, not in the running process.
+#[cfg(all(any(feature = "tls", feature = "smol-tls"), feature = "encrypted-keys"))]
+fn decrypt_private_key(
+    pem: &str,
+    password: &str,
+) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    const END: &str = "-----END ENCRYPTED PRIVATE KEY-----";
+
+    if password.is_empty() {
+        return Err(config_err(
+            "the private key is encrypted, but no private key password is set",
+        ));
+    }
+    let end = pem
+        .find(END)
+        .map(|i| i + END.len())
+        .ok_or_else(|| config_err("the encrypted private key has no END line"))?;
+    let (_, der) = pkcs8::der::pem::decode_vec(&pem.as_bytes()[..end])
+        .map_err(|e| config_err(format!("the encrypted private key is not valid PEM: {e}")))?;
+    // A scheme pkcs5 does not know at all (such as the PKCS#12 PBEs of
+    // `openssl pkcs8 -topk8` in OpenSSL 1.x) fails already here.
+    let info = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der.as_slice()).map_err(|e| {
+        TlsError::new(
+            TlsErrorKind::Unsupported,
+            format!(
+                "the encrypted private key is not PKCS#8 with a supported \
+                 encryption scheme ({e}); {CONVERT_KEY}"
+            ),
+        )
+    })?;
+    // Decrypted with the scheme itself rather than `info.decrypt()`: that
+    // returns a `SecretDocument`, which gives its bytes out only by copy,
+    // while rustls wants to own them.
+    let key = info
+        .encryption_algorithm
+        .decrypt(password, info.encrypted_data.as_ref())
+        .map_err(|e| match e {
+            pkcs8::pkcs5::Error::UnsupportedAlgorithm { .. }
+            | pkcs8::pkcs5::Error::NoPbes1CryptSupport => TlsError::new(
+                TlsErrorKind::Unsupported,
+                format!(
+                    "the private key's encryption scheme is not supported \
+                     (PBES2 with AES-CBC or 3DES-CBC is); {CONVERT_KEY}"
+                ),
+            )
+            .into(),
+            _ => config_err("the private key could not be decrypted: wrong private key password?"),
+        })?;
+    // A wrong password usually fails above, on the padding; when the padding
+    // happens to come out right, what was decrypted is not a key.
+    if pkcs8::PrivateKeyInfoRef::try_from(key.as_slice()).is_err() {
+        return Err(config_err(
+            "the private key could not be decrypted: wrong private key password?",
+        ));
+    }
+    Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)))
 }
 
 /// Builds an OpenSSL [`SslConnector`] from [`TlsOptions`](crate::TlsOptions).

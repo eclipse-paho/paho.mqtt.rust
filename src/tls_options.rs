@@ -363,12 +363,19 @@ impl TlsOptionsBuilder {
 
     /// The password to load the client's private key if it's encrypted.
     ///
-    /// With rustls, the key must be encrypted PKCS#8
-    /// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, PBES2 with AES-CBC or
-    /// 3DES-CBC); the legacy OpenSSL encryption (`Proc-Type: 4,ENCRYPTED`)
-    /// fails the connect with [`TlsErrorKind::Unsupported`](crate::TlsErrorKind)
-    /// and can be converted with `openssl pkcs8 -topk8 -v2 aes-256-cbc`.
-    /// OpenSSL reads both. A key that is not encrypted ignores the password.
+    /// With rustls, decrypting the key takes the `encrypted-keys` build
+    /// feature; without it an encrypted key fails the connect with
+    /// [`TlsErrorKind::Unsupported`](crate::TlsErrorKind). The key must be
+    /// encrypted PKCS#8 (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, PBES2 with
+    /// AES-CBC or 3DES-CBC); the legacy OpenSSL encryption
+    /// (`Proc-Type: 4,ENCRYPTED`) is `Unsupported` as well, and can be
+    /// converted with `openssl pkcs8 -topk8 -v2 aes-256-cbc`. OpenSSL reads
+    /// both, with no extra feature. A key that is not encrypted ignores the
+    /// password.
+    ///
+    /// The password protects the key file, not the running process: once
+    /// decrypted, the key is in the process's memory like any other client
+    /// key, and is not wiped when the client is dropped.
     pub fn private_key_password<S>(&mut self, private_key_password: S) -> &mut Self
     where
         S: Into<String>,
