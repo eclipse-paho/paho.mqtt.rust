@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `CreateOptionsBuilder::persist_qos0()` is still honoured with Paho C v1.3.17, which now only reads the fields that exist in the stated version of the C create options struct.
 - [#266](https://github.com/eclipse-paho/paho.mqtt.rust/issues/266) Dead link in LICENSE file
     - Fixed the dead EPL v2.0 link in the LICENSE files, and the EDL v1.0 link in `notice.html` that led to a generic page.
+- [#223](https://github.com/eclipse-paho/paho.mqtt.rust/issues/223) Unknown Error Recived when Subscribing.
+    - An MQTT v3 subscribe refused by the server (SUBACK return code 0x80) now fails with `Error::ReasonCode(ReasonCode::UnspecifiedError)`, instead of a general failure. As in the C++ library, a failure code of 0x80 or more from the C library is treated as a reason code.
 - [#234](https://github.com/eclipse-paho/paho.mqtt.rust/issues/234) Connecting twice to the same broker causes AsyncClient to get stuck
     - `AsyncClient::connect()` and `connect_with_callbacks()` now return `Error::CommandIgnored` immediately if the client is already connected. The Paho C library accepts the request but never completes it, so the token never completed.
 - [#270](https://github.com/eclipse-paho/paho.mqtt.rust/issues/270) Bad unsubscribe return codes

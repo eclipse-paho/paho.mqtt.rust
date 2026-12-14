@@ -410,6 +410,13 @@ impl TokenInner {
                     if self.req == ServerRequest::Connect {
                         Err(Error::from_connect_return_code(rc as u8))
                     }
+                    else if (0x80..=0xFF).contains(&rc) {
+                        // The C lib reports some v3 failures from the server
+                        // with the return code in the packet, like 0x80 in
+                        // a SUBACK when a subscription is refused. These
+                        // match the v5 reason codes for errors. (#223)
+                        Err(Error::from_reason_code(rc as u8, Properties::new()))
+                    }
                     else {
                         warn!("Unknown positive return code for {:?}: {}", self.req, rc);
                         Err(Error::from(-1))
@@ -829,6 +836,33 @@ mod tests {
         tok.inner.on_complete(0, 3, None, ptr::null_mut());
         let res = tok.wait();
         assert!(matches!(res, Err(Error::ConnectReturn(ServerUnavailable))));
+    }
+
+    // A v3 subscribe refused by the server fails with the SUBACK return
+    // code 0x80, which should map to Error::ReasonCode(UnspecifiedError),
+    // not a general failure. (#223)
+    #[test]
+    fn test_v3_subscribe_failure() {
+        let tok = Token::from_request(None, ServerRequest::Subscribe);
+        let tok_wait = tok.clone();
+        let ctx = tok.into_raw();
+
+        let mut rsp = unsafe { std::mem::zeroed::<ffi::MQTTAsync_failureData>() };
+        rsp.token = 5;
+        rsp.code = 0x80;
+
+        unsafe { TokenInner::on_failure(ctx, &mut rsp) };
+
+        let res = tok_wait.wait();
+        assert!(matches!(
+            res,
+            Err(Error::ReasonCode(ReasonCode::UnspecifiedError, _))
+        ));
+
+        // A positive code that isn't a reason code is still a general failure.
+        let tok = Token::from_request(None, ServerRequest::Subscribe);
+        tok.inner.on_complete(0, 1, None, ptr::null_mut());
+        assert!(matches!(tok.wait(), Err(Error::Failure)));
     }
 
     // A v5 operation that succeeds should resolve to Ok.
