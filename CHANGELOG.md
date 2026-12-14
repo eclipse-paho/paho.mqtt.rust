@@ -21,6 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
     - An MQTT v3 subscribe refused by the server (SUBACK return code 0x80) now fails with `Error::ReasonCode(ReasonCode::UnspecifiedError)`, instead of a general failure. As in the C++ library, a failure code of 0x80 or more from the C library is treated as a reason code.
 - [#234](https://github.com/eclipse-paho/paho.mqtt.rust/issues/234) Connecting twice to the same broker causes AsyncClient to get stuck
     - `AsyncClient::connect()` and `connect_with_callbacks()` now return `Error::CommandIgnored` immediately if the client is already connected. The Paho C library accepts the request but never completes it, so the token never completed.
+    - The same goes for `reconnect()` and `reconnect_with_callbacks()`, and for the sync `Client`. An application that retries a reconnect until it succeeds should also stop on this error, as the library may have reconnected on its own, with automatic reconnect enabled.
+    - This includes a reconnect from the disconnected callback, which the Paho C library calls while the client is still connected. Letting it through made the C library complete the reconnect twice (fail, then succeed), releasing its token twice: a use-after-free. Reconnect from the connection lost callback instead.
 - [#270](https://github.com/eclipse-paho/paho.mqtt.rust/issues/270) Bad unsubscribe return codes
     - For MQTT v5, `ServerResponse::unsubscribe_many_response()` now returns the UNSUBACK reason codes. It always returned `None`, because they were reported as a `SubscribeMany` response.
 - [#253](https://github.com/eclipse-paho/paho.mqtt.rust/issues/253) TopicFilter::new misses some validations as per the MQTT standard

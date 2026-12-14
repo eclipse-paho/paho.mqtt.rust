@@ -457,6 +457,13 @@ impl AsyncClient {
         // The C library (as of v1.3.17) accepts a connect request when the
         // client is already connected, but never completes it, so the token
         // would never be signaled. (#234)
+        //
+        // This includes a request made from the disconnected callback, which
+        // the C lib calls while the client still reports being connected. It
+        // can't be allowed through: the C lib would then complete it twice,
+        // failing it as it closes the connection, then succeeding when it
+        // connects, which would release the token twice. Reconnect from the
+        // connection lost callback instead.
         if self.is_connected() {
             warn!("Connect requested, but the client is already connected");
             return ConnectToken::from(Error::CommandIgnored);
@@ -559,6 +566,13 @@ impl AsyncClient {
     /// This can only be called after a connection was initially made or
     /// attempted. It will retry with the same connect options.
     ///
+    /// If the client is already connected, the token completes immediately
+    /// with an [`Error::CommandIgnored`] error, as for
+    /// [`connect()`](Self::connect). This can happen if the library
+    /// reconnected on its own, with automatic reconnect enabled, so an
+    /// application that retries until a reconnect succeeds should stop
+    /// on this error, or when [`is_connected()`](Self::is_connected) is true.
+    ///
     pub fn reconnect(&self) -> ConnectToken {
         let connopts = self.inner.opts.lock().unwrap().clone();
         self.connect(connopts)
@@ -573,6 +587,10 @@ impl AsyncClient {
     ///
     /// * `success_cb` The callback for a successful connection.
     /// * `failure_cb` The callback for a failed connection attempt.
+    ///
+    /// If the client is already connected, the token completes immediately
+    /// with an [`Error::CommandIgnored`] error, and neither callback is
+    /// called. See [`reconnect()`](Self::reconnect).
     ///
     pub fn reconnect_with_callbacks<FS, FF>(&self, success_cb: FS, failure_cb: FF) -> ConnectToken
     where

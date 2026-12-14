@@ -123,6 +123,13 @@ impl Client {
     /// Attempts to reconnect to the broker.
     /// This can only be called after a connection was initially made or
     /// attempted. It will retry with the same connect options.
+    ///
+    /// If the client is already connected, this returns an
+    /// [`Error::CommandIgnored`](crate::Error::CommandIgnored) error
+    /// immediately. This can happen if the library reconnected on its own,
+    /// with automatic reconnect enabled, so an application that retries until
+    /// a reconnect succeeds should stop on this error, or when
+    /// [`is_connected()`](Self::is_connected) is true.
     pub fn reconnect(&self) -> Result<ServerResponse> {
         self.cli.reconnect().wait_for(self.timeout)
     }
