@@ -59,6 +59,12 @@ pub trait ClientPersistence {
 
     /// Removes data for the specified key.
     /// * `key` The key for the data to remove.
+    ///
+    /// The C library asks to remove keys that might not exist, such as
+    /// every key it could have used for an acknowledged message. Removing
+    /// a missing key can return `Ok` or an error. On an error, the library
+    /// checks [`contains_key()`](Self::contains_key), and only reports a
+    /// failure if the key is still there.
     fn remove(&mut self, key: &str) -> Result<()>;
 
     /// Gets the keys that are currently in the persistence store
@@ -257,8 +263,12 @@ impl UserPersistence {
         let persist = &mut *(handle as *mut Box<dyn ClientPersistence>);
         let key = CStr::from_ptr(key).to_str().unwrap();
 
+        // The C library removes keys that might not exist, and doesn't
+        // complete a QoS 1 or 2 publish if any removal fails. So removing
+        // a missing key is a success, even if the store returns an error.
         match persist.remove(key) {
             Ok(_) => PERSISTENCE_SUCCESS,
+            Err(_) if !persist.contains_key(key) => PERSISTENCE_SUCCESS,
             Err(_) => PERSISTENCE_ERROR,
         }
     }
@@ -358,53 +368,101 @@ impl UserPersistence {
 
 #[cfg(test)]
 mod tests {
-    /*
     use super::*;
-    //use std::ffi::{CStr};
+    use crate::Error;
+    use std::{collections::HashMap, ffi::CString};
 
-    struct TestClientPersistence;
+    // A store that returns an error when removing a missing key, like the
+    // one in the `async_persist_publish` example. If `stuck` is set, it
+    // can't remove anything.
+    #[derive(Default)]
+    struct TestPersistence {
+        map: HashMap<String, Vec<u8>>,
+        stuck: bool,
+    }
 
-    impl ClientPersistence for TestClientPersistence {
-        fn open(&self, client_id: &str, server_uri: &str) -> Result<()> {
+    impl ClientPersistence for TestPersistence {
+        fn open(&mut self, _client_id: &str, _server_uri: &str) -> Result<()> {
             Ok(())
         }
 
-        fn close(&self) -> Result<()> {
+        fn close(&mut self) -> Result<()> {
             Ok(())
         }
 
-        fn clear(&self) -> Result<()> {
+        fn put(&mut self, key: &str, buffers: Vec<&[u8]>) -> Result<()> {
+            self.map.insert(key.to_string(), buffers.concat());
             Ok(())
         }
 
-        fn put(&self, key: &str, buffers: Vec<&[u8]>) -> Result<()> {
+        fn get(&mut self, key: &str) -> Result<Vec<u8>> {
+            self.map.get(key).cloned().ok_or(Error::PersistenceError)
+        }
+
+        fn remove(&mut self, key: &str) -> Result<()> {
+            if self.stuck {
+                return Err(Error::PersistenceError);
+            }
+            self.map
+                .remove(key)
+                .map(|_| ())
+                .ok_or(Error::PersistenceError)
+        }
+
+        fn keys(&mut self) -> Result<Vec<String>> {
+            Ok(self.map.keys().cloned().collect())
+        }
+
+        fn clear(&mut self) -> Result<()> {
+            self.map.clear();
             Ok(())
         }
 
-        fn get(&self, key: &str) -> Result<&[u8]> {
-            let x = b"Bubba";   //: &'static [u8] = &'static [ 0u8, 1u8, 2u8, 3u8 ];
-            Ok(x)
+        fn contains_key(&mut self, key: &str) -> bool {
+            self.map.contains_key(key)
         }
+    }
 
-        fn remove(&self, key: &str) -> Result<()> {
-            Ok(())
+    // Calls on_remove() the way the C library does, with a pointer to the
+    // boxed store as the handle.
+    fn remove(persist: &mut Box<dyn ClientPersistence>, key: &str) -> c_int {
+        let key = CString::new(key).unwrap();
+        unsafe {
+            UserPersistence::on_remove(
+                persist as *mut Box<dyn ClientPersistence> as *mut c_void,
+                key.as_ptr() as *mut c_char,
+            )
         }
     }
 
     #[test]
-    fn test_new() {
-        let tcp = TestClientPersistence {};
-        let tcpp = Box::new(Box::new(tcp));
-        let context = Box::into_raw(tcpp);
+    fn test_remove() {
+        let mut persist: Box<dyn ClientPersistence> = Box::new(TestPersistence::default());
+        persist.put("s-1", vec![b"abc"]).unwrap();
 
-        let persist: &mut Box<ClientPersistence> = unsafe { mem::transmute(context) };
-        /*
-        let persist: &mut Box<ClientPersistence> = unsafe { mem::transmute(context) };
-        let res = persist.open("clientid", "tcp://localhost:1883");
-        assert!(res.is_ok());
-        */
-
-        let _ = unsafe { Box::from_raw(context) };
+        assert_eq!(remove(&mut persist, "s-1"), PERSISTENCE_SUCCESS);
+        assert!(!persist.contains_key("s-1"));
     }
-    */
+
+    // The C library removes keys that were never stored.
+    #[test]
+    fn test_remove_missing_key() {
+        let mut persist: Box<dyn ClientPersistence> = Box::new(TestPersistence::default());
+        assert_eq!(remove(&mut persist, "sc-1"), PERSISTENCE_SUCCESS);
+    }
+
+    #[test]
+    fn test_remove_failure() {
+        let mut persist: Box<dyn ClientPersistence> = Box::new(TestPersistence {
+            stuck: true,
+            ..TestPersistence::default()
+        });
+        persist.put("s-1", vec![b"abc"]).unwrap();
+
+        assert_eq!(remove(&mut persist, "s-1"), PERSISTENCE_ERROR);
+        assert!(persist.contains_key("s-1"));
+
+        // A missing key is still a success.
+        assert_eq!(remove(&mut persist, "sc-1"), PERSISTENCE_SUCCESS);
+    }
 }

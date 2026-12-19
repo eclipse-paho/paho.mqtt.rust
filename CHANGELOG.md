@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - A connect rejected by the Paho C library no longer changes the client. Since Paho C v1.3.17, a connect while another is in progress fails with `Error::CommandIgnored`, and a v5 connect after a v3 one fails with `Error::WrongMqttVersion`. `connect()` and `connect_with_callbacks()` stored the rejected options and MQTT version before calling the C library, so:
     - The options of the connect in progress were dropped, including the WebSocket HTTP headers, which the C library was still using: a use-after-free.
     - `reconnect()` then used the rejected options, and `mqtt_version()` reported the rejected version.
+- With user persistence, QoS 1 and 2 publishes never completed if the store's `ClientPersistence::remove()` returned an error for a missing key, as the store in the `async_persist_publish` example does. The C library asks to remove every key that it might have used for an acknowledged message. Removing a missing key is now treated as a success, even if `remove()` fails. A failure is still reported if `contains_key()` says the key is still there.
 
 ## [v0.14.1](https://github.com/eclipse/paho.mqtt.rust/compare/v0.14.0..v0.14.1) - (2026-12-14)
 
