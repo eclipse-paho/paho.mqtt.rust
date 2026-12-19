@@ -120,7 +120,7 @@ impl From<Option<PersistenceType>> for PersistenceType {
 
 /// The options for creating an MQTT client.
 /// This can be constructed using a
-/// [CreateOptionsBuilder](struct.CreateOptionsBuilder.html).
+/// [CreateOptionsBuilder].
 #[derive(Debug, Default)]
 pub struct CreateOptions {
     /// The underlying C option structure
@@ -134,6 +134,8 @@ pub struct CreateOptions {
     pub(crate) persistence: PersistenceType,
     /// User-defined data, if any
     pub(crate) user_data: Option<UserData>,
+    /// Whether the application set the MQTT version.
+    pub(crate) version_set: bool,
 }
 
 impl CreateOptions {
@@ -146,6 +148,7 @@ impl CreateOptions {
     pub fn new_v3() -> Self {
         Self {
             copts: ffi::MQTTAsync_createOptions::new_v3(),
+            version_set: true,
             ..Self::default()
         }
     }
@@ -239,6 +242,7 @@ pub struct CreateOptionsBuilder {
     client_id: String,
     persistence: PersistenceType,
     user_data: Option<UserData>,
+    version_set: bool,
 }
 
 impl CreateOptionsBuilder {
@@ -252,6 +256,7 @@ impl CreateOptionsBuilder {
     pub fn new_v3() -> Self {
         Self {
             copts: ffi::MQTTAsync_createOptions::new_v3(),
+            version_set: true,
             ..Self::default()
         }
     }
@@ -374,7 +379,25 @@ impl CreateOptionsBuilder {
         self
     }
 
-    /// Sets the version of MQTT to use on the connect.
+    /// Sets the version of MQTT for the client.
+    ///
+    /// The client connects with this version when the connect options
+    /// don't set one, such as `ConnectOptions::new()` or `connect(None)`.
+    /// For v5, the v3 session settings in such options are converted: a
+    /// persistent session (`clean_session(false)`) doesn't start clean,
+    /// and doesn't expire, unless the options set an expiry interval.
+    ///
+    /// If this isn't set, the client can connect with any version, and
+    /// connect options without a version use v3.x.
+    ///
+    /// If the client can publish before it connects, with
+    /// [`send_while_disconnected()`](Self::send_while_disconnected) and
+    /// [`allow_disconnected_send_at_anytime()`](Self::allow_disconnected_send_at_anytime),
+    /// the version is locked. Connecting with another version fails with
+    /// [`Error::WrongMqttVersion`](crate::Error::WrongMqttVersion). The
+    /// library names messages in persistence by the version, and would
+    /// not remove them after connecting with another one. Any v3.x
+    /// (`MqttVersion::Default`) matches a specific v3 version.
     ///
     /// # Arguments
     ///
@@ -389,11 +412,17 @@ impl CreateOptionsBuilder {
         V: Into<MqttVersion>,
     {
         self.copts.MQTTVersion = ver.into() as c_int;
+        self.version_set = true;
         self
     }
 
     /// Allow sending of messages while disconnected before a first successful
     /// connect.
+    ///
+    /// This needs [`send_while_disconnected()`](Self::send_while_disconnected)
+    /// as well. To publish before calling `connect()`, the MQTT version must
+    /// be set with [`mqtt_version()`](Self::mqtt_version), which then locks
+    /// it. Without a version, publishing fails until `connect()` is called.
     pub fn allow_disconnected_send_at_anytime(mut self, allow: bool) -> Self {
         self.copts.allowDisconnectedSendAtAnyTime = to_c_bool(allow);
         self
@@ -433,6 +462,7 @@ impl CreateOptionsBuilder {
             client_id: self.client_id,
             persistence: self.persistence,
             user_data: self.user_data,
+            version_set: self.version_set,
         };
         match opts.persistence {
             PersistenceType::File if opts.client_id.is_empty() => {

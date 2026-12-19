@@ -71,7 +71,7 @@ use std::{
     result::Result as StdResult,
     slice, str,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex, Once, OnceLock,
     },
     time::Duration,
@@ -92,6 +92,15 @@ pub(crate) struct InnerAsyncClient {
     handle: ffi::MQTTAsync,
     // The MQTT version of the connection
     mqtt_version: AtomicU32,
+    // The MQTT version from the create options, if the application set it
+    create_version: Option<u32>,
+    // Whether the version is locked to the create version, since the
+    // client can publish before connecting.
+    version_locked: bool,
+    // Whether the client can publish before connecting
+    send_at_any_time: bool,
+    // Whether the application has called connect(), which sets the version
+    connect_requested: AtomicBool,
     // The options for connecting to the broker
     opts: Mutex<ConnectOptions>,
     // The context to give to the C callbacks
@@ -250,9 +259,18 @@ impl AsyncClient {
         let mut opts = opts.into();
         debug!("Create options: {:?}", opts);
 
+        let send_at_any_time =
+            opts.copts.sendWhileDisconnected != 0 && opts.copts.allowDisconnectedSendAtAnyTime != 0;
+        let create_version = opts.version_set.then(|| opts.mqtt_version_raw());
+        let version_locked = create_version.is_some() && send_at_any_time;
+
         let mut cli = InnerAsyncClient {
             handle: ptr::null_mut(),
             mqtt_version: AtomicU32::new(opts.mqtt_version_raw()),
+            create_version,
+            version_locked,
+            send_at_any_time,
+            connect_requested: AtomicBool::new(false),
             opts: Mutex::new(ConnectOptions::new()),
             callback_context: Mutex::new(CallbackContext::default()),
             server_uri: CString::new(opts.server_uri)?,
@@ -280,6 +298,14 @@ impl AsyncClient {
                 (ffi::MQTTCLIENT_PERSISTENCE_USER, pptr)
             }
         };
+
+        // The C client, when created for v5, can connect with any version.
+        // But if messages can be queued before connecting, it needs the
+        // actual version from the start. It names the messages in
+        // persistence by version, and would never remove them if it changed.
+        if !version_locked {
+            opts.copts.MQTTVersion = ffi::MQTTVERSION_5 as c_int;
+        }
 
         debug!("Creating client with persistence: {}", ptype);
 
@@ -521,8 +547,9 @@ impl AsyncClient {
     /// Gets the most recent MQTT version for the client.
     ///
     /// This is the version of the current connection, or the most recent
-    /// connection if currently disconnected. Before an initial connection
-    /// is made, this will report MQTT_VERSION_DEFAULT (0).
+    /// connection if currently disconnected. Before `connect()` is called,
+    /// it's the version from the create options, which is v5 if it wasn't
+    /// set.
     pub fn mqtt_version(&self) -> MqttVersion {
         MqttVersion::from(self.mqtt_version_raw())
     }
@@ -617,6 +644,10 @@ impl AsyncClient {
     // is still using the old options: it keeps the HTTP headers by pointer.
     // Moving the options is fine, since their data is pinned on the heap.
     fn start_connect(&self, mut opts: ConnectOptions, tok: ConnectToken) -> ConnectToken {
+        if let Err(err) = self.prepare_connect(&mut opts) {
+            return ConnectToken::from(err);
+        }
+
         opts.set_token(tok.clone());
         debug!("Connect options: {:?}", opts);
 
@@ -624,10 +655,11 @@ impl AsyncClient {
         // in the order the C library got them.
         let mut lkopts = self.inner.opts.lock().unwrap();
 
-        // Set the version first, as a callback could publish before the
+        // Set these first, as a callback could publish before the
         // C call returns.
         let ver = opts.mqtt_version() as u32;
         let prev_ver = self.inner.mqtt_version.swap(ver, Ordering::SeqCst);
+        let prev_requested = self.inner.connect_requested.swap(true, Ordering::SeqCst);
 
         let rc = unsafe { ffi::MQTTAsync_connect(self.inner.handle, &opts.copts) };
 
@@ -639,12 +671,48 @@ impl AsyncClient {
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             );
+            if !prev_requested {
+                self.inner.connect_requested.store(false, Ordering::SeqCst);
+            }
             mem::drop(unsafe { Token::from_raw(opts.copts.context) });
             return ConnectToken::from_error(rc);
         }
 
         *lkopts = opts;
         tok
+    }
+
+    // Resolves the MQTT version for a connect, and checks it against the
+    // create options.
+    //
+    // - Options without a version use the one from the create options,
+    //   if it was set.
+    // - If the version is locked, connecting with another one fails.
+    //   A client created for any v3.x can use a specific one.
+    fn prepare_connect(&self, opts: &mut ConnectOptions) -> Result<()> {
+        if let Some(ver) = self.inner.create_version {
+            opts.apply_client_version(ver);
+
+            let conn_ver = opts.copts.MQTTVersion;
+            let any_v3 = ver == ffi::MQTTVERSION_DEFAULT && conn_ver < ffi::MQTTVERSION_5 as c_int;
+
+            if self.inner.version_locked && conn_ver != ver as c_int && !any_v3 {
+                warn!(
+                    "Connect requested with MQTT version {}, but the client is locked to {}",
+                    conn_ver, ver
+                );
+                return Err(Error::WrongMqttVersion);
+            }
+        }
+
+        // The C library is picky about the session settings for the version
+        if opts.copts.MQTTVersion < ffi::MQTTVERSION_5 as c_int {
+            opts.copts.cleanstart = 0;
+        }
+        else {
+            opts.copts.cleansession = 0;
+        }
+        Ok(())
     }
 
     /// Connects to an MQTT broker using the specified connect options.
@@ -963,6 +1031,16 @@ impl AsyncClient {
     /// can be recovered and sent again.
     pub fn try_publish(&self, msg: Message) -> Result<DeliveryToken> {
         debug!("Publish: {:?}", msg);
+
+        // Without a version in the create options, the C library would
+        // save the message as v5, and not remove it after connecting as v3.
+        if self.inner.send_at_any_time
+            && self.inner.create_version.is_none()
+            && !self.inner.connect_requested.load(Ordering::SeqCst)
+        {
+            warn!("Publishing before connect() requires the MQTT version in the create options");
+            return Err(Error::Publish(ffi::MQTTASYNC_WRONG_MQTT_VERSION, msg));
+        }
 
         let ver = self.mqtt_version();
         let tok = DeliveryToken::new(msg);

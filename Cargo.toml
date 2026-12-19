@@ -19,6 +19,9 @@ bundled = ["paho-mqtt-sys/bundled"]
 build_bindgen = ["paho-mqtt-sys/build_bindgen"]
 ssl = ["paho-mqtt-sys/ssl"]
 vendored-ssl = ["paho-mqtt-sys/vendored-ssl"]
+# Runs the tests that need an MQTT server on localhost:1883 (and 9001 for
+# WebSockets). See the comments at the top of the files in tests/.
+broker-tests = []
 
 [dependencies]
 paho-mqtt-sys = { version = "0.11.1", path = "paho-mqtt-sys", default-features=false }

@@ -29,7 +29,7 @@ use crate::{
     ffi, from_c_bool,
     message::Message,
     name_value::NameValueCollection,
-    properties::Properties,
+    properties::{Properties, PropertyCode},
     ssl_options::SslOptions,
     string_collection::StringCollection,
     to_c_bool,
@@ -76,10 +76,18 @@ struct ConnectOptionsData {
     http_headers: Option<NameValueCollection>,
     http_proxy: Option<CString>,
     https_proxy: Option<CString>,
+    /// Whether the application chose the MQTT version. If not, the client
+    /// uses the version from its create options, if that was set.
+    version_set: bool,
 }
 
 impl ConnectOptions {
-    /// Creates a new, default set of connect options for MQTT v3.x
+    /// Creates a new, default set of connect options, without an MQTT
+    /// version.
+    ///
+    /// The client connects with the version from its create options, if
+    /// it was set, or with v3.x otherwise. See
+    /// [`CreateOptionsBuilder::mqtt_version()`](crate::CreateOptionsBuilder::mqtt_version).
     pub fn new() -> Self {
         Self::default()
     }
@@ -88,12 +96,18 @@ impl ConnectOptions {
     pub fn new_v5() -> Self {
         Self::from_data(
             ffi::MQTTAsync_connectOptions::new_v5(),
-            ConnectOptionsData::default(),
+            ConnectOptionsData {
+                version_set: true,
+                ..ConnectOptionsData::default()
+            },
         )
     }
 
     /// Creates a new, default set of connect options for connecting over
-    /// websockets.
+    /// websockets, without an MQTT version.
+    ///
+    /// The client connects with the version from its create options, if
+    /// it was set, or with v3.x otherwise.
     pub fn new_ws() -> Self {
         Self::from_data(
             ffi::MQTTAsync_connectOptions::new_ws(),
@@ -106,7 +120,10 @@ impl ConnectOptions {
     pub fn new_ws_v5() -> Self {
         Self::from_data(
             ffi::MQTTAsync_connectOptions::new_ws_v5(),
-            ConnectOptionsData::default(),
+            ConnectOptionsData {
+                version_set: true,
+                ..ConnectOptionsData::default()
+            },
         )
     }
 
@@ -128,7 +145,55 @@ impl ConnectOptions {
             Self::new_v5()
         };
         opts.copts.MQTTVersion = ver as i32;
+        opts.data.version_set = true;
         opts
+    }
+
+    // Applies the MQTT version from the client's create options.
+    //
+    // If the application didn't choose a version, this uses the client's.
+    // For v5, it converts the v3 session settings: a v3 persistent session
+    // is a v5 session that isn't started clean, and doesn't expire.
+    //
+    // If the application asked for any v3 (`MqttVersion::Default`), and
+    // the client's version is a specific v3, this uses that one.
+    pub(crate) fn apply_client_version(&mut self, ver: u32) {
+        let ver = ver as c_int;
+
+        if self.data.version_set {
+            if self.copts.MQTTVersion == ffi::MQTTVERSION_DEFAULT as c_int
+                && ver < ffi::MQTTVERSION_5 as c_int
+            {
+                self.copts.MQTTVersion = ver;
+            }
+            return;
+        }
+
+        let clean = from_c_bool(self.copts.cleansession);
+        let mut copts = self.copts;
+        let mut data = (*self.data).clone();
+
+        copts.MQTTVersion = ver;
+        data.version_set = true;
+
+        if ver < ffi::MQTTVERSION_5 as c_int {
+            copts.cleanstart = 0;
+        }
+        else {
+            copts.cleansession = 0;
+            copts.cleanstart = to_c_bool(clean);
+
+            // Unless the application already set an expiry interval.
+            if !clean {
+                let props = data.props.get_or_insert_with(Properties::new);
+                if props.get(PropertyCode::SessionExpiryInterval).is_none() {
+                    let _ = props.push_u32(PropertyCode::SessionExpiryInterval, 0xFFFF_FFFF);
+                }
+            }
+        }
+
+        // Rebuild, so the C struct points to the properties.
+        *self = Self::from_data(copts, data);
     }
 
     // Creates a set of options from a C struct and cached values.
@@ -348,27 +413,37 @@ pub struct ConnectOptionsBuilder {
 }
 
 impl ConnectOptionsBuilder {
-    /// Creates a new `ConnectOptionsBuilder` for MQTT v3.x
+    /// Creates a new `ConnectOptionsBuilder`, without an MQTT version.
+    ///
+    /// The client connects with the version from its create options, if
+    /// it was set, or with v3.x otherwise. See
+    /// [`CreateOptionsBuilder::mqtt_version()`](crate::CreateOptionsBuilder::mqtt_version).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a new `ConnectOptionsBuilder` explicitly for MQTT v3.x
-    /// (although this is currently the default).
+    /// Creates a new `ConnectOptionsBuilder` explicitly for MQTT v3.x.
     pub fn new_v3() -> Self {
-        Self::default()
+        let mut bld = Self::default();
+        bld.data.version_set = true;
+        bld
     }
 
     /// Creates a new `ConnectOptionsBuilder` for MQTT v5
     pub fn new_v5() -> Self {
-        Self {
+        let mut bld = Self {
             copts: ffi::MQTTAsync_connectOptions::new_v5(),
             ..Self::default()
-        }
+        };
+        bld.data.version_set = true;
+        bld
     }
 
-    /// Creates a new `ConnectOptionsBuilder` for connecting to MQTT v3.x
-    /// over websockets.
+    /// Creates a new `ConnectOptionsBuilder` for connecting over
+    /// websockets, without an MQTT version.
+    ///
+    /// The client connects with the version from its create options, if
+    /// it was set, or with v3.x otherwise.
     pub fn new_ws() -> Self {
         Self {
             copts: ffi::MQTTAsync_connectOptions::new_ws(),
@@ -379,10 +454,12 @@ impl ConnectOptionsBuilder {
     /// Creates a new `ConnectOptionsBuilder` for connecting to MQTT v5
     /// over websockets.
     pub fn new_ws_v5() -> Self {
-        Self {
+        let mut bld = Self {
             copts: ffi::MQTTAsync_connectOptions::new_ws_v5(),
             ..Self::default()
-        }
+        };
+        bld.data.version_set = true;
+        bld
     }
 
     /// Creates a new set of `ConnectOptionsBuilder` for the specified MQTT
@@ -404,10 +481,12 @@ impl ConnectOptionsBuilder {
         };
         copts.MQTTVersion = ver as i32;
 
-        Self {
+        let mut bld = Self {
             copts,
             ..Self::default()
-        }
+        };
+        bld.data.version_set = true;
+        bld
     }
 
     /// Sets the keep alive interval for the client session.
@@ -460,6 +539,7 @@ impl ConnectOptionsBuilder {
         if self.copts.MQTTVersion < 5 {
             self.copts.MQTTVersion = 5;
         }
+        self.data.version_set = true;
         self
     }
 
@@ -612,6 +692,7 @@ impl ConnectOptionsBuilder {
         if self.copts.MQTTVersion < 5 {
             self.copts.MQTTVersion = 5;
         }
+        self.data.version_set = true;
         self
     }
 
@@ -1082,5 +1163,129 @@ mod tests {
             assert_eq!(STRUCT_ID, opts.copts.struct_id);
         });
         thr.join().unwrap();
+    }
+
+    #[test]
+    fn test_version_set() {
+        assert!(!ConnectOptions::new().data.version_set);
+        assert!(!ConnectOptions::new_ws().data.version_set);
+        assert!(ConnectOptions::new_v5().data.version_set);
+        assert!(ConnectOptions::new_ws_v5().data.version_set);
+        assert!(
+            ConnectOptions::with_mqtt_version(MqttVersion::V3_1_1)
+                .data
+                .version_set
+        );
+
+        assert!(!ConnectOptionsBuilder::new().finalize().data.version_set);
+        assert!(!ConnectOptionsBuilder::new_ws().finalize().data.version_set);
+        assert!(ConnectOptionsBuilder::new_v3().finalize().data.version_set);
+        assert!(ConnectOptionsBuilder::new_v5().finalize().data.version_set);
+        assert!(
+            ConnectOptionsBuilder::new_ws_v5()
+                .finalize()
+                .data
+                .version_set
+        );
+        assert!(
+            ConnectOptionsBuilder::with_mqtt_version(MqttVersion::V3_1)
+                .finalize()
+                .data
+                .version_set
+        );
+
+        // Options that switch to v5 set it
+        assert!(
+            ConnectOptionsBuilder::new()
+                .clean_start(true)
+                .finalize()
+                .data
+                .version_set
+        );
+        assert!(
+            ConnectOptionsBuilder::new()
+                .properties(Properties::new())
+                .finalize()
+                .data
+                .version_set
+        );
+
+        // clean_session() doesn't set it, but keeps it when switching to v3
+        assert!(
+            !ConnectOptionsBuilder::new()
+                .clean_session(false)
+                .finalize()
+                .data
+                .version_set
+        );
+        let opts = ConnectOptionsBuilder::new_v5()
+            .clean_session(true)
+            .finalize();
+        assert!(opts.data.version_set);
+        assert_eq!(MqttVersion::Default, opts.mqtt_version());
+
+        // Cloning keeps it
+        assert!(ConnectOptions::new_v5().clone().data.version_set);
+    }
+
+    #[test]
+    fn test_apply_client_version() {
+        // No version: use the client's
+        let mut opts = ConnectOptions::new();
+        opts.apply_client_version(MQTT_VERSION_3_1_1);
+        assert_eq!(MqttVersion::V3_1_1, opts.mqtt_version());
+        assert!(opts.data.version_set);
+        assert_eq!(0, opts.copts.cleanstart);
+
+        // A version set by the application is kept
+        let mut opts = ConnectOptions::new_v5();
+        opts.apply_client_version(MQTT_VERSION_3_1_1);
+        assert_eq!(MqttVersion::V5, opts.mqtt_version());
+
+        let mut opts = ConnectOptions::with_mqtt_version(MqttVersion::V3_1);
+        opts.apply_client_version(MQTT_VERSION_5);
+        assert_eq!(MqttVersion::V3_1, opts.mqtt_version());
+
+        // Any v3 uses the client's specific v3
+        let mut opts = ConnectOptionsBuilder::new_v3().finalize();
+        opts.apply_client_version(MQTT_VERSION_3_1);
+        assert_eq!(MqttVersion::V3_1, opts.mqtt_version());
+
+        // ...but not v5
+        let mut opts = ConnectOptionsBuilder::new_v3().finalize();
+        opts.apply_client_version(MQTT_VERSION_5);
+        assert_eq!(MqttVersion::Default, opts.mqtt_version());
+    }
+
+    #[test]
+    fn test_apply_client_version_v5_session() {
+        // A clean v3 session is a v5 clean start, with no expiry
+        let mut opts = ConnectOptions::new();
+        opts.apply_client_version(MQTT_VERSION_5);
+        assert_eq!(MqttVersion::V5, opts.mqtt_version());
+        assert_eq!(0, opts.copts.cleansession);
+        assert_eq!(1, opts.copts.cleanstart);
+        assert!(opts.data.props.is_none());
+        assert!(opts.copts.connectProperties.is_null());
+
+        // A persistent v3 session doesn't start clean, and doesn't expire
+        let mut opts = ConnectOptionsBuilder::new().clean_session(false).finalize();
+        opts.apply_client_version(MQTT_VERSION_5);
+        assert_eq!(0, opts.copts.cleansession);
+        assert_eq!(0, opts.copts.cleanstart);
+
+        let props = opts.data.props.as_ref().unwrap();
+        assert_eq!(
+            Some(0xFFFF_FFFF_u32 as i32),
+            props.get_int(PropertyCode::SessionExpiryInterval)
+        );
+        assert!(ptr::eq(opts.copts.connectProperties, &props.cprops));
+
+        // ...and survives a clone
+        let opts2 = opts.clone();
+        assert!(ptr::eq(
+            opts2.copts.connectProperties,
+            &opts2.data.props.as_ref().unwrap().cprops
+        ));
     }
 }

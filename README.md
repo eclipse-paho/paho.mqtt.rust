@@ -48,7 +48,16 @@ See the [Discussion Here](https://github.com/eclipse-paho/paho.mqtt.rust/discuss
 
 ### What's New in v0.14
 
-Version v0.14.1 now wraps Paho C v1.3.17. This fixed some latency issues, particularly on disconnect, and a number of other bugs.
+Version v0.14.2 wraps Paho C v1.3.17. This fixed some latency issues, particularly on disconnect, and a number of other bugs.
+
+v0.14.2 replaces v0.14.1, which has been yanked. v0.14.1 changed how a disconnect from the server is reported: a DISCONNECT from a v5 server was reported twice, to streams and to the callbacks. v0.14.2 reports it once, as in v0.14.0.
+
+Other updates in v0.14.2:
+
+- The disconnected callback is called after the connection is closed, so it can call `reconnect()`.
+- Connect options without an MQTT version use the version from the create options. If the client can publish before connecting, that version is locked. See [Client Versions and Offline Buffering](https://github.com/eclipse-paho/paho.mqtt.rust/blob/master/doc/client_versions_and_offline_buffering.md).
+- A connect rejected by the C library, such as a connect while another is in progress, no longer replaces the client's options. This fixes a use-after-free with WebSocket HTTP headers.
+- With user persistence, QoS 1 and 2 publishes now complete if the store's `remove()` fails for a missing key.
 
 For the complete list of updates and bug fixes, see the [CHANGELOG](https://github.com/eclipse-paho/paho.mqtt.rust/blob/master/CHANGELOG.md)
 
@@ -61,6 +70,12 @@ Some additional updates from v0.14.0:
       Connect, Connection Lost, Disconnected, Incoming Message
 - Adds some tokio examples.
 - Fixed up some MQTT v5 error handling to properly report reason code errors.
+
+## Guides
+
+Additional documentation is in the _doc/_ directory:
+
+- [Client Versions and Offline Buffering](https://github.com/eclipse-paho/paho.mqtt.rust/blob/master/doc/client_versions_and_offline_buffering.md) - How to choose the MQTT version in the create or connect options, and how to set up offline buffering.
 
 ## A Note on Async Runtimes
 
@@ -243,6 +258,10 @@ Builds the library and sample applications in the _examples_ subdirectory.
     $ cargo test
 
 Builds and runs the unit tests.
+
+    $ cargo test --features broker-tests
+
+Also runs the integration tests in the _tests_ subdirectory, which need an MQTT v5 server on localhost:1883, with WebSockets on localhost:9001. Without the feature, they are reported as ignored.
 
     $ cargo doc
 
