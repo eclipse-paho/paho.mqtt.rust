@@ -71,7 +71,7 @@ use std::{
     result::Result as StdResult,
     slice, str,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex, Once,
     },
     time::Duration,
@@ -139,6 +139,10 @@ struct CallbackContext {
     on_disconnected: Option<Box<DisconnectedCallback>>,
     /// Callback for when a message arrives from the server.
     on_message_arrived: Option<Box<MessageArrivedCallback>>,
+    /// Whether a `None` was sent to the message callback for a DISCONNECT
+    /// packet from the server. Paho C v1.3.17 then calls connection lost
+    /// as well, which shouldn't send a second one.
+    disconnect_reported: bool,
 }
 
 // Runs code to initialize the underlying C library
@@ -223,6 +227,16 @@ impl AsyncClient {
             inner: Arc::new(cli),
         };
 
+        // The connected handler is always registered, since it resets the
+        // state for reporting a disconnect.
+        unsafe {
+            ffi::MQTTAsync_setConnected(
+                cli.inner.handle,
+                Arc::as_ptr(&cli.inner) as *mut c_void,
+                Some(AsyncClient::on_connected),
+            );
+        }
+
         debug!(
             "AsyncClient w/ Inner {:?} and Handle: {:?}",
             Arc::as_ptr(&cli.inner),
@@ -258,10 +272,17 @@ impl AsyncClient {
 
         if !context.is_null() {
             let cli = AsyncClient::from_raw(context);
+            {
+                let mut cbctx = cli.inner.callback_context.lock().unwrap();
 
-            if let Some(ref mut cb) = cli.inner.callback_context.lock().unwrap().on_connected {
-                trace!("Invoking connected callback");
-                cb(&cli);
+                // Paho C before v1.3.17 doesn't call connection lost after a
+                // DISCONNECT, so the flag might still be set from then.
+                cbctx.disconnect_reported = false;
+
+                if let Some(ref mut cb) = cbctx.on_connected {
+                    trace!("Invoking connected callback");
+                    cb(&cli);
+                }
             }
 
             let _ = cli.into_raw();
@@ -279,8 +300,12 @@ impl AsyncClient {
                 let mut cbctx = cli.inner.callback_context.lock().unwrap();
 
                 // Push a None into the message stream to cleanly
-                // shutdown any consumers.
-                if let Some(ref mut cb) = cbctx.on_message_arrived {
+                // shutdown any consumers, unless one was already sent
+                // for a DISCONNECT from the server.
+                if mem::take(&mut cbctx.disconnect_reported) {
+                    trace!("Disconnect already reported to the message callback");
+                }
+                else if let Some(ref mut cb) = cbctx.on_message_arrived {
                     trace!("Invoking message callback with None");
                     cb(&cli, None);
                 }
@@ -311,7 +336,9 @@ impl AsyncClient {
                 let mut cbctx = cli.inner.callback_context.lock().unwrap();
 
                 // Push a None into the message stream to cleanly
-                // shutdown any consumers.
+                // shutdown any consumers. Paho C v1.3.17 then calls
+                // connection lost, which shouldn't send another.
+                cbctx.disconnect_reported = cbctx.on_message_arrived.is_some();
                 if let Some(ref mut cb) = cbctx.on_message_arrived {
                     trace!("Invoking message callback with None");
                     cb(&cli, None);
@@ -682,11 +709,8 @@ impl AsyncClient {
 
     /// Removes the callback for when the conection is established
     pub fn remove_connected_callback(&self) {
+        // The C handler stays registered. See `AsyncClient::new()`.
         self.inner.callback_context.lock().unwrap().on_connected = None;
-
-        unsafe {
-            ffi::MQTTAsync_setConnected(self.inner.handle, ptr::null_mut(), None);
-        }
     }
 
     /// Sets the callback for when the connection is lost with the broker.
@@ -1252,9 +1276,15 @@ impl AsyncClient {
             None => sync_channel::unbounded(),
         };
 
+        // Paho C v1.3.17 calls connection lost after a DISCONNECT from the
+        // server, which was already reported as `Disconnected`.
+        let disconnect_reported = Arc::new(AtomicBool::new(false));
+
         self.set_connected_callback({
             let tx = tx.clone();
+            let disconnect_reported = Arc::clone(&disconnect_reported);
             move |_cli| {
+                disconnect_reported.store(false, Ordering::SeqCst);
                 log_channel_err(tx.try_send(Event::Connected));
             }
         });
@@ -1270,14 +1300,18 @@ impl AsyncClient {
 
         self.set_connection_lost_callback({
             let tx = tx.clone();
+            let disconnect_reported = Arc::clone(&disconnect_reported);
             move |_cli| {
-                log_channel_err(tx.try_send(Event::ConnectionLost));
+                if !disconnect_reported.swap(false, Ordering::SeqCst) {
+                    log_channel_err(tx.try_send(Event::ConnectionLost));
+                }
             }
         });
 
         self.set_disconnected_callback({
             let tx = tx.clone();
             move |_cli, props, reason_code| {
+                disconnect_reported.store(true, Ordering::SeqCst);
                 log_channel_err(tx.try_send(Event::Disconnected { props, reason_code }));
             }
         });
@@ -1347,9 +1381,15 @@ impl AsyncClient {
             None => async_channel::unbounded(),
         };
 
+        // Paho C v1.3.17 calls connection lost after a DISCONNECT from the
+        // server, which was already reported as `Disconnected`.
+        let disconnect_reported = Arc::new(AtomicBool::new(false));
+
         self.set_connected_callback({
             let tx = tx.clone();
+            let disconnect_reported = Arc::clone(&disconnect_reported);
             move |_cli| {
+                disconnect_reported.store(false, Ordering::SeqCst);
                 log_stream_err(tx.try_send(Event::Connected));
             }
         });
@@ -1365,14 +1405,18 @@ impl AsyncClient {
 
         self.set_connection_lost_callback({
             let tx = tx.clone();
+            let disconnect_reported = Arc::clone(&disconnect_reported);
             move |_cli| {
-                log_stream_err(tx.try_send(Event::ConnectionLost));
+                if !disconnect_reported.swap(false, Ordering::SeqCst) {
+                    log_stream_err(tx.try_send(Event::ConnectionLost));
+                }
             }
         });
 
         self.set_disconnected_callback({
             let tx = tx.clone();
             move |_cli, props, reason_code| {
+                disconnect_reported.store(true, Ordering::SeqCst);
                 log_stream_err(tx.try_send(Event::Disconnected { props, reason_code }));
             }
         });

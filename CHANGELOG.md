@@ -7,6 +7,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.14.2](https://github.com/eclipse/paho.mqtt.rust/compare/v0.14.1..v0.14.2) - Unreleased
+
+- [#195](https://github.com/eclipse-paho/paho.mqtt.rust/issues/195) mqtt v5 subscriber disconnect problem
+    - With Paho C v1.3.17, a DISCONNECT packet from a v5 server was reported twice. `start_consuming()` and `get_stream()` got two `None` values, and `start_consuming_events()` and `get_event_stream()` got `Disconnected` and then `ConnectionLost`. An application that reconnected on the first one got the second while connected, and a loop like `while let Err(_) = cli.reconnect().await` retried forever with `CommandIgnored`. Each disconnect is now reported once.
+    - The connection lost callback is still called after the disconnected callback, as before.
+
 ## [v0.14.1](https://github.com/eclipse/paho.mqtt.rust/compare/v0.14.0..v0.14.1) - (2026-12-14)
 
 - Support for Paho C v1.3.17, via paho-mqtt-sys v0.11.1
