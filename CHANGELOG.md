@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - [#195](https://github.com/eclipse-paho/paho.mqtt.rust/issues/195) mqtt v5 subscriber disconnect problem
     - With Paho C v1.3.17, a DISCONNECT packet from a v5 server was reported twice. `start_consuming()` and `get_stream()` got two `None` values, and `start_consuming_events()` and `get_event_stream()` got `Disconnected` and then `ConnectionLost`. An application that reconnected on the first one got the second while connected, and a loop like `while let Err(_) = cli.reconnect().await` retried forever with `CommandIgnored`. Each disconnect is now reported once.
     - The connection lost callback is still called after the disconnected callback, as before.
+- A connect rejected by the Paho C library no longer changes the client. Since Paho C v1.3.17, a connect while another is in progress fails with `Error::CommandIgnored`, and a v5 connect after a v3 one fails with `Error::WrongMqttVersion`. `connect()` and `connect_with_callbacks()` stored the rejected options and MQTT version before calling the C library, so:
+    - The options of the connect in progress were dropped, including the WebSocket HTTP headers, which the C library was still using: a use-after-free.
+    - `reconnect()` then used the rejected options, and `mqtt_version()` reported the rejected version.
 
 ## [v0.14.1](https://github.com/eclipse/paho.mqtt.rust/compare/v0.14.0..v0.14.1) - (2026-12-14)
 

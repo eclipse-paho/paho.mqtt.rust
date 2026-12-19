@@ -474,6 +474,9 @@ impl AsyncClient {
     ///
     /// If the client is already connected, the request is ignored, and the
     /// token completes immediately with an [`Error::CommandIgnored`] error.
+    /// The same happens if another connect is in progress. The client then
+    /// keeps the options and MQTT version of the connect in progress, which
+    /// [`reconnect()`](Self::reconnect) will use.
     ///
     pub fn connect<T>(&self, opts: T) -> ConnectToken
     where
@@ -489,7 +492,7 @@ impl AsyncClient {
             return ConnectToken::from(Error::CommandIgnored);
         }
 
-        let mut opts = opts.into().unwrap_or_default();
+        let opts = opts.into().unwrap_or_default();
 
         if crate::is_secure_uri(&self.server_uri()) && !opts.has_ssl_options() {
             return ConnectToken::from(Error::MissingSslOptions);
@@ -499,22 +502,45 @@ impl AsyncClient {
             return ConnectToken::from(err);
         }
 
-        self.set_mqtt_version(opts.mqtt_version());
-
         let tok = Token::from_request(self, ServerRequest::Connect);
+        self.start_connect(opts, tok)
+    }
+
+    // Sends the connect request to the C library, and stores the options
+    // and version for the client if it's accepted.
+    //
+    // The C library rejects a connect while another is in progress. The
+    // options and version are then left as they were, since the C library
+    // is still using the old options: it keeps the HTTP headers by pointer.
+    // Moving the options is fine, since their data is pinned on the heap.
+    fn start_connect(&self, mut opts: ConnectOptions, tok: ConnectToken) -> ConnectToken {
         opts.set_token(tok.clone());
-
         debug!("Connect options: {:?}", opts);
-        let mut lkopts = self.inner.opts.lock().unwrap();
-        *lkopts = opts;
 
-        let rc = unsafe { ffi::MQTTAsync_connect(self.inner.handle, &lkopts.copts) };
+        // Hold the lock so that concurrent connects store their options
+        // in the order the C library got them.
+        let mut lkopts = self.inner.opts.lock().unwrap();
+
+        // Set the version first, as a callback could publish before the
+        // C call returns.
+        let ver = opts.mqtt_version() as u32;
+        let prev_ver = self.inner.mqtt_version.swap(ver, Ordering::SeqCst);
+
+        let rc = unsafe { ffi::MQTTAsync_connect(self.inner.handle, &opts.copts) };
 
         if rc != 0 {
-            mem::drop(unsafe { Token::from_raw(lkopts.copts.context) });
+            // Unless the connect in progress has set it since.
+            let _ = self.inner.mqtt_version.compare_exchange(
+                ver,
+                prev_ver,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            mem::drop(unsafe { Token::from_raw(opts.copts.context) });
             return ConnectToken::from_error(rc);
         }
 
+        *lkopts = opts;
         tok
     }
 
@@ -526,13 +552,14 @@ impl AsyncClient {
     /// * `success_cb` The callback for a successful connection.
     /// * `failure_cb` The callback for a failed connection attempt.
     ///
-    /// If the client is already connected, the request is ignored, and the
-    /// token completes immediately with an [`Error::CommandIgnored`] error.
-    /// Neither callback is called.
+    /// If the client is already connected, or another connect is in
+    /// progress, the request is ignored, and the token completes immediately
+    /// with an [`Error::CommandIgnored`] error. Neither callback is called.
+    /// See [`connect()`](Self::connect).
     ///
     pub fn connect_with_callbacks<FS, FF>(
         &self,
-        mut opts: ConnectOptions,
+        opts: ConnectOptions,
         success_cb: FS,
         failure_cb: FF,
     ) -> ConnectToken
@@ -564,22 +591,8 @@ impl AsyncClient {
             return ConnectToken::from(err);
         }
 
-        self.set_mqtt_version(opts.mqtt_version());
-
         let tok = Token::from_client(self, ServerRequest::Connect, success_cb, failure_cb);
-        opts.set_token(tok.clone());
-
-        let mut lkopts = self.inner.opts.lock().unwrap();
-        *lkopts = opts;
-
-        let rc = unsafe { ffi::MQTTAsync_connect(self.inner.handle, &lkopts.copts) };
-
-        if rc != 0 {
-            mem::drop(unsafe { Token::from_raw(lkopts.copts.context) });
-            return ConnectToken::from_error(rc);
-        }
-
-        tok
+        self.start_connect(opts, tok)
     }
 
     /// Attempts to reconnect to the broker.
