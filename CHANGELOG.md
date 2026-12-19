@@ -9,14 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [v0.14.2](https://github.com/eclipse/paho.mqtt.rust/compare/v0.14.1..v0.14.2) - Unreleased
 
-This release replaces v0.14.1, which changed how a disconnect from the server is reported. It restores the v0.14.0 behavior.
+This release replaces v0.14.1, which accidentally changed how a disconnect from the server is reported. It restores the v0.14.0 behavior.
 
-- [#195](https://github.com/eclipse-paho/paho.mqtt.rust/issues/195) mqtt v5 subscriber disconnect problem
-    - With Paho C v1.3.17, a DISCONNECT packet from a v5 server was reported twice. `start_consuming()` and `get_stream()` got two `None` values, and `start_consuming_events()` and `get_event_stream()` got `Disconnected` and then `ConnectionLost`. An application that reconnected on the first one got the second while connected, and a loop like `while let Err(_) = cli.reconnect().await` retried forever with `CommandIgnored`. Each disconnect is now reported once, as in v0.14.0.
-    - With both a disconnected and a connection lost callback, only the disconnected callback is called for a DISCONNECT, as in v0.14.0. v0.14.1 called both, and its notes suggested reconnecting from the connection lost callback. An application that followed that advice should reconnect from the disconnected callback as well.
-    - The disconnected callback is now called after the connection is closed, so `is_connected()` is false, and it can call `reconnect()`. Before, the client was still connected, and `reconnect()` failed with `CommandIgnored`. This needs Paho C v1.3.17. With an older library, the callback is called immediately, as before.
-    - With only a connection lost callback, it's now called for a DISCONNECT. v0.14.0 never notified such an application. This needs Paho C v1.3.17.
-    - `set_disconnected_callback()` works without the other callbacks. The connected and connection lost C handlers are always registered, and `remove_connected_callback()` and `remove_connection_lost_callback()` only remove the application's callback.
 - The MQTT version from the create options is now used and checked as in the C++ library (v1.7.0). A client created for v5 that published before connecting, then connected as v3, sent its saved messages again on every restart. The C library saved them under v5 names, and tried to remove v3 ones.
     - Connect options without a version (`ConnectOptions::new()`, `new_ws()`, the builder's `new()` and `new_ws()`, or `connect(None)`) use the version set with `CreateOptionsBuilder::mqtt_version()`. Before, they used v3.x. For v5, a v3 persistent session (`clean_session(false)`) becomes a v5 session that doesn't start clean and doesn't expire, unless the options set a session expiry interval. Without a version in the create options, they still use v3.x.
     - If the client can publish before connecting (`send_while_disconnected()` and `allow_disconnected_send_at_anytime()`), a version set in the create options is locked. Connecting with another version fails with `Error::WrongMqttVersion`. Any v3.x (`MqttVersion::Default`) matches a specific v3 version.
@@ -27,8 +21,18 @@ This release replaces v0.14.1, which changed how a disconnect from the server is
     - The options of the connect in progress were dropped, including the WebSocket HTTP headers, which the C library was still using: a use-after-free.
     - `reconnect()` then used the rejected options, and `mqtt_version()` reported the rejected version.
 - With user persistence, QoS 1 and 2 publishes never completed if the store's `ClientPersistence::remove()` returned an error for a missing key, as the store in the `async_persist_publish` example does. The C library asks to remove every key that it might have used for an acknowledged message. Removing a missing key is now treated as a success, even if `remove()` fails. A failure is still reported if `contains_key()` says the key is still there.
+- [#195](https://github.com/eclipse-paho/paho.mqtt.rust/issues/195) mqtt v5 subscriber disconnect problem
+	- With Paho C v1.3.17, a DISCONNECT packet from a v5 server was reported twice. `start_consuming()` and `get_stream()` got two `None` values, and `start_consuming_events()` and `get_event_stream()` got `Disconnected` and then `ConnectionLost`. An application that reconnected on the first one got the second while connected, and a loop like `while let Err(_) = cli.reconnect().await` retried forever with `CommandIgnored`. Each disconnect is now reported once, as in v0.14.0.
+	- With both a disconnected and a connection lost callback, only the disconnected callback is called for a DISCONNECT, as in v0.14.0. v0.14.1 called both, and its notes suggested reconnecting from the connection lost callback. An application that followed that advice should reconnect from the disconnected callback as well.
+	- The disconnected callback is now called after the connection is closed, so `is_connected()` is false, and it can call `reconnect()`. Before, the client was still connected, and `reconnect()` failed with `CommandIgnored`. This needs Paho C v1.3.17. With an older library, the callback is called immediately, as before.
+	- With only a connection lost callback, it's now called for a DISCONNECT. v0.14.0 never notified such an application. This needs Paho C v1.3.17.
+	- `set_disconnected_callback()` works without the other callbacks. The connected and connection lost C handlers are always registered, and `remove_connected_callback()` and `remove_connection_lost_callback()` only remove the application's callback.
 
-## [v0.14.1](https://github.com/eclipse/paho.mqtt.rust/compare/v0.14.0..v0.14.1) - (2026-12-14)
+
+## [v0.14.1](https://github.com/eclipse/paho.mqtt.rust/compare/v0.14.0..v0.14.1) - (2026-12-14) **Yanked**
+
+This release was yanked because it accidentally changed how a disconnect from the server is reported.
+This was due to an unreported change in the Paho C v1.3.17 release.
 
 - Support for Paho C v1.3.17, via paho-mqtt-sys v0.11.1
     - [Release Notes C v1.3.17](https://github.com/eclipse-paho/paho.mqtt.c/releases/tag/v1.3.17)

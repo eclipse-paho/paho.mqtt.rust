@@ -1,6 +1,6 @@
 [package]
 name = "paho-mqtt"
-version = "0.14.1"
+version = "0.14.2"
 edition = "2021"
 rust-version = "1.75.0"
 authors = ["Frank Pagliughi <fpagliughi@mindspring.com>"]
@@ -19,8 +19,7 @@ bundled = ["paho-mqtt-sys/bundled"]
 build_bindgen = ["paho-mqtt-sys/build_bindgen"]
 ssl = ["paho-mqtt-sys/ssl"]
 vendored-ssl = ["paho-mqtt-sys/vendored-ssl"]
-# Runs the tests that need an MQTT server on localhost:1883 (and 9001 for
-# WebSockets). See the comments at the top of the files in tests/.
+# These tests need an MQTT server on localhost:1883 (and 9001 for WebSockets).
 broker-tests = []
 
 [dependencies]
