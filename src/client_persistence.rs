@@ -437,7 +437,7 @@ mod tests {
 
     #[test]
     fn test_remove() {
-        let mut persist: Box<dyn ClientPersistence> = Box::new(TestPersistence::default());
+        let mut persist: Box<dyn ClientPersistence> = Box::<TestPersistence>::default();
         persist.put("s-1", vec![b"abc"]).unwrap();
 
         assert_eq!(remove(&mut persist, "s-1"), PERSISTENCE_SUCCESS);
@@ -447,7 +447,7 @@ mod tests {
     // The C library removes keys that were never stored.
     #[test]
     fn test_remove_missing_key() {
-        let mut persist: Box<dyn ClientPersistence> = Box::new(TestPersistence::default());
+        let mut persist: Box<dyn ClientPersistence> = Box::<TestPersistence>::default();
         assert_eq!(remove(&mut persist, "sc-1"), PERSISTENCE_SUCCESS);
     }
 

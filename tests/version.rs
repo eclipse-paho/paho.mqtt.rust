@@ -216,7 +216,7 @@ fn connect_none(create: Option<u32>, expected: mqtt::MqttVersion) {
 
     let mut bld = mqtt::CreateOptionsBuilder::new()
         .server_uri(SERVER)
-        .client_id(&id);
+        .client_id(id);
     if let Some(ver) = create {
         bld = bld.mqtt_version(ver);
     }
