@@ -28,6 +28,7 @@ This release replaces v0.14.1, which accidentally changed how a disconnect from 
 	- With only a connection lost callback, it's now called for a DISCONNECT. v0.14.0 never notified such an application. This needs Paho C v1.3.17.
 	- `set_disconnected_callback()` works without the other callbacks. The connected and connection lost C handlers are always registered, and `remove_connected_callback()` and `remove_connection_lost_callback()` only remove the application's callback.
 - An incoming message with a topic that isn't valid UTF-8, or contains a NUL character, is now dropped, with an error in the log. The Paho C library doesn't check incoming topics, and such a message from the server made the client panic in the C callback, which aborts the process.
+- Getting a binary or string property from a set of `Properties` no longer wraps the memory owned by the C library in a `Vec`, which is undefined behavior. It's now copied from a slice. `Property::clone()` also copies binary data and strings directly.
 
 
 ## [v0.14.1](https://github.com/eclipse/paho.mqtt.rust/compare/v0.14.0..v0.14.1) - (2026-12-14) **Yanked**

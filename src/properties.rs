@@ -26,10 +26,10 @@
 use std::{
     any::{Any, TypeId},
     convert::TryFrom,
-    ffi::CString,
+    ffi::{CStr, CString},
     mem,
     os::raw::{c_char, c_int},
-    ptr,
+    ptr, slice,
 };
 
 use crate::{errors::Result, ffi};
@@ -518,12 +518,9 @@ impl Property {
             return Err(INVALID_PROPERTY_ID.into());
         }
 
-        let mut v = bin.into();
-        v.shrink_to_fit();
-
+        let v = bin.into();
         let n = v.len();
-        let p = v.as_mut_ptr() as *mut c_char;
-        mem::forget(v);
+        let p = unsafe { copy_binary(v.as_ptr() as *const c_char, n) };
 
         Ok(Property::new_string_binary(code, p, n, ptr::null_mut(), 0))
     }
@@ -570,27 +567,19 @@ impl Property {
             let n = cprop.value.__bindgen_anon_1.data.len as usize;
 
             match typ {
+                // The C library owns the memory in `cprop`, so this makes
+                // copies for the new property to own.
                 BinaryData => {
                     if pdata.is_null() {
                         return Err(INVALID_PROPERTY_ID.into());
                     }
-                    let v = Vec::from_raw_parts(pdata, n, n);
-                    let mut vc = v.clone();
-                    pdata = vc.as_mut_ptr() as *mut c_char;
-                    mem::forget(v);
-                    mem::forget(vc);
+                    pdata = copy_binary(pdata, n);
                 }
                 Utf8EncodedString => {
                     if pdata.is_null() {
                         return Err(INVALID_PROPERTY_ID.into());
                     }
-                    let v = Vec::from_raw_parts(pdata as *mut u8, n, n);
-                    let sr = CString::new(v.clone());
-                    if sr.is_err() {
-                        return Err(INVALID_PROPERTY_ID.into());
-                    }
-                    pdata = sr.unwrap().into_raw();
-                    mem::forget(v);
+                    pdata = copy_string(pdata, n).ok_or(INVALID_PROPERTY_ID)?;
                 }
                 Utf8StringPair => {
                     let pvalue = cprop.value.__bindgen_anon_1.value.data;
@@ -598,22 +587,16 @@ impl Property {
                         return Err(INVALID_PROPERTY_ID.into());
                     }
 
-                    let v = Vec::from_raw_parts(pdata as *mut u8, n, n);
-                    let sr = CString::new(v.clone());
-                    if sr.is_err() {
-                        return Err(INVALID_PROPERTY_ID.into());
-                    }
-                    pdata = sr.unwrap().into_raw();
-                    mem::forget(v);
-
-                    let n = cprop.value.__bindgen_anon_1.value.len as usize;
-                    let v = Vec::from_raw_parts(pvalue as *mut u8, n, n);
-                    let sr = CString::new(v.clone());
-                    if sr.is_err() {
-                        return Err(INVALID_PROPERTY_ID.into());
-                    }
-                    cprop.value.__bindgen_anon_1.value.data = sr.unwrap().into_raw();
-                    mem::forget(v);
+                    let nvalue = cprop.value.__bindgen_anon_1.value.len as usize;
+                    let pvalue = copy_string(pvalue, nvalue).ok_or(INVALID_PROPERTY_ID)?;
+                    pdata = match copy_string(pdata, n) {
+                        Some(p) => p,
+                        None => {
+                            drop(CString::from_raw(pvalue));
+                            return Err(INVALID_PROPERTY_ID.into());
+                        }
+                    };
+                    cprop.value.__bindgen_anon_1.value.data = pvalue;
                 }
                 _ => (),
             }
@@ -819,6 +802,28 @@ impl Property {
     }
 }
 
+// Copies `n` bytes of binary data into a new allocation for a property to
+// own. The property frees it in `drop()` as a `Vec` with a capacity of `n`,
+// so this uses a boxed slice, whose capacity is always its length.
+unsafe fn copy_binary(p: *const c_char, n: usize) -> *mut c_char {
+    let v: Box<[u8]> = if p.is_null() || n == 0 {
+        Box::default()
+    }
+    else {
+        slice::from_raw_parts(p as *const u8, n).into()
+    };
+    Box::into_raw(v) as *mut u8 as *mut c_char
+}
+
+// Copies a string of `n` bytes, which may not have a NUL terminator, into
+// a new `CString` for a property to own. This fails if the string contains
+// a NUL character.
+unsafe fn copy_string(p: *const c_char, n: usize) -> Option<*mut c_char> {
+    CString::new(slice::from_raw_parts(p as *const u8, n))
+        .ok()
+        .map(CString::into_raw)
+}
+
 impl Drop for Property {
     /// Drops the property.
     /// For string any binary types, the heap memory will be freed.
@@ -865,31 +870,25 @@ impl Clone for Property {
         unsafe {
             match self.property_type() {
                 PropertyType::BinaryData => {
-                    // TODO: Can we just do a low-level mem copy?
                     let n = cprop.value.__bindgen_anon_1.data.len as usize;
-                    let v = Vec::from_raw_parts(cprop.value.__bindgen_anon_1.data.data, n, n);
-                    let mut vc = v.clone();
-                    let p = vc.as_mut_ptr() as *mut c_char;
-                    cprop.value.__bindgen_anon_1.data.data = p;
-                    mem::forget(v);
-                    mem::forget(vc);
+                    cprop.value.__bindgen_anon_1.data.data =
+                        copy_binary(cprop.value.__bindgen_anon_1.data.data, n);
                 }
                 PropertyType::Utf8EncodedString => {
-                    let s = CString::from_raw(cprop.value.__bindgen_anon_1.data.data);
-                    let sc = s.clone();
-                    let _ = s.into_raw();
-                    cprop.value.__bindgen_anon_1.data.data = sc.into_raw();
+                    cprop.value.__bindgen_anon_1.data.data =
+                        CStr::from_ptr(cprop.value.__bindgen_anon_1.data.data)
+                            .to_owned()
+                            .into_raw();
                 }
                 PropertyType::Utf8StringPair => {
-                    let s = CString::from_raw(cprop.value.__bindgen_anon_1.data.data);
-                    let sc = s.clone();
-                    cprop.value.__bindgen_anon_1.data.data = sc.into_raw();
-                    let _ = s.into_raw();
-
-                    let s = CString::from_raw(cprop.value.__bindgen_anon_1.value.data);
-                    let sc = s.clone();
-                    cprop.value.__bindgen_anon_1.value.data = sc.into_raw();
-                    let _ = s.into_raw();
+                    cprop.value.__bindgen_anon_1.data.data =
+                        CStr::from_ptr(cprop.value.__bindgen_anon_1.data.data)
+                            .to_owned()
+                            .into_raw();
+                    cprop.value.__bindgen_anon_1.value.data =
+                        CStr::from_ptr(cprop.value.__bindgen_anon_1.value.data)
+                            .to_owned()
+                            .into_raw();
                 }
                 _ => (),
             }
@@ -1473,7 +1472,7 @@ mod tests {
         let val = "replies/myqueue";
         let org_prop = Property::new_string(PropertyCode::ResponseTopic, val).unwrap();
 
-        let prop = org_prop;
+        let prop = org_prop.clone();
 
         unsafe {
             assert_eq!(prop.cprop.identifier, PropertyCode::ResponseTopic as Code);
@@ -1487,6 +1486,57 @@ mod tests {
             assert!(prop.cprop.value.__bindgen_anon_1.value.data.is_null());
             assert_eq!(prop.cprop.value.__bindgen_anon_1.value.len, 0);
         }
+    }
+
+    // Copies of each type of string and binary property, cloned, and
+    // copied out of a C properties struct, must own their own memory.
+    #[test]
+    fn test_copy_string_binary_properties() {
+        let bin = vec![0u8, 1, 2, 0xFF];
+        let mut props = Properties::new();
+        props
+            .push(Property::new_binary(PropertyCode::CorrelationData, bin.clone()).unwrap())
+            .unwrap();
+        props
+            .push(Property::new_string(PropertyCode::ResponseTopic, "replies/q").unwrap())
+            .unwrap();
+        props
+            .push(Property::new_string_pair(PropertyCode::UserProperty, "key", "val").unwrap())
+            .unwrap();
+
+        // Copied out of the C struct
+        let pbin = props.get(PropertyCode::CorrelationData).unwrap();
+        let pstr = props.get(PropertyCode::ResponseTopic).unwrap();
+        let ppair = props.get(PropertyCode::UserProperty).unwrap();
+        drop(props);
+
+        assert_eq!(pbin.get_binary(), Some(bin.clone()));
+        assert_eq!(pstr.get_string().as_deref(), Some("replies/q"));
+        assert_eq!(
+            ppair.get_string_pair(),
+            Some(("key".to_string(), "val".to_string()))
+        );
+
+        // Cloned
+        let (cbin, cstr, cpair) = (pbin.clone(), pstr.clone(), ppair.clone());
+        drop((pbin, pstr, ppair));
+
+        assert_eq!(cbin.get_binary(), Some(bin));
+        assert_eq!(cstr.get_string().as_deref(), Some("replies/q"));
+        assert_eq!(
+            cpair.get_string_pair(),
+            Some(("key".to_string(), "val".to_string()))
+        );
+
+        // Empty binary data
+        let empty = Property::new_binary(PropertyCode::CorrelationData, Vec::new()).unwrap();
+        assert_eq!(empty.clone().get_binary(), Some(Vec::new()));
+
+        let mut props = Properties::new();
+        props.push(empty).unwrap();
+        let prop = props.get(PropertyCode::CorrelationData).unwrap();
+        assert_eq!(prop.get_binary(), Some(Vec::new()));
+        assert_eq!(prop.clone().get_binary(), Some(Vec::new()));
     }
 
     /////////////////////////////////////////////////////////////////////////
