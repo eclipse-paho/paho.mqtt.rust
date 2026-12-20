@@ -60,7 +60,7 @@ jobs:
       - uses: ./.github/actions/msrv-resolve
 
       - name: Clippy lints
-        run: cargo +${{ env.MSRV }} clippy --no-deps --all-targets -- -D warnings
+        run: cargo +${{ env.MSRV }} clippy --no-deps --all-targets --features broker-tests -- -D warnings
 
   test:
     name: Rust Tests (${{ matrix.target.os }}, ${{ matrix.rust }}, ${{ matrix.target.features }})

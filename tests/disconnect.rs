@@ -6,8 +6,8 @@
 // has a disconnected callback, only that should be called, after the
 // connection is closed.
 //
-// These need an MQTT server on localhost:1883 that supports v5, and only run
-// with the broker-tests feature:
+// These need an MQTT server on localhost:1883 that supports v5, and are only
+// built with the broker-tests feature:
 //
 //   cargo test --features broker-tests --test disconnect
 //
@@ -33,10 +33,6 @@ use std::{
 // The reconnect loop from #195. The second `None` from a DISCONNECT made
 // this retry `reconnect()` forever, getting `CommandIgnored`.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_stream_reconnect_loop() {
     let id = unique_id("loop");
     let topic = id.clone();
@@ -84,10 +80,6 @@ fn test_stream_reconnect_loop() {
 
 // start_consuming() gets one `None` for each DISCONNECT.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_consuming_one_none_per_disconnect() {
     let id = unique_id("consume");
 
@@ -109,10 +101,6 @@ fn test_consuming_one_none_per_disconnect() {
 
 // get_stream() gets one `None` for each DISCONNECT.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_stream_one_none_per_disconnect() {
     let id = unique_id("stream");
 
@@ -149,10 +137,6 @@ fn assert_disconnected(ev: Option<mqtt::Event>) {
 
 // start_consuming_events() gets only `Disconnected` for a DISCONNECT.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_consuming_events_only_disconnected() {
     let id = unique_id("consume-events");
 
@@ -181,10 +165,6 @@ fn test_consuming_events_only_disconnected() {
 
 // get_event_stream() gets only `Disconnected` for a DISCONNECT.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_event_stream_only_disconnected() {
     let id = unique_id("event-stream");
 
@@ -216,10 +196,6 @@ fn test_event_stream_only_disconnected() {
 
 // An event stream still reports a real lost connection, after a DISCONNECT.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_event_stream_connection_lost_after_disconnect() {
     let id = unique_id("event-lost");
     let proxy = Proxy::start();
@@ -287,10 +263,6 @@ const DISCONNECTED: &str = "disconnected SessionTakenOver, connected: false";
 // With both callbacks, only the disconnected one is called for a DISCONNECT.
 // It's called after the connection is closed, and reconnect() works from it.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_both_callbacks_only_disconnected() {
     let id = unique_id("both-callbacks");
 
@@ -355,19 +327,11 @@ fn disconnected_callback_only(stop_consuming: bool) {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_disconnected_callback_only() {
     disconnected_callback_only(false);
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_disconnected_callback_after_stop_consuming() {
     disconnected_callback_only(true);
 }
@@ -375,10 +339,6 @@ fn test_disconnected_callback_after_stop_consuming() {
 // With only a connection lost callback, it's called for a DISCONNECT.
 // Paho C before v1.3.17 didn't call it, so v0.14.0 never did.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_connection_lost_callback_only() {
     let id = unique_id("lost-only");
 
@@ -446,19 +406,11 @@ fn auto_reconnect(reconnect_in_callback: bool) {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_auto_reconnect() {
     auto_reconnect(false);
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_auto_reconnect_and_reconnect_in_callback() {
     auto_reconnect(true);
 }
@@ -467,10 +419,6 @@ fn test_auto_reconnect_and_reconnect_in_callback() {
 // when the connection lost callback is set after the DISCONNECT, and when
 // the connected callback was removed.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_connection_lost_after_disconnect() {
     let id = unique_id("lost");
     let proxy = Proxy::start();
@@ -512,10 +460,6 @@ fn test_connection_lost_after_disconnect() {
 
 // v3: a lost connection is reported once.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_v3_one_none_per_disconnect() {
     let id = unique_id("v3");
 

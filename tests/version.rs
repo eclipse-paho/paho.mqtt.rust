@@ -9,8 +9,8 @@
 // - Publishing before connect() with no version in the create options
 //   fails, since the C library would save the message with the wrong name.
 //
-// These need an MQTT server on localhost:1883 that supports v5, and only run
-// with the broker-tests feature:
+// These need an MQTT server on localhost:1883 that supports v5, and are only
+// built with the broker-tests feature:
 //
 //   cargo test --features broker-tests --test version
 //
@@ -104,28 +104,16 @@ fn publish_before_connect(version: u32) {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_publish_before_connect_any_v3() {
     publish_before_connect(mqtt::MQTT_VERSION_DEFAULT);
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_publish_before_connect_v3_1_1() {
     publish_before_connect(mqtt::MQTT_VERSION_3_1_1);
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_publish_before_connect_v5() {
     publish_before_connect(mqtt::MQTT_VERSION_5);
 }
@@ -133,10 +121,6 @@ fn test_publish_before_connect_v5() {
 // Without a version in the create options, publishing before connect()
 // fails and returns the message. Publishing right after connect() works.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_publish_before_connect_no_version() {
     let id = unique_id("offline-no-version");
     let store = MemPersistence::default();
@@ -169,10 +153,6 @@ fn test_publish_before_connect_no_version() {
 // A locked client rejects another version, and keeps its messages. It can
 // still connect with its own version, and then sends them.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_locked_version() {
     let id = unique_id("locked");
     let (sub, rx) = subscriber(&id);
@@ -211,10 +191,6 @@ fn test_locked_version() {
 
 // A client locked to any v3 can connect with a specific one.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_locked_any_v3() {
     let id = unique_id("locked-any-v3");
     let store = MemPersistence::default();
@@ -260,28 +236,16 @@ fn connect_none(create: Option<u32>, expected: mqtt::MqttVersion) {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_connect_none_v5() {
     connect_none(Some(mqtt::MQTT_VERSION_5), mqtt::MqttVersion::V5);
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_connect_none_v3_1_1() {
     connect_none(Some(mqtt::MQTT_VERSION_3_1_1), mqtt::MqttVersion::V3_1_1);
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_connect_none_no_version() {
     connect_none(None, mqtt::MqttVersion::V3_1_1);
 }
@@ -290,10 +254,6 @@ fn test_connect_none_no_version() {
 // v5 is still there after reconnecting. Without a session expiry
 // interval, a v5 server drops the session on disconnect.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_persistent_session_v5() {
     let id = unique_id("persistent-v5");
     let cli = new_client(SERVER, &id, mqtt::MQTT_VERSION_5);
@@ -326,10 +286,6 @@ fn test_persistent_session_v5() {
 // A client created for v3, which can't publish before connecting, can
 // connect with v5, as in the C++ library.
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_create_v3_connect_v5() {
     let id = unique_id("create-v3");
     let cli = new_client(SERVER, &id, mqtt::MQTT_VERSION_3_1_1);

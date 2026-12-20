@@ -261,7 +261,7 @@ Builds and runs the unit tests.
 
     $ cargo test --features broker-tests
 
-Also runs the integration tests in the _tests_ subdirectory, which need an MQTT v5 server on localhost:1883, with WebSockets on localhost:9001. Without the feature, they are reported as ignored.
+Also runs the integration tests in the _tests_ subdirectory, which need an MQTT v5 server on localhost:1883, with WebSockets on localhost:9001. Without the feature, they are not built.
 
     $ cargo doc
 

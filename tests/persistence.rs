@@ -5,8 +5,8 @@
 // have used for an acknowledged message, and used to never complete a
 // QoS 1 or 2 publish if any of the removals failed.
 //
-// These need an MQTT server on localhost:1883 that supports v5, and only run
-// with the broker-tests feature:
+// These need an MQTT server on localhost:1883 that supports v5, and are only
+// built with the broker-tests feature:
 //
 //   cargo test --features broker-tests --test persistence
 //
@@ -46,19 +46,11 @@ fn publish_all_qos(version: u32) {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_user_persistence_v3() {
     publish_all_qos(mqtt::MQTT_VERSION_3_1_1);
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "broker-tests"),
-    ignore = "needs an MQTT v5 server on localhost:1883; enable the broker-tests feature"
-)]
 fn test_user_persistence_v5() {
     publish_all_qos(mqtt::MQTT_VERSION_5);
 }

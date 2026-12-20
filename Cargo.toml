@@ -43,6 +43,27 @@ futures-util = "0.3"
 ctrlc = "3.2"
 smol = "2.0"
 
+# The tests that need an MQTT server are only built with the
+# 'broker-tests' feature.
+
+[[test]]
+name = "connect"
+required-features = ["broker-tests"]
+
+[[test]]
+name = "disconnect"
+required-features = ["broker-tests"]
+
+[[test]]
+name = "persistence"
+required-features = ["broker-tests"]
+
+[[test]]
+name = "version"
+required-features = ["broker-tests"]
+
+# Some examples are feature specific
+
 [[example]]
 name = "ssl_publish"
 required-features = ["ssl"]

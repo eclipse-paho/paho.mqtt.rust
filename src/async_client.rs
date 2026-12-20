@@ -3,7 +3,7 @@
 // This file is part of the Eclipse Paho MQTT Rust Client library.
 
 /*******************************************************************************
- * Copyright (c) 2017-2025 Frank Pagliughi <fpagliughi@mindspring.com>
+ * Copyright (c) 2017-2026 Frank Pagliughi <fpagliughi@mindspring.com>
  *
  * All rights reserved. This program and the accompanying materials
  * are made available under the terms of the Eclipse Public License v2.0
@@ -72,7 +72,7 @@ use std::{
     slice, str,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc, Mutex, Once, OnceLock,
+        Arc, Mutex, Once,
     },
     time::Duration,
 };
@@ -181,52 +181,6 @@ impl CallbackContext {
             }
             None => false,
         }
-    }
-}
-
-// Whether the C library calls connection lost after the disconnected
-// callback, and lets callbacks call API functions such as
-// `MQTTAsync_isConnected()`. Both are new in Paho C v1.3.17. In older
-// versions, an API call from a callback releases the library's lock while
-// the callback is still running. An application can link to an older,
-// installed library.
-fn c_lib_reports_lost_after_disconnect() -> bool {
-    static VAL: OnceLock<bool> = OnceLock::new();
-
-    *VAL.get_or_init(|| {
-        let ver = c_lib_version();
-        debug!("Paho C library version: {:?}", ver);
-        // If the version is unknown, report a disconnect immediately.
-        // A duplicate notification is better than a lost one.
-        ver.is_some_and(|ver| ver >= (1, 3, 17))
-    })
-}
-
-// Gets the version of the Paho C library, as (major, minor, patch).
-fn c_lib_version() -> Option<(u32, u32, u32)> {
-    let mut info = unsafe { ffi::MQTTAsync_getVersionInfo() };
-    if info.is_null() {
-        return None;
-    }
-
-    unsafe {
-        while !(*info).name.is_null() {
-            if CStr::from_ptr((*info).name).to_bytes() == b"Version" && !(*info).value.is_null() {
-                let ver = CStr::from_ptr((*info).value).to_str().ok()?;
-                return parse_version(ver);
-            }
-            info = info.add(1);
-        }
-    }
-    None
-}
-
-// Parses a version string like "1.3.17".
-fn parse_version(ver: &str) -> Option<(u32, u32, u32)> {
-    let mut it = ver.trim().split('.').map(|n| n.parse::<u32>());
-    match (it.next(), it.next(), it.next()) {
-        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch))) => Some((major, minor, patch)),
-        _ => None,
     }
 }
 
@@ -464,7 +418,7 @@ impl AsyncClient {
                 // first, since older versions shouldn't call is_connected()
                 // from a callback. Connection lost is only called if the
                 // client was connected.
-                if c_lib_reports_lost_after_disconnect() && cli.is_connected() {
+                if crate::c_lib_reports_lost_after_disconnect() && cli.is_connected() {
                     trace!("Saving the disconnect, to report from connection lost");
                     cbctx.pending_disconnect = Some((props, reason_code));
                 }
@@ -1856,27 +1810,6 @@ mod tests {
         );
         let retrieved = client.unwrap().server_uri();
         assert_eq!(retrieved, server_uri.to_string());
-    }
-
-    #[test]
-    fn test_parse_version() {
-        assert_eq!(parse_version("1.3.17"), Some((1, 3, 17)));
-        assert_eq!(parse_version(" 1.3.9\n"), Some((1, 3, 9)));
-        assert_eq!(parse_version("1.3"), None);
-        assert_eq!(parse_version("1.3.x"), None);
-        assert_eq!(parse_version(""), None);
-    }
-
-    #[test]
-    fn test_c_lib_version() {
-        let ver = c_lib_version().unwrap();
-        assert!(ver >= (1, 3, 0), "Unexpected C library version: {:?}", ver);
-
-        #[cfg(feature = "bundled")]
-        {
-            assert!(ver >= (1, 3, 17));
-            assert!(c_lib_reports_lost_after_disconnect());
-        }
     }
 
     // See: <https://github.com/eclipse-paho/paho.mqtt.rust/pull/257>
