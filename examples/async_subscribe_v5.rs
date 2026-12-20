@@ -137,9 +137,10 @@ fn main() {
                 // A "None" means we were disconnected. Try to reconnect...
                 println!("Lost connection. Attempting reconnect.");
                 while let Err(err) = cli.reconnect().await {
-                    println!("Error reconnecting: {}", err);
+                    println!("  Error reconnecting: {}", err);
                     smol::Timer::after(RECONN_RETRY_PERIOD).await;
                 }
+                println!("  Reconnected");
             }
         }
 

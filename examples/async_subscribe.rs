@@ -124,10 +124,10 @@ fn main() {
                 println!("Lost connection. Attempting reconnect...");
                 while let Err(err) = cli.reconnect().await {
                     rconn_attempt += 1;
-                    println!("Error reconnecting #{}: {}", rconn_attempt, err);
+                    println!("  Error reconnecting #{}: {}", rconn_attempt, err);
                     smol::Timer::after(RECONN_RETRY_PERIOD).await;
                 }
-                println!("Reconnected.");
+                println!("  Reconnected.");
             }
         }
 
