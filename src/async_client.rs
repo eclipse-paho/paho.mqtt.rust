@@ -324,31 +324,34 @@ impl AsyncClient {
     }
 
     // Low-level callback from the C library when the client is connected.
+    // This can be the initial connect or a reconnect (manual or automatic).
     // We just pass the call on to the handler registered with the client, if any.
     unsafe extern "C" fn on_connected(context: *mut c_void, _cause: *mut c_char) {
         debug!("Connected! Client {:?}", context);
 
-        if !context.is_null() {
-            let cli = AsyncClient::from_raw(context);
-            {
-                let mut cbctx = cli.inner.callback_context.lock().unwrap();
+        if context.is_null() {
+            return;
+        }
 
-                // A disconnect should have been reported from connection
-                // lost. If the C library didn't call it, report it late,
-                // rather than not at all.
-                if let Some((props, reason_code)) = cbctx.pending_disconnect.take() {
-                    warn!("Reporting a disconnect that wasn't followed by connection lost");
-                    cbctx.report_disconnect(&cli, props, reason_code);
-                }
+        let cli = AsyncClient::from_raw(context);
+        {
+            let mut cbctx = cli.inner.callback_context.lock().unwrap();
 
-                if let Some(ref mut cb) = cbctx.on_connected {
-                    trace!("Invoking connected callback");
-                    cb(&cli);
-                }
+            // A disconnect should have been reported from connection
+            // lost. If the C library didn't call it, report it late,
+            // rather than not at all.
+            if let Some((props, reason_code)) = cbctx.pending_disconnect.take() {
+                warn!("Reporting a disconnect that wasn't followed by connection lost");
+                cbctx.report_disconnect(&cli, props, reason_code);
             }
 
-            let _ = cli.into_raw();
+            if let Some(ref mut cb) = cbctx.on_connected {
+                trace!("Invoking connected callback");
+                cb(&cli);
+            }
         }
+
+        let _ = cli.into_raw();
     }
 
     // Low-level callback from the C library when the connection is lost.
@@ -356,39 +359,53 @@ impl AsyncClient {
     unsafe extern "C" fn on_connection_lost(context: *mut c_void, _cause: *mut c_char) {
         warn!("Connection lost. Client: {:?}", context);
 
-        if !context.is_null() {
-            let cli = AsyncClient::from_raw(context);
-            {
-                let mut cbctx = cli.inner.callback_context.lock().unwrap();
+        if context.is_null() {
+            return;
+        }
 
-                // For a DISCONNECT from the server, the application gets
-                // only one notification. If it has a disconnected callback,
-                // that is called, and not connection lost.
-                let reported = match cbctx.pending_disconnect.take() {
-                    Some((props, reason_code)) => cbctx.report_disconnect(&cli, props, reason_code),
-                    None => {
-                        // Push a None into the message stream to cleanly
-                        // shutdown any consumers.
-                        if let Some(ref mut cb) = cbctx.on_message_arrived {
-                            trace!("Invoking message callback with None");
-                            cb(&cli, None);
-                        }
-                        false
-                    }
-                };
+        let cli = AsyncClient::from_raw(context);
+        {
+            let mut cbctx = cli.inner.callback_context.lock().unwrap();
 
-                if !reported {
-                    if let Some(ref mut cb) = cbctx.on_connection_lost {
-                        trace!("Invoking connection lost callback");
-                        cb(&cli);
+            // For a DISCONNECT from the server, the application gets
+            // only one notification. If it has a disconnected callback,
+            // that is called, and not connection lost.
+            let reported = match cbctx.pending_disconnect.take() {
+                Some((props, reason_code)) => cbctx.report_disconnect(&cli, props, reason_code),
+                None => {
+                    // Push a None into the message stream to cleanly
+                    // shutdown any consumers.
+                    if let Some(ref mut cb) = cbctx.on_message_arrived {
+                        trace!("Invoking message callback with None");
+                        cb(&cli, None);
                     }
+                    false
+                }
+            };
+
+            if !reported {
+                if let Some(ref mut cb) = cbctx.on_connection_lost {
+                    trace!("Invoking connection lost callback");
+                    cb(&cli);
                 }
             }
-            let _ = cli.into_raw();
         }
+
+        let _ = cli.into_raw();
     }
 
-    // Low-level callback from the C library for when a disconnect packet arrives.
+    // Low-level callback from the C library for when a disconnect packet
+    // arrives.
+    //
+    // The client is still connected here, which makes it difficult for
+    // applications that might want to reconnect based on the reason code.
+    //
+    // Paho C v1.3.17 then calls connection lost, after it closes the
+    // connection. So we can save the disconnect info, and report it from
+    // connection lost after the connection is closed. This checks the
+    // version first, since older versions shouldn't call is_connected()
+    // from a callback. Connection lost is only called if the client was
+    // connected.
     unsafe extern "C" fn on_disconnected(
         context: *mut c_void,
         cprops: *mut ffi::MQTTProperties,
@@ -399,35 +416,34 @@ impl AsyncClient {
             reason, context
         );
 
-        if !context.is_null() {
-            let cli = AsyncClient::from_raw(context);
-            {
-                let reason_code = ReasonCode::from(reason);
-                let props = if cprops.is_null() {
-                    Properties::new()
-                }
-                else {
-                    Properties::from_c_struct(&*cprops)
-                };
-
-                let mut cbctx = cli.inner.callback_context.lock().unwrap();
-
-                // The client is still connected here. With Paho C v1.3.17,
-                // save the disconnect, and report it from connection lost,
-                // after the connection is closed. This checks the version
-                // first, since older versions shouldn't call is_connected()
-                // from a callback. Connection lost is only called if the
-                // client was connected.
-                if crate::c_lib_reports_lost_after_disconnect() && cli.is_connected() {
-                    trace!("Saving the disconnect, to report from connection lost");
-                    cbctx.pending_disconnect = Some((props, reason_code));
-                }
-                else {
-                    cbctx.report_disconnect(&cli, props, reason_code);
-                }
-            }
-            let _ = cli.into_raw();
+        if context.is_null() {
+            return;
         }
+
+        let cli = AsyncClient::from_raw(context);
+        {
+            let reason_code = ReasonCode::from(reason);
+            let props = if cprops.is_null() {
+                Properties::new()
+            }
+            else {
+                Properties::from_c_struct(&*cprops)
+            };
+
+            let mut cbctx = cli.inner.callback_context.lock().unwrap();
+
+            // Defer the report to connection lost, if the C library will call it
+            // so the app gets it after the client is disconnected.
+            if crate::c_lib_reports_lost_after_disconnect() && cli.is_connected() {
+                trace!("Saving the disconnect, to report from connection lost");
+                cbctx.pending_disconnect = Some((props, reason_code));
+            }
+            else {
+                cbctx.report_disconnect(&cli, props, reason_code);
+            }
+        }
+
+        let _ = cli.into_raw();
     }
 
     // Low-level callback from the C library when a message arrives from the broker.
@@ -456,19 +472,29 @@ impl AsyncClient {
                 let len = topic_len as usize;
                 let topic = if len == 0 {
                     // Zero-len topic means it's a NUL-terminated C string
-                    CStr::from_ptr(topic_name).to_owned()
+                    CStr::from_ptr(topic_name).to_bytes()
                 }
                 else {
-                    // If we get a len for the topic, then there's no NUL terminator.
-                    // TODO: Handle UTF-8 error(s)
-                    let tp =
-                        str::from_utf8(slice::from_raw_parts(topic_name as *mut u8, len)).unwrap();
-                    CString::new(tp).unwrap()
+                    // If we get a len for the topic, then there may not be
+                    // a NUL terminator, or there may be one inside it.
+                    slice::from_raw_parts(topic_name as *const u8, len)
                 };
-                let msg = Message::from_c_parts(topic, &*cmsg);
 
-                trace!("Invoking message callback");
-                cb(&cli, Some(msg));
+                // The C library doesn't check the topic of an incoming
+                // message, so a bad one from the server is dropped here.
+                match crate::incoming_topic(topic) {
+                    Some(topic) => {
+                        let msg = Message::from_c_parts(topic, &*cmsg);
+                        trace!("Invoking message callback");
+                        cb(&cli, Some(msg));
+                    }
+                    None => {
+                        error!(
+                            "Dropping an incoming message with an invalid topic: {:?}",
+                            String::from_utf8_lossy(topic)
+                        );
+                    }
+                }
             }
 
             let _ = cli.into_raw();

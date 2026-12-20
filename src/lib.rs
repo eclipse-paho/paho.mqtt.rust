@@ -128,7 +128,13 @@ pub use crate::topic_matcher::TopicMatcher;
 pub use crate::types::*; //...
 pub use crate::will_options::*; //{WillOptions, WillOptionsBuilder}; //{Result, Error, ErrorKind};
 
-use std::{any::Any, ffi::CStr, os::raw::c_int, sync::OnceLock};
+use std::{
+    any::Any,
+    ffi::{CStr, CString},
+    os::raw::c_int,
+    str,
+    sync::OnceLock,
+};
 
 mod macros;
 
@@ -207,6 +213,7 @@ use c_trace::{c_trace_level, on_c_trace};
 pub type UserData = Box<dyn Any + 'static + Send + Sync>;
 
 // --------------------------------------------------------------------------
+// Some FFI conversions to/from the C library types.
 
 /// Determines if the URI us for a secure connection.
 pub fn is_secure_uri(uri: &str) -> bool {
@@ -274,6 +281,14 @@ fn parse_version(ver: &str) -> Option<(u32, u32, u32)> {
     }
 }
 
+// Gets the topic of an incoming message from the bytes the C library gives
+// us. It must be UTF-8, and can't contain a NUL character
+// [MQTT-1.5.4-1, 1.5.4-2]. The C library doesn't check either one.
+fn incoming_topic(topic: &[u8]) -> Option<CString> {
+    str::from_utf8(topic).ok()?;
+    CString::new(topic).ok()
+}
+
 /////////////////////////////////////////////////////////////////////////////
 //                              Unit Tests
 /////////////////////////////////////////////////////////////////////////////
@@ -315,5 +330,25 @@ mod tests {
             assert!(ver >= (1, 3, 17));
             assert!(c_lib_reports_lost_after_disconnect());
         }
+    }
+
+    #[test]
+    fn test_incoming_topic() {
+        let topic = |b: &[u8]| incoming_topic(b).map(|t| t.into_string().unwrap());
+
+        assert_eq!(topic(b"test/topic").as_deref(), Some("test/topic"));
+        assert_eq!(
+            topic("caf\u{e9}/\u{1f600}".as_bytes()).as_deref(),
+            Some("caf\u{e9}/\u{1f600}")
+        );
+        assert_eq!(topic(b"").as_deref(), Some(""));
+
+        // Invalid UTF-8
+        assert_eq!(topic(b"test/\xff"), None);
+        assert_eq!(topic(b"test/\xc3"), None);
+
+        // A NUL character
+        assert_eq!(topic(b"test\0topic"), None);
+        assert_eq!(topic(b"test/topic\0"), None);
     }
 }

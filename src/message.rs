@@ -125,7 +125,8 @@ impl Message {
     ///
     /// # Arguments
     ///
-    /// * `topic` The topic on which the message is published.
+    /// * `topic` The topic on which the message is published. It must be
+    ///   valid UTF-8, since `topic()` returns it as a `&str`.
     /// * `msg` The message struct from the C library
     ///
     /// # Safety
@@ -155,7 +156,7 @@ impl Message {
         self.data
             .topic
             .to_str()
-            .expect("paho.mqtt.c already validated utf8")
+            .expect("a message topic is always valid UTF-8")
     }
 
     /// Gets the payload of the message.

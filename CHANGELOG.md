@@ -27,6 +27,7 @@ This release replaces v0.14.1, which accidentally changed how a disconnect from 
 	- The disconnected callback is now called after the connection is closed, so `is_connected()` is false, and it can call `reconnect()`. Before, the client was still connected, and `reconnect()` failed with `CommandIgnored`. This needs Paho C v1.3.17. With an older library, the callback is called immediately, as before.
 	- With only a connection lost callback, it's now called for a DISCONNECT. v0.14.0 never notified such an application. This needs Paho C v1.3.17.
 	- `set_disconnected_callback()` works without the other callbacks. The connected and connection lost C handlers are always registered, and `remove_connected_callback()` and `remove_connection_lost_callback()` only remove the application's callback.
+- An incoming message with a topic that isn't valid UTF-8, or contains a NUL character, is now dropped, with an error in the log. The Paho C library doesn't check incoming topics, and such a message from the server made the client panic in the C callback, which aborts the process.
 
 
 ## [v0.14.1](https://github.com/eclipse/paho.mqtt.rust/compare/v0.14.0..v0.14.1) - (2026-12-14) **Yanked**
