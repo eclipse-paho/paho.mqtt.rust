@@ -38,6 +38,8 @@ To keep up with the latest announcements for this project, follow:
 
 **Mastodon:** [@fpagliughi@fosstodon.org](https://fosstodon.org/@fpagliughi)
 
+**Bluesky:** [@fpagliughi.bsky.social](https://bsky.app/profile/fpagliughi.bsky.social)
+
 **EMail:** [Eclipse Paho Mailing List](https://accounts.eclipse.org/mailing-list/paho-dev)
 
 ### A full 100% Rust rewrite is Coming Soon!
@@ -189,7 +191,7 @@ To combine the two separate libraries into one universal binary please use the l
 
 ### Fully Static Builds with MUSL
 
-Using _musl_ would allow you to create fully-static applications that do not rely on any shared libraries... at all. You would need a _musl_ target for your Rust compiler, and the _musl_ build tools for your target ar well.
+Using _musl_ would allow you to create fully-static applications that do not rely on any shared libraries... at all. You would need a _musl_ target for your Rust compiler, and the _musl_ build tools for your target as well.
 
 Then you would be able to use Cargo to build your application, like:
 
@@ -205,7 +207,7 @@ First install the Rust compiler for _musl_ and the tools:
 Check the _musl_ compiler:
 
     $ musl-gcc --version
-    cc (Ubuntu 7.5.0-3ubuntu1~18.04) 7.5.0
+    x86_64-linux-gnu-gcc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0
     ...
 
 Building without SSL is like this:
@@ -219,12 +221,12 @@ When using SSL/TLS with _musl_, you need a static version of the OpenSSL library
 
     paho-mqtt = { version = "0.14", features=["vendored-ssl"] }
 
-When using _musl_ with OpenSSL, it appears that you also need to manually link with the C library. There are two ways to do this. First, you can create a simple `build.rs` for your application, specifying the link:
+When using _musl_ with OpenSSL on some older versions, it appears that you may also need to manually link with the C library. There are two ways to do this. First, you can create a simple `build.rs` for your application, specifying the link:
 
     fn is_musl() -> bool {
         std::env::var("CARGO_CFG_TARGET_ENV").unwrap() == "musl"
     }
-
+    
     fn main() {
         if is_musl() {
             // Required for OpenSSL with musl
@@ -236,6 +238,8 @@ The second option is to tell Cargo to always link the C library when compiling f
 
     [target.x86_64-unknown-linux-musl]
     rustflags = ["-C", "link-arg=-lc"]
+
+Note that this may no longer be required with recent tools on most platforms. Try the build first, and only apply one of these work-arounds if needed.
 
 ### Minimum Supported Rust Version (MSRV)
 
