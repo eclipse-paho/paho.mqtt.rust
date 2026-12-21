@@ -10,7 +10,7 @@ use futures_timer::Delay;
 use paho_mqtt as mqtt;
 use std::{
     collections::HashMap,
-    io,
+    io::{self, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{Arc, Mutex},
     thread,
@@ -210,5 +210,39 @@ impl Proxy {
         for s in self.conns.lock().unwrap().drain(..) {
             let _ = s.shutdown(Shutdown::Both);
         }
+    }
+}
+
+// A fake MQTT v3 server that accepts each connection, but never
+// acknowledges anything, so a QoS 1 or 2 publish stays in flight.
+pub struct UnackingServer {
+    port: u16,
+}
+
+impl UnackingServer {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        thread::spawn(move || {
+            for mut cli in listener.incoming().flatten() {
+                thread::spawn(move || {
+                    // Read the CONNECT, and accept it with a v3 CONNACK.
+                    let mut buf = [0u8; 1024];
+                    if !matches!(cli.read(&mut buf), Ok(n) if n > 0) {
+                        return;
+                    }
+                    let _ = cli.write_all(&[0x20, 0x02, 0x00, 0x00]);
+                    // Then ignore everything.
+                    while matches!(cli.read(&mut buf), Ok(n) if n > 0) {}
+                });
+            }
+        });
+
+        Self { port }
+    }
+
+    pub fn uri(&self) -> String {
+        format!("tcp://127.0.0.1:{}", self.port)
     }
 }

@@ -253,13 +253,11 @@ impl AsyncClient {
             }
         };
 
-        // The C client, when created for v5, can connect with any version.
-        // But if messages can be queued before connecting, it needs the
-        // actual version from the start. It names the messages in
-        // persistence by version, and would never remove them if it changed.
-        if !version_locked {
-            opts.copts.MQTTVersion = ffi::MQTTVERSION_5 as c_int;
-        }
+        // The C client is created with the version from the create options,
+        // which is v5 if the application didn't set one. A v5 client can
+        // connect with any version. The C library also restores the
+        // messages in persistence with this version, and sends them again
+        // with it, so a client created for v3 must be created as v3.
 
         debug!("Creating client with persistence: {}", ptype);
 

@@ -390,6 +390,9 @@ impl CreateOptionsBuilder {
     /// If this isn't set, the client can connect with any version, and
     /// connect options without a version use v3.x.
     ///
+    /// A client created for v3 can't connect with v5. The Paho C library
+    /// refuses it with [`Error::WrongMqttVersion`](crate::Error::WrongMqttVersion).
+    ///
     /// If the client can publish before it connects, with
     /// [`send_while_disconnected()`](Self::send_while_disconnected) and
     /// [`allow_disconnected_send_at_anytime()`](Self::allow_disconnected_send_at_anytime),

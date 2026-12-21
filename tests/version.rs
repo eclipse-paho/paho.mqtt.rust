@@ -283,16 +283,21 @@ fn test_persistent_session_v5() {
     cli.disconnect(None).wait_for(TIMEOUT).unwrap();
 }
 
-// A client created for v3, which can't publish before connecting, can
-// connect with v5, as in the C++ library.
+// The C library won't let a client created for v3 connect with v5. It's
+// created as v3, since the C library restores the messages in persistence
+// with the version the client was created with.
 #[test]
 fn test_create_v3_connect_v5() {
     let id = unique_id("create-v3");
     let cli = new_client(SERVER, &id, mqtt::MQTT_VERSION_3_1_1);
 
-    cli.connect(conn_opts(mqtt::MQTT_VERSION_5))
-        .wait_for(TIMEOUT)
-        .unwrap();
-    assert_eq!(cli.mqtt_version(), mqtt::MqttVersion::V5);
-    cli.disconnect(None).wait_for(TIMEOUT).unwrap();
+    let res = cli
+        .connect(conn_opts(mqtt::MQTT_VERSION_5))
+        .wait_for(TIMEOUT);
+    assert!(
+        matches!(res, Err(mqtt::Error::WrongMqttVersion)),
+        "Unexpected result: {:?}",
+        res
+    );
+    assert_eq!(cli.mqtt_version(), mqtt::MqttVersion::V3_1_1);
 }

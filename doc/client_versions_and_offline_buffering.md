@@ -41,7 +41,7 @@ The version can be set in two places: the create options, for the client, and th
 The version in the create options is the client's version. Set it with `CreateOptionsBuilder::mqtt_version()`, or start with `CreateOptionsBuilder::new_v3()` for any v3.x.
 
 - **Not set:** the client can connect with any version. Connect options that don't set a version connect with v3.x.
-- **Set:** connect options that don't set a version connect with this one. Connect options that set a version still use theirs, unless the version is locked (see [Publishing at any time](#publishing-at-any-time)).
+- **Set:** connect options that don't set a version connect with this one. Connect options that set a version still use theirs, unless the version is locked (see [Publishing at any time](#publishing-at-any-time)). But a client created for v3 can't connect with v5: the Paho C library refuses it with `Error::WrongMqttVersion`.
 
 `AsyncClient::mqtt_version()` returns the version of the current or most recent connection. Before `connect()` is called, it returns the version from the create options, which is v5 if it wasn't set.
 
@@ -163,7 +163,7 @@ Note that the Paho C library doesn't let a client that has connected with v3 the
 | v5 | v3.1.1 | v3.1.1, or **`WrongMqttVersion`** if the version is locked |
 | v3.1.1 | Not set | v3.1.1 |
 | v3.1.1 | Any v3.x | v3.1.1 |
-| v3.1.1 | v5 | v5, or **`WrongMqttVersion`** if the version is locked |
+| v3.1.1 | v5 | **`WrongMqttVersion`**: the C library refuses it |
 | Any v3.x | v3.1.1 | v3.1.1, even if the version is locked |
 
 
