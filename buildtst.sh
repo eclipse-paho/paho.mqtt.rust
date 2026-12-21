@@ -25,7 +25,7 @@ for VER in stable ${MSRV} ; do
     printf "\n\nChecking default features for version: %s...\n" "${VER}"
     cargo clean && \
         cargo +${VER} check && \
-        cargo +${VER} test
+        cargo +${VER} test --features=broker-tests
     [ "$?" -ne 0 ] && exit 1
 done
 
@@ -49,7 +49,7 @@ for VER in stable ${MSRV} ; do
         printf "\n\nBuilding with feature(s) [%s] for version: %s...\n" "${FEATURE}" "${VER}"
         cargo clean && \
             cargo +${VER} check --no-default-features --features="$FEATURE" && \
-            cargo +${VER} test --no-default-features --features="$FEATURE"
+            cargo +${VER} test --no-default-features --features="$FEATURE,broker-tests"
         [ "$?" -ne 0 ] && exit 1
     done
 done
