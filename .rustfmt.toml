@@ -1,2 +1,2 @@
-# A blank format spec ensures default formatting isn't accidentally overriden
+# A blank format spec ensures default formatting isn't accidentally overridden
 # by a contributor with a different default format file in their dev tree.

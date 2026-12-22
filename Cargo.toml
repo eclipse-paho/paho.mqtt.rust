@@ -23,7 +23,7 @@ A pure-Rust MQTT v5, v3.1.1, and v3.1 client.
 exclude = ["/bench"]
 
 [features]
-default = ["tokio"]
+default = ["tokio", "aws-lc"]
 tokio = ["dep:tokio", "_runtime"]
 smol = ["dep:smol", "_runtime"]
 smol-tls = ["smol", "dep:futures-rustls", "dep:rustls", "dep:rustls-pemfile", "dep:rustls-native-certs"]
@@ -33,6 +33,18 @@ openssl = ["dep:openssl", "dep:tokio-openssl", "tokio"]
 openssl-vendored = ["openssl", "openssl/vendored"]
 websocket = ["dep:tokio-tungstenite", "tokio"]
 serde = ["dep:serde", "paho-mqtt-codec/serde", "bytes/serde"]
+
+# The crypto provider for the rustls features (`tls`, `smol-tls`, and the
+# `wss://` they carry). Each does nothing unless one of those is on.
+#   aws-lc  aws-lc-rs; the default.
+#   ring    ring, which cross-builds to more targets with a C compiler alone.
+#           With `aws-lc` also on, `ring` is used, but aws-lc-rs is still
+#           built: turn off the default features to leave it out.
+#   fips    aws-lc-rs's FIPS-validated module. Needs CMake and Go to build,
+#           and cannot be combined with `ring`.
+aws-lc = ["rustls?/aws_lc_rs", "rustls?/prefer-post-quantum"]
+ring = ["rustls?/ring"]
+fips = ["aws-lc", "rustls?/fips"]
 
 # Internal: set by both backends so that examples and tests which need *some*
 # runtime can say `required-features = ["_runtime"]`. `required-features` is an
@@ -55,11 +67,11 @@ log = "0.4"
 thiserror = "2.0"
 tokio = { version = "1.49", features = ["full"], optional = true }
 smol = { version = "2.0", optional = true }
-tokio-rustls = { version = "0.26", optional = true }
-futures-rustls = { version = "0.26", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"], optional = true }
+futures-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"], optional = true }
 async-tungstenite = { version = "0.27", optional = true }
 tokio-tungstenite = { version = "0.24", optional = true }
-rustls = { version = "0.23", features = ["ring"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
 rustls-native-certs = { version = "0.7", optional = true }
 openssl = { version = "0.10", optional = true }
@@ -70,7 +82,9 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 env_logger = "0.11"
 tempfile = "3"
 rcgen = "0.14"
-rustls = { version = "0.23", features = ["ring"] }
+# The test brokers are rustls servers, built on `ring` whatever provider the
+# client under test uses.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 tungstenite = "0.24"
 toml = "0.9"
 serde = "1.0"

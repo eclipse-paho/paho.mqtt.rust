@@ -108,7 +108,7 @@ A URI naming a transport the build does not support is refused when connecting, 
 
 ## Build Features
 
-Default: `tokio`.
+Default: `tokio`, `aws-lc`. [doc/build_features.md](doc/build_features.md) describes every feature, the combinations that do not build, and the choice of crypto provider in more detail.
 
 ### Tokio backend (default)
 
@@ -133,13 +133,31 @@ With `--no-default-features` there is no backend and so no client: `AsyncClient`
 | `smol-tls` | TLS via rustls; implies `smol` |
 | `smol-websocket` | WebSocket transport; implies `smol` |
 
-Select the smol backend by turning the default off:
+Select the smol backend by turning the default off, which also turns off the default crypto provider, so name one:
 
 ```toml
-paho-mqtt = { version = "2.0", default-features = false, features = ["smol", "smol-tls"] }
+paho-mqtt = { version = "2.0", default-features = false, features = ["smol", "smol-tls", "aws-lc"] }
 ```
 
 OpenSSL is tokio-only; use `smol-tls` for TLS with smol.
+
+### Crypto provider for rustls
+
+`tls` and `smol-tls` (and `wss://` over them) need one of these. They do nothing in a build without rustls.
+
+| Feature | Description |
+|---|---|
+| `aws-lc` *(default)* | [aws-lc-rs](https://docs.rs/aws-lc-rs), rustls's own default |
+| `ring` | [ring](https://docs.rs/ring), which cross-builds to more targets with only a C compiler |
+| `fips` | aws-lc-rs built with its FIPS-validated module; needs CMake and Go to build, and is Linux-tested |
+
+Using `ring` in place of the default needs the defaults turned off, or aws-lc-rs is still built (though `ring` is the one used):
+
+```toml
+paho-mqtt = { version = "2.0", default-features = false, features = ["tokio", "tls", "ring"] }
+```
+
+A rustls feature with no provider is a compile error, as is `fips` with `ring`, and `fips` without `tls` or `smol-tls`.
 
 ## Runtimes
 
@@ -155,7 +173,7 @@ One caveat worth knowing: with `Auto` inside an application runtime, *blocking* 
 
 ## TLS
 
-TLS is provided by [rustls](https://docs.rs/rustls) by default — pure Rust, nothing to install:
+TLS is provided by [rustls](https://docs.rs/rustls) by default, with its cryptography from aws-lc-rs or ring (see [the crypto provider features](#crypto-provider-for-rustls)). Both build their C and assembly sources with the C compiler Cargo finds; there are no system libraries to install:
 
 ```rust
 let tls = mqtt::TlsOptionsBuilder::new()
@@ -172,7 +190,7 @@ let conn_opts = mqtt::ConnectOptionsBuilder::new()
 - `enable_server_cert_auth` — whether the certificate chain is verified at all. Leave it on.
 - `verify` — whether the certificate must name the host you connected to. Turning it off keeps the chain check and waives only the identity check, for a broker reached by IP address or through a tunnel.
 
-The `openssl` feature swaps in the system OpenSSL with the same `TlsOptions` API. It exists for environments that require a FIPS-validated or organisation-supplied TLS stack. Password-protected private keys work only with OpenSSL; rustls cannot decrypt them.
+The `openssl` feature swaps in the system OpenSSL with the same `TlsOptions` API. It exists for environments that require an organisation-supplied TLS stack, or OpenSSL 3's own FIPS provider, which is configured in OpenSSL rather than in this crate. For a FIPS build with rustls, use the `fips` feature. Password-protected private keys work only with OpenSSL; rustls cannot decrypt them.
 
 ## MQTT v5
 

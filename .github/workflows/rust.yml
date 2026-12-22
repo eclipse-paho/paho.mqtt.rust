@@ -36,8 +36,12 @@ jobs:
           - "1.89.0"  # MSRV — keep in sync with env.MSRV
         features:
           - tokio
-          - tokio,tls,websocket,serde
-          - smol,smol-tls,smol-websocket,serde
+          - tokio,tls,websocket,serde,aws-lc
+          - smol,smol-tls,smol-websocket,serde,aws-lc
+          # The other rustls provider, for targets aws-lc-rs doesn't build
+          # on. `fips` is checked by the Clippy job, on Linux only.
+          - tokio,tls,ring
+          - smol,smol-tls,ring
         include:
           # OpenSSL backend is tokio-only; system OpenSSL on Linux,
           # vendored build elsewhere.
@@ -70,9 +74,13 @@ jobs:
       matrix:
         features:
           - tokio
-          - tokio,tls,websocket,serde
+          - tokio,tls,websocket,serde,aws-lc
           - openssl,websocket
-          - smol,smol-tls,smol-websocket,serde
+          - smol,smol-tls,smol-websocket,serde,aws-lc
+          - tokio,tls,websocket,ring
+          - smol,smol-tls,ring
+          - tokio,tls,fips
+          - smol,smol-tls,fips
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
@@ -96,7 +104,7 @@ jobs:
       # Not --all-features: that would enable both runtime backends, which is
       # a compile error. One pass per backend instead.
       - run: cargo doc --workspace --no-deps --features tokio,tls,websocket,serde
-      - run: cargo doc --workspace --no-deps --no-default-features --features smol,smol-tls,smol-websocket,serde
+      - run: cargo doc --workspace --no-deps --no-default-features --features smol,smol-tls,smol-websocket,serde,aws-lc
 
   test:
     name: Rust Unit Tests
@@ -112,8 +120,8 @@ jobs:
           - stable
           - "1.89.0"  # MSRV — keep in sync with env.MSRV
         features:
-          - tokio,tls,websocket,serde
-          - smol,smol-tls,smol-websocket,serde
+          - tokio,tls,websocket,serde,aws-lc
+          - smol,smol-tls,smol-websocket,serde,aws-lc
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master

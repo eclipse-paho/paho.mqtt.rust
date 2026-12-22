@@ -189,6 +189,27 @@ compile_error!(
      and `smol-websocket` imply `smol`)"
 );
 
+// The rustls features need a crypto provider, chosen by a feature of its own:
+// `aws-lc` (the default), `ring`, or `fips`. Turning off the default features
+// turns off `aws-lc` with them.
+#[cfg(all(
+    any(feature = "tls", feature = "smol-tls"),
+    not(any(feature = "aws-lc", feature = "ring"))
+))]
+compile_error!(
+    "`tls` and `smol-tls` need a crypto provider — enable `aws-lc` (the default), \
+     `ring`, or `fips`"
+);
+
+// FIPS mode is aws-lc-rs's validated module; with `ring` also on, `ring`
+// would be the provider in use.
+#[cfg(all(feature = "fips", feature = "ring"))]
+compile_error!("the `fips` and `ring` features are mutually exclusive");
+
+// `fips` applies to the rustls features; on its own it would change nothing.
+#[cfg(all(feature = "fips", not(any(feature = "tls", feature = "smol-tls"))))]
+compile_error!("`fips` applies to rustls — enable `tls` or `smol-tls` with it");
+
 #[cfg(any(feature = "tokio", feature = "smol"))]
 #[macro_use]
 extern crate log;

@@ -13,9 +13,10 @@ Version 2.0 is a rewrite of the library in pure Rust. It no longer depends on th
 
 ### Architecture
 
-- Pure Rust; no C compiler, CMake, or OpenSSL build step. The `bundled`, `build_bindgen`, `ssl`, and `vendored-ssl` features no longer exist.
+- Pure Rust, apart from the crypto library under rustls (aws-lc-rs or ring), which builds with the C compiler Cargo finds; no CMake or OpenSSL build step, except for the `fips` and `openssl-vendored` features. The `bundled`, `build_bindgen`, `ssl`, and `vendored-ssl` features no longer exist.
 - Selectable internal async runtime: `tokio` (default) or `smol`. The public API is unchanged by the choice and contains no `async fn`; `AsyncClient` still returns eagerly started `Token<T>` futures and `Client` still blocks on them.
 - Transports: TCP, Unix-domain sockets, TLS via rustls (`tls` / `smol-tls`) or OpenSSL (`openssl`, `openssl-vendored`; tokio only), WebSocket and WebSocket-over-TLS (`websocket` / `smol-websocket`).
+- **The rustls crypto provider is a feature of its own:** `aws-lc` (aws-lc-rs, on by default), `ring`, or `fips` (aws-lc-rs's FIPS-validated module; needs CMake and Go to build). `tls` and `smol-tls` need one: a build that turns off the default features must name a provider, e.g. `features = ["smol", "smol-tls", "aws-lc"]`, or it fails with a `compile_error!` saying so. `fips` with `ring`, and `fips` without a rustls feature, are also compile errors. With both `ring` and `aws-lc` on, `ring` is used; to leave aws-lc-rs out of the build, turn off the default features. Earlier v2 pre-releases used `ring`, and built aws-lc-rs as well through rustls's default features; now only the chosen provider is built.
 - **[Breaking]** MSRV is Rust 1.89; edition 2024.
 - **[Breaking]** Per-operation success/failure callbacks are removed. The connection-state callbacks (`connected`, `disconnected`) and the message callback remain, as do the sync and async event streams. `connection_lost` is folded into `disconnected`; see below.
 

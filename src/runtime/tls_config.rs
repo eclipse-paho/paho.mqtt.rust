@@ -230,23 +230,49 @@ impl rustls::client::danger::ServerCertVerifier for NoHostnameVerifier {
     }
 }
 
-/// Filters the ring provider's default cipher suites to those named in `spec`.
+/// The rustls crypto provider this build was made with, chosen by feature:
+/// aws-lc-rs's FIPS module under `fips`, otherwise `ring` if that is on, and
+/// otherwise aws-lc-rs, the default.
+///
+/// `ring` wins over `aws-lc` because it is only ever asked for explicitly,
+/// while `aws-lc` may be on only as a default. `fips` and `ring` together,
+/// and a rustls feature with neither provider, are compile errors in
+/// `lib.rs`.
+#[cfg(any(feature = "tls", feature = "smol-tls"))]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    #[cfg(feature = "fips")]
+    return rustls::crypto::default_fips_provider();
+
+    #[cfg(all(feature = "ring", not(feature = "fips")))]
+    return rustls::crypto::ring::default_provider();
+
+    #[cfg(all(feature = "aws-lc", not(any(feature = "ring", feature = "fips"))))]
+    return rustls::crypto::aws_lc_rs::default_provider();
+
+    // No provider: `lib.rs` has already refused the build, and this keeps
+    // that the only error reported.
+    #[cfg(not(any(feature = "aws-lc", feature = "ring")))]
+    unreachable!()
+}
+
+/// Filters a provider's cipher suites to those named in `spec`.
 ///
 /// `spec` is a colon- or comma-separated list of rustls suite names, e.g.
 /// `"TLS13_AES_256_GCM_SHA384:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"`.
 /// Matching is case-insensitive.  Returns an error if no names in `spec` match
-/// any suite offered by the ring provider.
+/// any suite in `suites`, which are the ones the build's provider offers.
 #[cfg(any(feature = "tls", feature = "smol-tls"))]
-fn filter_cipher_suites(spec: &str) -> Result<Vec<rustls::SupportedCipherSuite>> {
-    let provider = rustls::crypto::ring::default_provider();
+fn filter_cipher_suites(
+    suites: &[rustls::SupportedCipherSuite],
+    spec: &str,
+) -> Result<Vec<rustls::SupportedCipherSuite>> {
     let requested: std::collections::HashSet<String> = spec
         .split([':', ','])
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty())
         .collect();
 
-    let filtered: Vec<rustls::SupportedCipherSuite> = provider
-        .cipher_suites
+    let filtered: Vec<rustls::SupportedCipherSuite> = suites
         .iter()
         .filter(|cs| {
             let name = format!("{:?}", cs.suite()).to_ascii_uppercase();
@@ -333,9 +359,10 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
     }
 
     // ---- Crypto provider (cipher suites) ----
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = crypto_provider();
     if !tls.enabled_cipher_suites.is_empty() {
-        provider.cipher_suites = filter_cipher_suites(&tls.enabled_cipher_suites)?;
+        provider.cipher_suites =
+            filter_cipher_suites(&provider.cipher_suites, &tls.enabled_cipher_suites)?;
     }
 
     // ---- Protocol versions ----
@@ -556,6 +583,36 @@ mod tests {
     use super::*;
     use rustls::CertificateError;
     use std::io;
+
+    /// The provider is the one the features ask for. `fips` is the only one
+    /// a provider reports itself; the others are told apart by a key
+    /// exchange only aws-lc-rs offers.
+    #[test]
+    fn test_crypto_provider_follows_the_features() {
+        let provider = crypto_provider();
+        let has_mlkem = provider
+            .kx_groups
+            .iter()
+            .any(|kx| kx.name() == rustls::NamedGroup::X25519MLKEM768);
+
+        assert_eq!(provider.fips(), cfg!(feature = "fips"), "fips");
+        assert_eq!(has_mlkem, !cfg!(feature = "ring"), "aws-lc-rs, not ring");
+    }
+
+    /// Only suites the provider offers can be chosen, under their rustls
+    /// names, in any case.
+    #[test]
+    fn test_filter_cipher_suites_uses_the_providers_suites() {
+        let suites = crypto_provider().cipher_suites;
+        let got = filter_cipher_suites(&suites, "tls13_aes_128_gcm_sha256, NO_SUCH_SUITE").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].suite(),
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+        );
+
+        assert!(filter_cipher_suites(&suites, "NO_SUCH_SUITE").is_err());
+    }
 
     fn kind_of(err: io::Error) -> TlsErrorKind {
         match rustls_handshake_err(err) {
