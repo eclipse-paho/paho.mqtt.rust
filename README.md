@@ -277,7 +277,7 @@ Since the protocol is implemented in Rust, everything on the wire is visible at 
 
 ## Examples
 
-The `examples/` directory has small programs for most of what the library does: `async_publish`, `async_subscribe`, `sync_publish`, `sync_consume`, `topic_publish`, `topic_alias_publish`, `ws_publish`, `tls_publish`, `fips_publish` (built only with the `fips` feature), `async_persist_publish`, a request/response pair in `rpc_math_cli`/`rpc_math_srvr`, and runtime-specific variants prefixed `tokio_` and `smol_`.
+The `examples/` directory has small programs for most of what the library does: `async_publish`, `async_subscribe`, `sync_publish`, `sync_consume`, `topic_publish`, `topic_alias_publish`, `ws_publish`, `tls_publish`, `fips_publish` (built only with the `fips` feature), `async_persist_publish`, a request/response pair in `rpc_math_cli`/`rpc_math_srvr`, and runtime-specific variants prefixed `tokio_` and `smol_`. They connect to a broker on localhost; see [Test Broker and Certificates](#test-broker-and-certificates) to run one.
 
 ```
 $ cargo run --example async_subscribe
@@ -296,18 +296,42 @@ cargo doc --no-deps                                    # docs
 
 `./buildtst.sh` runs what CI runs: the feature matrix on stable and the MSRV, clippy, docs, the codec's `no_std` build, and the benchmark compile. Add `--integration`, `--fuzz`, or `--bench` for the slower checks.
 
-The integration tests and the examples need a Mosquitto broker on localhost. `tests/broker/mosquitto.conf` configures one with every listener they use: TCP on 1883, a Unix-domain socket, WebSocket on 9001, and TLS on 8883 (server certificate only), 8884 (client certificate required), and 9002 (WebSocket over TLS). The TLS listeners need certificates, which `tests/broker/make_certs.sh` makes in `tests/broker/certs/` (ignored by git), so none are kept in the repository. Run both from the repository root:
-
-```bash
-tests/broker/make_certs.sh
-mosquitto -c tests/broker/mosquitto.conf
-```
+The integration tests need the test broker described below, running on localhost:
 
 ```bash
 cargo test --test integration --features tls,websocket
 ```
 
 Tests that need behaviour a stock broker will not produce — a refused subscription, an imposed keep-alive, enhanced authentication, a session the broker declines to resume, a TLS certificate naming the wrong host, an HTTP proxy — run against scripted servers built on `paho-mqtt-codec` (see `tests/common/`). The TLS tests generate their own certificates, so they need no broker configuration.
+
+### Test Broker and Certificates
+
+The integration tests and the examples run against a local Mosquitto broker configured by `tests/broker/mosquitto.conf`. Its TLS listeners need certificates, which `tests/broker/make_certs.sh` makes, so no certificates or keys are kept in the repository. From the repository root:
+
+```bash
+tests/broker/make_certs.sh                # once; needs the openssl command
+mosquitto -c tests/broker/mosquitto.conf
+```
+
+The script writes a test CA, a server certificate for `localhost`, `127.0.0.1`, and `::1`, and a client certificate to `tests/broker/certs/`, which git ignores. The keys are ECDSA P-256 signed with SHA-256, which every TLS backend accepts, including the FIPS module. It leaves existing certificates alone; pass `--force` to make new ones. Mosquitto must be started from the repository root, since the config names the certificate files relative to it.
+
+| Port | Transport | Used by |
+|---|---|---|
+| 1883 | TCP | integration tests, most examples |
+| `/tmp/mosquitto.sock` | Unix-domain socket | integration tests |
+| 9001 | WebSocket | integration tests, `ws_publish` |
+| 8883 | TLS | `fips_publish` |
+| 8884 | TLS, client certificate required | `tls_publish` |
+| 9002 | WebSocket over TLS | `wss://` connections |
+
+The TLS examples trust `tests/broker/certs/ca.crt`, and `tls_publish` presents `tests/broker/certs/client.pem`, so run them from the repository root:
+
+```bash
+cargo run --features tls --example tls_publish
+cargo run --features tls,fips --example fips_publish
+```
+
+The broker lets any client in, so don't expose it to a network you don't trust.
 
 ## External Libraries and Utilities
 
