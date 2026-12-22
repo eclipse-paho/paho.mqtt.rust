@@ -12,5 +12,5 @@ thr = "thr"
 typ = "typ"
 
 [files]
-extend-exclude = ["paho-mqtt-sys/", "*.crt", "*.crt.*"]
+extend-exclude = ["*.crt", "*.crt.*"]
 

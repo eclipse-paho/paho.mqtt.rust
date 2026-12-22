@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased] - v2.0.0
 
-Version 2.0 is a rewrite of the library in pure Rust. It no longer depends on the Paho C library or on the `paho-mqtt-sys` FFI crate; the MQTT protocol is implemented by a new, separately published codec crate, `paho-mqtt-codec`, which has its own [CHANGELOG](paho-mqtt-codec/CHANGELOG.md). (`paho-mqtt-sys` itself continues to be maintained and released for v1.x users.) The public API is kept as close to v1.x as the rewrite allows; the items marked **[Breaking]** below are the places application code may need to change.
+Version 2.0 is a rewrite of the library in pure Rust. It no longer depends on the Paho C library or on the `paho-mqtt-sys` FFI crate; the MQTT protocol is implemented by a new, separately published codec crate, `paho-mqtt-codec`, which has its own [CHANGELOG](paho-mqtt-codec/CHANGELOG.md). (`paho-mqtt-sys` itself is no longer in the repository's v2 branches; it continues to be maintained and released for v1.x users from the v0.14 and v1.x branches.) The public API is kept as close to v1.x as the rewrite allows; the items marked **[Breaking]** below are the places application code may need to change.
 
 ### Architecture
 

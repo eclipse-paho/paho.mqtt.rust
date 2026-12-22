@@ -214,13 +214,14 @@ In-flight messages survive a dropped connection whether or not a store is config
 
 ## Repository Layout
 
-Three crates live here, released independently:
+Two crates live here, released independently:
 
 | Crate | What it is |
 |---|---|
 | `paho-mqtt` (root) | The client library — this README |
 | [`paho-mqtt-codec`](paho-mqtt-codec/) | The MQTT packet encoder/decoder: `no_std`, no I/O, usable by any client, broker, or tool |
-| [`paho-mqtt-sys`](paho-mqtt-sys/) | Unsafe bindings to the Paho **C** library, used by v1.x and maintained for its users. Version 2 does not use it |
+
+`paho-mqtt-sys`, the unsafe bindings to the Paho **C** library that v1.x is built on, is not part of version 2. It is still maintained for v1.x users, on the v0.14 and v1.x branches.
 
 ## Migrating from v1.x
 

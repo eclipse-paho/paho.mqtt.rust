@@ -42,10 +42,10 @@ are required. These are detailed in the
 
 ## Building and testing
 
-The repository holds three crates: `paho-mqtt` (the client), `paho-mqtt-codec`
-(the MQTT packet codec, usable on its own), and `paho-mqtt-sys` (bindings to
-the Paho **C** library, used by the 1.x client and maintained for its users).
-Version 2 of the client is pure Rust and needs no C toolchain.
+The repository holds two crates: `paho-mqtt` (the client) and `paho-mqtt-codec`
+(the MQTT packet codec, usable on its own). Version 2 of the client is pure
+Rust and needs no C toolchain. `paho-mqtt-sys`, the bindings to the Paho **C**
+library used by the 1.x client, is maintained on the v0.14 and v1.x branches.
 
 ```bash
 cargo build
