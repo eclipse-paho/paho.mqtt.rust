@@ -6,22 +6,14 @@
 //
 // ## Broker requirements
 //
-// A Mosquitto broker must be running and reachable at the addresses below.
-// The simplest configuration (mosquitto.conf) that satisfies all tests:
+// A Mosquitto broker must be running and reachable at the addresses below:
+// TCP on port 1883, a Unix-domain socket at /tmp/mosquitto.sock, and
+// WebSocket on port 9001 (for the ws_* tests). `tests/broker/mosquitto.conf`
+// has those listeners and the TLS ones the examples use. From the repository
+// root:
 //
-//   listener 1883
-//   allow_anonymous true
-//   socket_domain ipv4
-//
-//   # Unix-domain socket (unix tests)
-//   listener 0
-//   socket_domain unix
-//   bind_address /tmp/mosquitto.sock
-//
-//   # WebSocket listener (ws_* tests; requires `websocket` feature)
-//   listener 9001
-//   protocol websockets
-//   allow_anonymous true
+//   $ tests/broker/make_certs.sh
+//   $ mosquitto -c tests/broker/mosquitto.conf
 //
 // The TLS tests need no broker configuration: they start their own TLS
 // broker with a throw-away certificate (see `tests/common`), so they run as

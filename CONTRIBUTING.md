@@ -58,8 +58,11 @@ cargo clippy --no-deps --all-targets -- -D warnings
 clippy, docs, the codec's `no_std` build, and the benchmark compile. Add
 `--integration`, `--fuzz`, or `--bench` for the slower checks.
 
-The integration tests need a Mosquitto broker on localhost; the configuration
-is given at the top of `tests/integration.rs`. Please include tests with a
+The integration tests need a Mosquitto broker on localhost; run one from the
+repository root with `tests/broker/make_certs.sh` and then
+`mosquitto -c tests/broker/mosquitto.conf`. The script makes the certificates
+for the broker's TLS listeners, which the TLS examples use; none are kept in
+the repository. Please include tests with a
 change: unit tests in the module for anything self-contained, and an
 integration test where the behaviour involves a broker. `tests/common/` has
 scripted servers for cases a real broker will not produce on demand.

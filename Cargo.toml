@@ -194,6 +194,12 @@ required-features = ["_runtime"]
 name = "tls_publish"
 required-features = ["_runtime"]
 
+# Needs a rustls feature with it as well (`tls` or `smol-tls`), which the
+# library itself insists on.
+[[example]]
+name = "fips_publish"
+required-features = ["fips"]
+
 [[example]]
 name = "topic_alias_publish"
 required-features = ["_runtime"]

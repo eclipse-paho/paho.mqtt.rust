@@ -277,7 +277,7 @@ Since the protocol is implemented in Rust, everything on the wire is visible at 
 
 ## Examples
 
-The `examples/` directory has small programs for most of what the library does: `async_publish`, `async_subscribe`, `sync_publish`, `sync_consume`, `topic_publish`, `topic_alias_publish`, `ws_publish`, `tls_publish`, `async_persist_publish`, a request/response pair in `rpc_math_cli`/`rpc_math_srvr`, and runtime-specific variants prefixed `tokio_` and `smol_`.
+The `examples/` directory has small programs for most of what the library does: `async_publish`, `async_subscribe`, `sync_publish`, `sync_consume`, `topic_publish`, `topic_alias_publish`, `ws_publish`, `tls_publish`, `fips_publish` (built only with the `fips` feature), `async_persist_publish`, a request/response pair in `rpc_math_cli`/`rpc_math_srvr`, and runtime-specific variants prefixed `tokio_` and `smol_`.
 
 ```
 $ cargo run --example async_subscribe
@@ -296,22 +296,11 @@ cargo doc --no-deps                                    # docs
 
 `./buildtst.sh` runs what CI runs: the feature matrix on stable and the MSRV, clippy, docs, the codec's `no_std` build, and the benchmark compile. Add `--integration`, `--fuzz`, or `--bench` for the slower checks.
 
-The integration tests need a Mosquitto broker on localhost:
+The integration tests and the examples need a Mosquitto broker on localhost. `tests/broker/mosquitto.conf` configures one with every listener they use: TCP on 1883, a Unix-domain socket, WebSocket on 9001, and TLS on 8883 (server certificate only), 8884 (client certificate required), and 9002 (WebSocket over TLS). The TLS listeners need certificates, which `tests/broker/make_certs.sh` makes in `tests/broker/certs/` (ignored by git), so none are kept in the repository. Run both from the repository root:
 
-```
-listener 1883
-allow_anonymous true
-socket_domain ipv4
-
-# Unix-domain socket
-listener 0
-socket_domain unix
-bind_address /tmp/mosquitto.sock
-
-# WebSocket
-listener 9001
-protocol websockets
-allow_anonymous true
+```bash
+tests/broker/make_certs.sh
+mosquitto -c tests/broker/mosquitto.conf
 ```
 
 ```bash

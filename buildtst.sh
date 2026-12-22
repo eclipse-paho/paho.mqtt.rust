@@ -6,8 +6,8 @@
 # Usage: ./buildtst.sh [options]
 #
 #   --no-msrv        Skip the MSRV toolchain (stable only)
-#   --integration    Also run tests/integration.rs (needs a Mosquitto broker on
-#                    localhost:1883 with a WebSocket listener on 9001)
+#   --integration    Also run tests/integration.rs (needs a Mosquitto broker:
+#                    mosquitto -c tests/broker/mosquitto.conf)
 #   --fuzz           Also run each fuzz target briefly (needs nightly + cargo-fuzz)
 #   --bench          Also run the codec benchmarks (they are always compiled)
 #

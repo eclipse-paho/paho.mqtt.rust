@@ -44,7 +44,7 @@ fn main() {
     // Get the server URI, if any, or default
     let host = args
         .next()
-        .unwrap_or_else(|| "ws://localhost:8080".to_string());
+        .unwrap_or_else(|| "ws://localhost:9001".to_string());
 
     // Get the proxy, if any, or default
     let proxy = args.next().unwrap_or_default();

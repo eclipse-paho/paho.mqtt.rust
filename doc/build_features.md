@@ -260,7 +260,11 @@ cargo run --example async_publish
 cargo run --no-default-features --features smol --example smol_publish
 ```
 
-The TLS and WebSocket examples (`tls_publish`, `ws_publish`) build without those features, but need them to connect.
+The TLS and WebSocket examples (`tls_publish`, `ws_publish`) build without those features, but need them to connect. `fips_publish` is built only with `fips`, and shows a FIPS-mode connection. The test broker in `tests/broker/` serves them all; its certificates, made by `tests/broker/make_certs.sh`, use algorithms the FIPS module accepts:
+
+```bash
+cargo run --features tls,fips --example fips_publish -- mqtts://localhost:8883 tests/broker/certs/ca.crt
+```
 
 The tests:
 

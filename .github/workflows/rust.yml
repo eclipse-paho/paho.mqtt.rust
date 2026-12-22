@@ -157,17 +157,8 @@ jobs:
 
       - name: Start Mosquitto
         run: |
-          cat > mosquitto-ci.conf <<'EOF'
-          allow_anonymous true
-
-          listener 1883
-
-          listener 0 /tmp/mosquitto.sock
-
-          listener 9001
-          protocol websockets
-          EOF
-          mosquitto -c mosquitto-ci.conf -v > mosquitto.log 2>&1 &
+          tests/broker/make_certs.sh
+          mosquitto -c tests/broker/mosquitto.conf -v > mosquitto.log 2>&1 &
           for i in $(seq 1 20); do
             if grep -q "mosquitto version .* running" mosquitto.log; then
               break

@@ -11,18 +11,23 @@
 //!   - Publishing messages asynchronously
 //!   - Using using async/await
 //!
-//! We can test this using mosquitto configured with certificates in the
-//! Paho C library. The C library has a TLS test suite, and we can use
-//! that to test:
-//!     $ cd paho.mqtt.c
-//!     $ mosquitto -c test/tls-testing/mosquitto.conf
+//! We can test this with the test broker in this repository. From the
+//! repository root, make its certificates and start it:
 //!
-//! Then use the files "test-root-ca.crt" and "client.pem" from the directory
-//! (paho.mqtt.c/test/ssl) for the trust and key stores for this program.
+//!     $ tests/broker/make_certs.sh
+//!     $ mosquitto -c tests/broker/mosquitto.conf
 //!
-//! Note that this configuration also works with secure websocket connection.
-//! Use the connection string:
-//!     wss://localhost:18885
+//! The example connects to the broker's mutual-TLS listener on port 8884,
+//! trusting the test CA (`tests/broker/certs/ca.crt`) and presenting the
+//! client certificate in `tests/broker/certs/client.pem`. Run it from the
+//! repository root, or give the host, trust store, and key store on the
+//! command line:
+//!
+//!     $ tls_publish [server_uri [trust_store [key_store]]]
+//!
+//! The same broker takes secure WebSocket connections on port 9002, with
+//! the connection string `wss://localhost:9002` (and the `websocket`
+//! feature).
 //!
 
 /*******************************************************************************
@@ -43,7 +48,7 @@
 
 use futures::executor::block_on;
 use paho_mqtt as mqtt;
-use std::{env, process};
+use std::{env, path::PathBuf, process};
 
 /////////////////////////////////////////////////////////////////////////////
 
@@ -51,34 +56,32 @@ fn main() -> mqtt::Result<()> {
     // Initialize the logger from the environment
     env_logger::init();
 
-    // We use the trust store from the Paho C tls-testing/keys directory,
-    // but we assume there's a copy in the current directory.
-    const TRUST_STORE: &str = "test-root-ca.crt";
-    const KEY_STORE: &str = "client.pem";
-
-    // We assume that we are in a valid directory.
-    let mut trust_store = env::current_dir()?;
-    trust_store.push(TRUST_STORE);
-
-    let mut key_store = env::current_dir()?;
-    key_store.push(KEY_STORE);
-
-    if !trust_store.exists() {
-        println!("The trust store file does not exist: {:?}", trust_store);
-        println!("  Get a copy from \"paho.mqtt.c/test/ssl/{}\"", TRUST_STORE);
-        process::exit(1);
-    }
-
-    if !key_store.exists() {
-        println!("The key store file does not exist: {:?}", key_store);
-        println!("  Get a copy from \"paho.mqtt.c/test/ssl/{}\"", KEY_STORE);
-        process::exit(1);
-    }
-
     // Let the user override the host, but note the "mqtts://" protocol.
     let host = env::args()
         .nth(1)
-        .unwrap_or_else(|| "mqtts://localhost:18884".to_string());
+        .unwrap_or_else(|| "mqtts://localhost:8884".to_string());
+
+    // The CA that signed the broker's certificate, and the client's own
+    // certificate and private key, from tests/broker/make_certs.sh.
+    let trust_store = env::args()
+        .nth(2)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("tests/broker/certs/ca.crt"));
+
+    let key_store = env::args()
+        .nth(3)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("tests/broker/certs/client.pem"));
+
+    for file in [&trust_store, &key_store] {
+        if !file.exists() {
+            eprintln!("The file does not exist: {:?}", file);
+            eprintln!(
+                "  Make it with \"tests/broker/make_certs.sh\", run from the repository root"
+            );
+            process::exit(1);
+        }
+    }
 
     println!("Connecting to host: '{}'", host);
 
@@ -100,6 +103,7 @@ fn main() -> mqtt::Result<()> {
             })
             .finalize();
 
+        // The test broker lets in any user name and password, or none.
         let conn_opts = mqtt::ConnectOptionsBuilder::new()
             .tls_options(tls_opts)
             .user_name("testuser")
