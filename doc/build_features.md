@@ -1,0 +1,282 @@
+# Cargo Build Features
+
+This document describes every Cargo feature of the Paho MQTT Rust client (`paho-mqtt`): what each one turns on, which ones go together, which combinations are refused, and what to name for common builds. It also covers the features of the codec crate, `paho-mqtt-codec`, which the client re-exports.
+
+## Contents
+
+- [Summary](#summary)
+- [Features at a Glance](#features-at-a-glance)
+- [The Runtime Backend](#the-runtime-backend)
+- [TLS](#tls)
+- [The Crypto Provider for rustls](#the-crypto-provider-for-rustls)
+- [WebSocket](#websocket)
+- [Serialization](#serialization)
+- [Command-Line Tools](#command-line-tools)
+- [The Internal `_runtime` Feature](#the-internal-_runtime-feature)
+- [Combinations That Do Not Build](#combinations-that-do-not-build)
+- [Transports a Build Does Not Include](#transports-a-build-does-not-include)
+- [What Needs No Feature](#what-needs-no-feature)
+- [The Codec Crate's Features](#the-codec-crates-features)
+- [Examples and Tests](#examples-and-tests)
+- [Differences From v1.x](#differences-from-v1x)
+
+## Summary
+
+The default features are `tokio` and `aws-lc`: the tokio runtime, and aws-lc-rs as the crypto library for TLS if TLS is turned on. TLS itself is not on by default.
+
+Common builds:
+
+```toml
+# Plain TCP and Unix sockets, on tokio.
+paho-mqtt = "2.0"
+
+# TLS (rustls with aws-lc-rs) and WebSocket, on tokio.
+paho-mqtt = { version = "2.0", features = ["tls", "websocket"] }
+
+# TLS with ring instead of aws-lc-rs, e.g. for cross-building.
+paho-mqtt = { version = "2.0", default-features = false, features = ["tokio", "tls", "ring"] }
+
+# TLS with aws-lc-rs's FIPS-validated module.
+paho-mqtt = { version = "2.0", features = ["tls", "fips"] }
+
+# TLS through the system OpenSSL.
+paho-mqtt = { version = "2.0", features = ["openssl"] }
+
+# The smol runtime, with TLS and WebSocket.
+paho-mqtt = { version = "2.0", default-features = false, features = ["smol", "smol-tls", "smol-websocket", "aws-lc"] }
+
+# No runtime and no client: the codec types, Message, Properties, the
+# options types, persistence, and serde, for tools that handle MQTT data.
+paho-mqtt = { version = "2.0", default-features = false, features = ["serde"] }
+```
+
+Two rules cover most surprises:
+
+- **Exactly one runtime backend.** `tls`, `openssl`, and `websocket` imply `tokio`, and the `smol-*` features imply `smol`. Using smol therefore means turning off the default features, which include `tokio`.
+- **Turning off the default features also turns off `aws-lc`.** A build that does so and uses `tls` or `smol-tls` must name a crypto provider: `aws-lc`, `ring`, or `fips`.
+
+## Features at a Glance
+
+| Feature | Default | Implies | What it does |
+|---|---|---|---|
+| `tokio` | yes | — | The tokio runtime backend |
+| `smol` | no | — | The smol runtime backend |
+| `tls` | no | `tokio` | TLS through rustls: `ssl://`, `mqtts://`, `tls://`, and `wss://` with `websocket` |
+| `smol-tls` | no | `smol` | TLS through rustls, for smol |
+| `openssl` | no | `tokio` | TLS through the system OpenSSL |
+| `openssl-vendored` | no | `openssl` | As `openssl`, with OpenSSL built from source |
+| `websocket` | no | `tokio` | The `ws://` transport, and `wss://` with a TLS feature |
+| `smol-websocket` | no | `smol` | The `ws://` transport for smol, and `wss://` with `smol-tls` |
+| `aws-lc` | yes | — | aws-lc-rs as the crypto provider for rustls |
+| `ring` | no | — | ring as the crypto provider for rustls |
+| `fips` | no | `aws-lc` | aws-lc-rs's FIPS-validated module as the crypto provider for rustls |
+| `serde` | no | — | `Serialize` and `Deserialize` for the message, options, and response types, and the codec's types |
+| `utils` | no | — | Builds the command-line tools in `src/bin` |
+| `_runtime` | — | — | Internal; set by both backends. Do not enable it directly |
+
+## The Runtime Backend
+
+The client runs the MQTT protocol on an internal async task. The backend decides which async runtime drives it, and which I/O and TLS crates it uses.
+
+### `tokio`
+
+The default. The client can borrow the application's tokio runtime or run its own; `CreateOptions::runtime_mode` decides which (see the README's "Runtimes" section). `tls`, `openssl`, and `websocket` are tokio features and turn it on.
+
+### `smol`
+
+The smol backend, with the same public API. Its TLS and WebSocket features are `smol-tls` and `smol-websocket`. OpenSSL is not available for smol.
+
+Since `tokio` is a default feature, select smol with the defaults turned off:
+
+```toml
+paho-mqtt = { version = "2.0", default-features = false, features = ["smol"] }
+```
+
+### Exactly One
+
+Enabling both `tokio` and `smol` is a compile error: the client would otherwise be driven by a runtime the application did not choose, with no way to tell which from the API. The error is easy to hit by accident, since `tls`, `openssl`, and `websocket` imply `tokio`. A smol build uses `smol-tls` and `smol-websocket` instead.
+
+The public API is the same on both backends. Nothing in it is an `async fn`, and tokens are plain futures, so the client works with any executor whichever backend drives its I/O.
+
+### No Backend
+
+With neither backend there is no event loop and so no client: `AsyncClient`, `Client`, `Topic`, and `SyncTopic` are absent, along with `CreateOptionsBuilder::create_client`, `create_async_client`, and `create_sync_client`, `TlsOptions::on_tls_error`, and `TlsOptionsBuilder::error_callback`.
+
+Everything else builds: the codec types, `Message`, `Properties`, `TopicMatcher`, `TopicFilter`, `Token`, the options and response types, persistence, and `Error`. This is the build for a tool that handles MQTT data without connecting, or for a crate that reads and writes client configuration (with `serde`) for an application that links the runtime itself.
+
+## TLS
+
+There are two TLS stacks, rustls and OpenSSL, with the same `TlsOptions` API.
+
+### `tls` and `smol-tls`
+
+TLS through [rustls](https://docs.rs/rustls), for tokio and smol respectively. The cryptography comes from a provider chosen by a feature of its own; see [the next section](#the-crypto-provider-for-rustls). Either one must be paired with a provider: `aws-lc` is on by default, so a build that keeps the default features needs nothing more.
+
+The provider builds its C and assembly sources with the C compiler Cargo finds. There are no system libraries to install.
+
+rustls cannot decrypt a password-protected private key, so `TlsOptions::private_key_password` is refused with an error under these features. TLS 1.0 and 1.1 are not supported; asking for them gives TLS 1.2 as the minimum, with a warning.
+
+### `openssl` and `openssl-vendored`
+
+TLS through OpenSSL, for tokio only. `openssl` links the system's OpenSSL, which needs its development headers to build. `openssl-vendored` builds OpenSSL from source instead, which needs a C compiler and Perl, and suits targets without a system OpenSSL, such as Windows and macOS.
+
+OpenSSL is the choice for password-protected private keys, for an organisation-supplied TLS stack, or for OpenSSL 3's own FIPS provider. That provider is configured in OpenSSL, not in this crate.
+
+The crypto provider features (`aws-lc`, `ring`, `fips`) do nothing for OpenSSL.
+
+### Both Stacks at Once
+
+If both `tls` and `openssl` are enabled, rustls is used. OpenSSL is still compiled, so a build that wants OpenSSL should not enable `tls`.
+
+## The Crypto Provider for rustls
+
+rustls does its cryptography through a provider. The client chooses one at compile time, from these features:
+
+| Feature | Provider | Notes |
+|---|---|---|
+| `aws-lc` *(default)* | [aws-lc-rs](https://docs.rs/aws-lc-rs) | rustls's own default |
+| `ring` | [ring](https://docs.rs/ring) | Builds with a C compiler alone, on more targets |
+| `fips` | aws-lc-rs, built with its FIPS-validated module | Needs CMake and Go to build; implies `aws-lc` |
+
+They apply to `tls`, `smol-tls`, and the `wss://` transport over either. In a build without rustls they do nothing, so the default `aws-lc` costs nothing in a build without TLS.
+
+### Which Provider Is Used
+
+| Enabled | Provider used |
+|---|---|
+| `aws-lc` | aws-lc-rs |
+| `ring` | ring |
+| `ring` and `aws-lc` | ring; aws-lc-rs is still compiled |
+| `fips` | aws-lc-rs's FIPS module |
+| `fips` and `ring` | compile error |
+| neither, with `tls` or `smol-tls` | compile error |
+
+`ring` is used over `aws-lc` when both are on, because `ring` is only ever enabled on purpose, while `aws-lc` may be on only as a default. Both are then compiled, though. To keep aws-lc-rs out of the build entirely, turn off the default features:
+
+```toml
+paho-mqtt = { version = "2.0", default-features = false, features = ["tokio", "tls", "ring"] }
+```
+
+### aws-lc-rs or ring
+
+- **aws-lc-rs** is the default, as it is for rustls. It is also the provider `fips` builds on, so the default and FIPS builds share one code path. It ships pre-generated bindings for the common targets; on others it needs bindgen with libclang, and sometimes CMake.
+- **ring** builds with `cc` alone on a wide range of targets, which makes it the safer choice for cross-building. For that to help, aws-lc-rs must be left out of the build, which means turning off the default features as shown above.
+
+The two offer the same TLS 1.2 and 1.3 cipher suites under the same names, which is what `TlsOptions::enabled_cipher_suites` takes. aws-lc-rs also offers the post-quantum hybrid key exchange X25519MLKEM768, and prefers it.
+
+### `fips`
+
+`fips` builds aws-lc-rs with `aws-lc-fips-sys`, its FIPS-validated cryptographic module, through rustls's own `fips` feature, and the client uses `rustls::crypto::default_fips_provider()`. That provider offers only FIPS-approved algorithms:
+
+- TLS 1.3: `TLS13_AES_256_GCM_SHA384` and `TLS13_AES_128_GCM_SHA256`.
+- TLS 1.2: `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`, and `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`.
+- Key exchange: X25519MLKEM768, secp384r1, and secp256r1.
+
+`enabled_cipher_suites` chooses among these only.
+
+Things to know about a FIPS build:
+
+- **Building** the FIPS module needs CMake, Go, and a C compiler, and supports fewer targets than the regular build. It is tested on Linux.
+- **The dependency tree** also holds the regular `aws-lc-sys`, because rustls's `fips` feature turns on its regular aws-lc-rs support as well. Only the FIPS module is used.
+- **Compliance** depends on more than the build: on using the validated module as its certificate describes, on a tested platform, and on the application's configuration. For example, turning off server certificate verification (`enable_server_cert_auth(false)`) is outside what a FIPS deployment should do. Establishing compliance is the deployment's responsibility.
+- **Combining** `fips` with `ring` is a compile error, and so is `fips` without `tls` or `smol-tls`, where it would change nothing.
+
+## WebSocket
+
+| Feature | Backend | Transports |
+|---|---|---|
+| `websocket` | tokio | `ws://`; `wss://` with `tls` or `openssl` |
+| `smol-websocket` | smol | `ws://`; `wss://` with `smol-tls` |
+
+`wss://` uses the same TLS stack and crypto provider as `ssl://`. Custom HTTP headers for the upgrade request are set with `ConnectOptionsBuilder::http_headers`, and an HTTP proxy is honoured without any further feature.
+
+## Serialization
+
+`serde` adds `Serialize` and `Deserialize` to `Message`, the response types, and the options types (`CreateOptions`, `ConnectOptions`, `DisconnectOptions`, `SubscribeOptions`, `TlsOptions`). It also turns on the codec's `serde` feature, for the property, reason-code, QoS, and version types, and on `bytes/serde` for payloads.
+
+Fields that hold code rather than data are skipped: the authentication handler, user data, and the TLS error callback, which come back as `None` when deserialized. A user-supplied persistence store (`PersistenceType::User`) cannot be written out at all, so serializing options that hold one is an error rather than a silent change to no persistence.
+
+`serde` needs no backend, so it combines with `default-features = false` for a crate that reads and writes client configuration without linking a runtime.
+
+## Command-Line Tools
+
+`utils` builds the programs in `src/bin`. There is one so far, `paho_dump_store`, which prints what a client's persistence log holds; see "Inspecting a Store" in [persistence.md](persistence.md). It needs no backend:
+
+```bash
+cargo run --features utils --bin paho_dump_store -- [--all] [--v3] <store.log | store directory>
+```
+
+## The Internal `_runtime` Feature
+
+`_runtime` is set by both `tokio` and `smol`. It exists for Cargo's `required-features`, which is an AND list and cannot say "tokio or smol": the examples and integration tests that need some backend name `_runtime` instead. Do not enable it directly; enabling it without a backend is a compile error.
+
+## Combinations That Do Not Build
+
+Each of these is a `compile_error!` with a message naming the fix:
+
+| Combination | Why | Fix |
+|---|---|---|
+| `tokio` and `smol` (including through `tls`, `openssl`, or `websocket` with a smol feature) | One runtime backend at a time | Pick one; use the `smol-*` features with smol |
+| `tls` or `smol-tls` with no crypto provider | rustls needs one | Add `aws-lc`, `ring`, or `fips` |
+| `fips` and `ring` | FIPS mode is the aws-lc-rs module | Drop `ring` |
+| `fips` without `tls` or `smol-tls` | It would change nothing | Add `tls` or `smol-tls` |
+| `_runtime` without a backend | It only marks that a backend is present | Enable `tokio` or `smol` |
+
+`cargo build --all-features` and `cargo test --all-features` do not work for the same reasons. Name a feature set instead.
+
+## Transports a Build Does Not Include
+
+A server URI whose transport the build does not include is refused before anything is sent. The URI the client is created with is checked by `AsyncClient::new`, and the URIs in `ConnectOptions::server_uris` by `connect` (or `try_connect`):
+
+- `ssl://`, `mqtts://`, `tls://`, or `wss://` without a TLS feature: `Error::TlsNotSupported`.
+- `ws://` or `wss://` without a WebSocket feature: `Error::WebSocketNotSupported`.
+
+## What Needs No Feature
+
+- **TCP**: `tcp://` and `mqtt://`.
+- **Unix-domain sockets**: `unix://`, on Linux and macOS.
+- **HTTP proxies**: the `http_proxy` and `https_proxy` connect options, for every transport but `unix://`.
+- **Persistence**: `LogPersistence`, `FilePersistence`, `MemPersistence`, and user-defined stores.
+- **MQTT v3.1, v3.1.1, and v5**, including v5 enhanced authentication.
+
+## The Codec Crate's Features
+
+`paho-mqtt-codec` is a separate crate, usable on its own by any MQTT client, broker, or tool. Its features:
+
+| Feature | Default | What it does |
+|---|---|---|
+| `std` | yes | `std` support. Without it the codec is `no_std` with `alloc` |
+| `serde` | no | `Serialize` and `Deserialize` for its data types |
+
+The client depends on it with its defaults, and turns on its `serde` feature from its own. An application that uses the codec through the client's re-export (`paho_mqtt::paho_mqtt_codec`) needs nothing more.
+
+## Examples and Tests
+
+Most examples need a backend and are marked `required-features = ["_runtime"]`; those prefixed `tokio_` or `smol_` need that backend. With the default features, the tokio ones build as they are:
+
+```bash
+cargo build --examples
+cargo run --example async_publish
+cargo run --no-default-features --features smol --example smol_publish
+```
+
+The TLS and WebSocket examples (`tls_publish`, `ws_publish`) build without those features, but need them to connect.
+
+The tests:
+
+```bash
+cargo test                                             # unit tests, and integration tests against a local broker
+cargo test --test integration --features tls,websocket # adds the TLS and WebSocket tests
+cargo test --no-default-features --features smol,smol-tls,smol-websocket,aws-lc
+```
+
+The TLS tests bring their own broker and certificates. That broker is a rustls server built on ring, whatever provider the client under test uses, so ring appears in test builds even when the library itself is built with aws-lc-rs. To audit what an application actually links, use `cargo tree -e normal`.
+
+## Differences From v1.x
+
+v1.x wrapped the Paho C library, and its features were about building it:
+
+- **Gone:** `bundled`, `build_bindgen`, `ssl`, and `vendored-ssl`. There is no C library to build or bind to, and no CMake step outside `fips` and `openssl-vendored`.
+- **TLS is no longer on by default.** v1.x's defaults were `bundled` and `ssl`. Enable `tls` (rustls) or `openssl`.
+- **`vendored-ssl` becomes `openssl-vendored`**, and plain `openssl` takes the place of `ssl` for the system OpenSSL.
+- **New:** a choice of runtime (`tokio`, `smol`), of TLS stack (`tls`, `openssl`), of rustls crypto provider (`aws-lc`, `ring`, `fips`), and the `websocket`, `serde`, and `utils` features.
