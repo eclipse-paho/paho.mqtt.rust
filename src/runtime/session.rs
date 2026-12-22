@@ -68,7 +68,7 @@ use super::{
     sinks::{Parked, Sinks, chain},
 };
 use crate::{
-    ConnectionState, Error, Message, Result,
+    ConnectionState, DisconnectCause, Error, Message, Result,
     persistence::ClientPersistence,
     responses::{ConnectResponse, PublishResponse, SubscribeResponse, UnsubscribeResponse},
     token::Completer,
@@ -177,7 +177,7 @@ fn held_size(msg: &Message) -> usize {
 /// Bounds the inbound messages waiting for the event dispatcher.
 ///
 /// The event channel itself is unbounded, so that connection events
-/// (`Connected`, `ConnectionLost`, ...) never wait: a callback blocked on a
+/// (`Connected`, `Disconnected`, ...) never wait: a callback blocked on a
 /// token could otherwise deadlock the session's teardown. Messages are
 /// counted here instead. The session hands one over only while the count is
 /// below capacity; beyond that it holds them, and stops reading the socket
@@ -1661,7 +1661,7 @@ struct Session<B: Backend> {
     ///
     /// It ends with `Err(Error::Disconnected)` either way, but a server
     /// DISCONNECT has already told the application what happened, and why,
-    /// so the run loop must not report `ConnectionLost` over the top of it.
+    /// so the run loop must not report it again as an error.
     server_disconnect: bool,
     /// When the application last stopped taking messages, so that a stall
     /// long enough to look like a hang leaves a trace in the log.
@@ -3221,11 +3221,11 @@ impl<B: Backend> Session<B> {
 
             // ---- Broker-initiated disconnect (v5) ----
             // This is how an established connection ends when the server
-            // closes it and says why, so it is reported as `Disconnected`
-            // and *not* also as `ConnectionLost`: that one means the
-            // connection was lost unexpectedly. Every `Connected` is
-            // matched by one or the other, never both. Auto-reconnect
-            // still runs, once the session loop unwinds.
+            // closes it and says why, so it is reported with the `Server`
+            // cause, and the run loop does not report it again with an
+            // `Error` one: every `Connected` is matched by exactly one
+            // `Disconnected`. Auto-reconnect still runs, once the session
+            // loop unwinds.
             Packet::Disconnect(disc) => {
                 // 0x04 Disconnect with Will Message is a client's code.
                 if !disc
@@ -3239,18 +3239,16 @@ impl<B: Backend> Session<B> {
                 // Messages received before the DISCONNECT are delivered
                 // before it.
                 let flushed = self.flush_held();
-                let (reason_code, props) = (disc.reason_code, disc.properties);
                 // The state moves on before anyone hears of the disconnect,
                 // so a callback or stream reading it sees where things stand.
                 self.conn_state.set(self.after_loss);
-                self.deliver(Event::Disconnected {
-                    reason_code,
-                    props: props.clone(),
-                });
+                self.deliver(Event::Disconnected(DisconnectCause::Server(disc.clone())));
                 // The event streams are told why; the message streams get
                 // the `None` that ends their connection, as they would on a
                 // lost one. The run loop adds nothing after this.
-                let to_streams = self.sinks.deliver_disconnected(reason_code, props);
+                let to_streams = self
+                    .sinks
+                    .deliver_disconnected(DisconnectCause::Server(disc));
                 // Awaited by the loop once the session has unwound.
                 self.pending = chain(flushed, to_streams);
                 self.server_disconnect = true;
@@ -4947,25 +4945,35 @@ pub(crate) async fn run_event_loop<B: Backend>(
             }
 
             match result {
-                // Clean disconnect: back to waiting for a Connect.
-                Ok(()) => continue 'outer,
+                // Clean disconnect: back to waiting for a Connect. The
+                // connection the `disconnect()` closed is reported ended,
+                // once, after the `None`s above. With no `disconnect()`
+                // done, the API was dropped and there is no one to tell.
+                Ok(()) => {
+                    if disconnects_done > 0 {
+                        let cause = DisconnectCause::Client;
+                        let _ = event_tx.send(Event::Disconnected(cause.clone())).await;
+                        deliver_offline::<B>(sinks.deliver_disconnected(cause)).await;
+                    }
+                    continue 'outer;
+                }
                 Err(e) => {
                     // Before anyone hears of it. A server DISCONNECT has
                     // already set this, before reporting itself.
                     conn_state.set(after_loss);
-                    // `ConnectionLost` means the connection was lost
-                    // *unexpectedly*. A server DISCONNECT is not that: it
-                    // reported itself as `Disconnected`, with the reason,
-                    // and gave the message streams their `None` along with
-                    // it. So exactly one of the two is delivered for any
+                    // A server DISCONNECT reported itself, with its `Server`
+                    // cause, and gave the message streams their `None` along
+                    // with it. Otherwise the connection ended on this error,
+                    // so exactly one `Disconnected` is delivered for any
                     // connection that was established.
                     if !server_disconnect {
-                        let _ = event_tx.send(Event::ConnectionLost(e)).await;
+                        let cause = DisconnectCause::Error(Arc::new(e));
+                        let _ = event_tx.send(Event::Disconnected(cause.clone())).await;
                         // A message stream ends its connection with `None`,
                         // as the message callback is given; an event stream
-                        // gets `ConnectionLost`. After the messages above,
-                        // never before them.
-                        deliver_offline::<B>(sinks.deliver_connection_lost()).await;
+                        // gets the cause. After the messages above, never
+                        // before them.
+                        deliver_offline::<B>(sinks.deliver_disconnected(cause)).await;
                     }
                     if !job.params.auto_reconnect {
                         continue 'outer;
@@ -8258,7 +8266,7 @@ mod tests {
     }
 
     /// Held messages are not lost when the session ends: they are handed to
-    /// the dispatcher, in order, ahead of the ConnectionLost that follows.
+    /// the dispatcher, in order, ahead of the `Disconnected` that follows.
     #[test]
     fn test_held_messages_flushed_at_session_end() {
         let mut h = gated(Duration::ZERO, SessionState::default(), 1);

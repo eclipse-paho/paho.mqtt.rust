@@ -45,9 +45,9 @@
 
 use crate::{
     AsyncReceiver, ConnectOptions, ConnectResponse, ConnectToken, ConnectionState, CreateOptions,
-    DeliveryToken, DisconnectOptions, Durability, Event, LogPersistence, Message, PersistenceType,
-    Properties, ReasonCode, SubscribeManyToken, SubscribeOptions, SubscribeToken, SyncReceiver,
-    UnsubscribeManyToken, UnsubscribeToken, UserData,
+    DeliveryToken, DisconnectCause, DisconnectOptions, Durability, Event, LogPersistence, Message,
+    PersistenceType, Properties, ReasonCode, SubscribeManyToken, SubscribeOptions, SubscribeToken,
+    SyncReceiver, UnsubscribeManyToken, UnsubscribeToken, UserData,
     error::{Error, Result, TlsError},
     persistence::ClientPersistence,
     runtime::{
@@ -137,11 +137,8 @@ fn make_persistence(
 /// User callback type for when the client is connected.
 pub type ConnectedCallback = dyn FnMut(&AsyncClient, &ConnectResponse) + Send + 'static;
 
-/// User callback type for when the connection is lost from the broker.
-pub type ConnectionLostCallback = dyn FnMut(&AsyncClient) + Send + 'static;
-
-/// User callback type for when the client receives a disconnect packet.
-pub type DisconnectedCallback = dyn FnMut(&AsyncClient, Properties, ReasonCode) + Send + 'static;
+/// User callback type for when a connection ends, with the cause.
+pub type DisconnectedCallback = dyn FnMut(&AsyncClient, DisconnectCause) + Send + 'static;
 
 /// User callback signature for when subscribed messages are received.
 pub type MessageArrivedCallback = dyn FnMut(&AsyncClient, Option<Message>) + Send + 'static;
@@ -278,7 +275,9 @@ impl SyncSinks {
 
     /// Tells the message consumers that a `disconnect()` has completed,
     /// with `None`, as the message callback is told. The event consumers
-    /// are not told, as in v1.x.
+    /// hear of the connection it closed, if there was one, from a
+    /// [`DisconnectCause::Client`] given to
+    /// [`send_disconnected`](Self::send_disconnected).
     fn send_disconnect_done(&self) -> DeadSinks {
         let mut dead = DeadSinks::default();
         for tx in &self.msgs {
@@ -289,22 +288,24 @@ impl SyncSinks {
         dead
     }
 
-    /// Tells every consumer the connection ended: `None` to the message
-    /// consumers, as the message callback is given, and `ev` to the event
-    /// consumers.
+    /// Tells every consumer an established connection ended:
+    /// [`Event::Disconnected`], with the cause, to the event consumers, and
+    /// `None` to the message consumers, as the message callback is given.
     ///
-    /// `ev` is [`Event::ConnectionLost`] when the connection was lost
-    /// unexpectedly, or [`Event::Disconnected`] when the server closed it
-    /// and said why. A message consumer cannot carry a reason, so it sees
-    /// the same `None` either way.
-    fn send_session_end(&self, ev: &Event) -> DeadSinks {
+    /// A message consumer cannot carry a cause, so it sees the same `None`
+    /// whatever ended the connection. A [`DisconnectCause::Client`] adds
+    /// none: the `disconnect()` gave the message consumers theirs, through
+    /// [`send_disconnect_done`](Self::send_disconnect_done).
+    fn send_disconnected(&self, cause: &DisconnectCause) -> DeadSinks {
         let mut dead = DeadSinks::default();
-        for tx in &self.msgs {
-            if tx.send(None).is_err() {
-                dead.msgs.push(tx.clone());
+        if cause.ends_messages() {
+            for tx in &self.msgs {
+                if tx.send(None).is_err() {
+                    dead.msgs.push(tx.clone());
+                }
             }
         }
-        let mut rest = self.send_event(ev);
+        let mut rest = self.send_event(&Event::Disconnected(cause.clone()));
         dead.events.append(&mut rest.events);
         dead
     }
@@ -326,7 +327,6 @@ impl DeadSinks {
 #[derive(Default)]
 struct CallbackContext {
     on_connected: Slot<ConnectedCallback>,
-    on_connection_lost: Slot<ConnectionLostCallback>,
     on_disconnected: Slot<DisconnectedCallback>,
     on_message_arrived: Slot<MessageArrivedCallback>,
     /// Whether a message callback is registered, including while it is
@@ -1661,39 +1661,16 @@ impl AsyncClient {
             .clear();
     }
 
-    /// Sets the callback for when the connection is lost with the broker.
+    /// Sets the callback for when a connection ends.
     ///
-    /// # Arguments
-    ///
-    /// * `cb` The callback to register with the library. This can be a
-    ///   function or a closure.
-    ///
-    /// The callback runs outside the lock on its slot, so it may call back
-    /// into the client — including registering a different callback, or
-    /// removing itself. Either sticks.
-    pub fn set_connection_lost_callback<F>(&self, cb: F)
-    where
-        F: FnMut(&AsyncClient) + Send + 'static,
-    {
-        self.inner
-            .callback_context
-            .lock()
-            .unwrap()
-            .on_connection_lost
-            .set(Box::new(cb));
-    }
-
-    /// Removes the callback for when the connection is lost.
-    pub fn remove_connection_lost_callback(&self) {
-        self.inner
-            .callback_context
-            .lock()
-            .unwrap()
-            .on_connection_lost
-            .clear();
-    }
-
-    /// Sets the callback for when a disconnect message arrives from the broker.
+    /// It is called once for every established connection, however that
+    /// ends, and the [`DisconnectCause`] says how: the server sent a
+    /// DISCONNECT ([`Server`](DisconnectCause::Server), with its reason code
+    /// and properties), the application called
+    /// [`disconnect`](Self::disconnect) ([`Client`](DisconnectCause::Client)),
+    /// or the connection was lost or failed
+    /// ([`Error`](DisconnectCause::Error), with the error). Auto-reconnect,
+    /// if it is on, starts after either of the last two.
     ///
     /// # Arguments
     ///
@@ -1705,7 +1682,7 @@ impl AsyncClient {
     /// removing itself. Either sticks.
     pub fn set_disconnected_callback<F>(&self, cb: F)
     where
-        F: FnMut(&AsyncClient, Properties, ReasonCode) + Send + 'static,
+        F: FnMut(&AsyncClient, DisconnectCause) + Send + 'static,
     {
         self.inner
             .callback_context
@@ -1715,7 +1692,7 @@ impl AsyncClient {
             .set(Box::new(cb));
     }
 
-    /// Removes the callback for when a disconnect message is received.
+    /// Removes the callback for when a connection ends.
     pub fn remove_disconnected_callback(&self) {
         self.inner
             .callback_context
@@ -1774,7 +1751,6 @@ impl AsyncClient {
         {
             let mut cbctx = self.inner.callback_context.lock().unwrap();
             cbctx.on_connected.clear();
-            cbctx.on_connection_lost.clear();
             cbctx.on_disconnected.clear();
             cbctx.on_message_arrived.clear();
             cbctx.msg_cb_installed = false;
@@ -2089,52 +2065,22 @@ impl AsyncClient {
                         .restore(cb, generation);
                 }
             }
-            Ev::ConnectionLost(_err) => {
-                self.to_sync_sinks(|sinks| sinks.send_session_end(&Event::ConnectionLost));
-                let (msg_cb, lost_cb) = {
-                    let mut cbctx = self.inner.callback_context.lock().unwrap();
-                    (
-                        cbctx.on_message_arrived.take(),
-                        cbctx.on_connection_lost.take(),
-                    )
-                };
-                if let Some((mut cb, generation)) = msg_cb {
-                    cb(self, None);
-                    self.inner
-                        .callback_context
-                        .lock()
-                        .unwrap()
-                        .on_message_arrived
-                        .restore(cb, generation);
-                }
-                if let Some((mut cb, generation)) = lost_cb {
-                    cb(self);
-                    self.inner
-                        .callback_context
-                        .lock()
-                        .unwrap()
-                        .on_connection_lost
-                        .restore(cb, generation);
-                }
-            }
-            Ev::Disconnected { reason_code, props } => {
-                // The server closing the connection ends it just as surely
-                // as losing it does, so the message consumers get their
-                // `None` here too — this is the end of their connection,
-                // and no `ConnectionLost` is coming to deliver it. The
-                // event consumers get the reason along with it.
-                self.to_sync_sinks(|sinks| {
-                    sinks.send_session_end(&Event::Disconnected {
-                        props: props.clone(),
-                        reason_code,
-                    })
-                });
+            Ev::Disconnected(cause) => {
+                // However the connection ended, the message consumers get
+                // their `None` here — this is the end of their connection,
+                // and nothing else is coming to deliver it — unless it was a
+                // `disconnect()`, which gave them theirs already. The event
+                // consumers get the cause along with it.
+                self.to_sync_sinks(|sinks| sinks.send_disconnected(&cause));
+                let ends_messages = cause.ends_messages();
                 let (msg_cb, disc_cb) = {
                     let mut cbctx = self.inner.callback_context.lock().unwrap();
-                    (
-                        cbctx.on_message_arrived.take(),
-                        cbctx.on_disconnected.take(),
-                    )
+                    let msg_cb = if ends_messages {
+                        cbctx.on_message_arrived.take()
+                    } else {
+                        None
+                    };
+                    (msg_cb, cbctx.on_disconnected.take())
                 };
                 if let Some((mut cb, generation)) = msg_cb {
                     cb(self, None);
@@ -2146,7 +2092,7 @@ impl AsyncClient {
                         .restore(cb, generation);
                 }
                 if let Some((mut cb, generation)) = disc_cb {
-                    cb(self, props, reason_code);
+                    cb(self, cause);
                     self.inner
                         .callback_context
                         .lock()
@@ -2378,7 +2324,7 @@ fn parse_server_uri(uri: &str) -> Result<ServerAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::create_options::CreateOptionsBuilder;
+    use crate::{Disconnect, create_options::CreateOptionsBuilder};
     use std::sync::{Arc, Mutex, RwLock};
 
     // Makes sure than when a client is moved, the inner struct stays at
@@ -2935,16 +2881,13 @@ mod tests {
         let calls = counter();
 
         let c = calls.clone();
-        cli.set_disconnected_callback(move |cli, _, _| {
+        cli.set_disconnected_callback(move |cli, _| {
             *c.lock().unwrap() += 1;
             cli.remove_callbacks();
         });
 
         for _ in 0..2 {
-            cli.dispatch_event(crate::runtime::Event::Disconnected {
-                reason_code: ReasonCode::NormalDisconnection,
-                props: Properties::new(),
-            });
+            cli.dispatch_event(crate::runtime::Event::Disconnected(DisconnectCause::Client));
         }
         assert_eq!(*calls.lock().unwrap(), 1);
     }
@@ -3641,48 +3584,40 @@ mod tests {
     // stop_stream removes the stream's callbacks, and only those
     // ----------------------------------------------------------------------
 
-    /// Registers one counting callback in each of the four slots and returns
-    /// the counters, in the order connected, lost, disconnected, message.
-    fn count_all_callbacks(cli: &AsyncClient) -> [Arc<Mutex<u32>>; 4] {
-        let counts: [Arc<Mutex<u32>>; 4] = [counter(), counter(), counter(), counter()];
+    /// Registers one counting callback in each of the three slots and
+    /// returns the counters, in the order connected, disconnected, message.
+    fn count_all_callbacks(cli: &AsyncClient) -> [Arc<Mutex<u32>>; 3] {
+        let counts: [Arc<Mutex<u32>>; 3] = [counter(), counter(), counter()];
 
         let c = counts[0].clone();
         cli.set_connected_callback(move |_, _| *c.lock().unwrap() += 1);
         let c = counts[1].clone();
-        cli.set_connection_lost_callback(move |_| *c.lock().unwrap() += 1);
+        cli.set_disconnected_callback(move |_, _| *c.lock().unwrap() += 1);
         let c = counts[2].clone();
-        cli.set_disconnected_callback(move |_, _, _| *c.lock().unwrap() += 1);
-        let c = counts[3].clone();
         cli.set_message_callback(move |_, _| *c.lock().unwrap() += 1);
         counts
     }
 
-    /// Dispatches one of each event the callbacks answer, in an order a
-    /// connection could produce them: established, a message, then the two
-    /// ways one ends.
-    ///
-    /// Note that a real connection ends *either* by being lost or by the
-    /// server disconnecting, never both; this sends both only to exercise
-    /// all four callbacks from one helper. Each of those two also calls the
-    /// message callback with `None` to mark the end of the message stream,
-    /// so a message callback that is still registered sees three calls in
-    /// all: the message and two ends.
+    /// Dispatches one of each event the callbacks answer, in the order a
+    /// connection produces them: established, a message, then lost. The
+    /// end also calls the message callback with `None`, so a message
+    /// callback that is still registered sees two calls in all.
     fn dispatch_one_of_each(cli: &AsyncClient) {
         use crate::runtime::Event as Ev;
         cli.dispatch_event(Ev::Connected(crate::ConnectResponse::default()));
         cli.dispatch_event(Ev::MessageArrived(Message::new("t", "p", crate::QOS_0)));
-        // Both clear the connected flag and call the message callback.
-        cli.dispatch_event(Ev::Disconnected {
-            reason_code: ReasonCode::NormalDisconnection,
-            props: Properties::new(),
-        });
-        cli.dispatch_event(Ev::ConnectionLost(Error::Disconnected));
+        cli.dispatch_event(lost());
+    }
+
+    /// The event for a connection lost to `Error::Disconnected`.
+    fn lost() -> crate::runtime::Event {
+        crate::runtime::Event::Disconnected(DisconnectCause::Error(Arc::new(Error::Disconnected)))
     }
 
     /// Streams and consumers are not callbacks. Starting one leaves the
     /// application's handlers alone, and so does stopping it — which is the
     /// whole point of the sinks: the library and the application no longer
-    /// bid for the same four slots.
+    /// bid for the same slots.
     #[test]
     fn test_streams_do_not_displace_the_applications_callbacks() {
         let mut cli = test_client();
@@ -3695,11 +3630,9 @@ mod tests {
         dispatch_one_of_each(&cli);
 
         assert_eq!(*counts[0].lock().unwrap(), 1, "connected");
-        assert_eq!(*counts[1].lock().unwrap(), 1, "connection lost");
-        assert_eq!(*counts[2].lock().unwrap(), 1, "disconnected");
-        // Three times: the arriving message, and the `None` that each of
-        // the two ways a connection can end sends to mark it.
-        assert_eq!(*counts[3].lock().unwrap(), 3, "message");
+        assert_eq!(*counts[1].lock().unwrap(), 1, "disconnected");
+        // Twice: the arriving message, and the `None` that marks the end.
+        assert_eq!(*counts[2].lock().unwrap(), 2, "message");
     }
 
     /// A message callback and a synchronous consumer both receive every
@@ -3801,11 +3734,14 @@ mod tests {
             "p",
             crate::QOS_0,
         )));
-        cli.dispatch_event(crate::runtime::Event::ConnectionLost(Error::Disconnected));
+        cli.dispatch_event(lost());
 
         assert!(matches!(rx.try_recv().unwrap(), Event::Connected(_)));
         assert!(matches!(rx.try_recv().unwrap(), Event::Message(m) if m.topic == "t"));
-        assert!(matches!(rx.try_recv().unwrap(), Event::ConnectionLost));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::Disconnected(DisconnectCause::Error(_))
+        ));
     }
 
     /// `stop_stream` closes every stream and consumer. The synchronous ones
@@ -3839,11 +3775,9 @@ mod tests {
         dispatch_one_of_each(&cli);
 
         assert_eq!(*counts[0].lock().unwrap(), 1, "connected");
-        assert_eq!(*counts[1].lock().unwrap(), 1, "connection lost");
-        assert_eq!(*counts[2].lock().unwrap(), 1, "disconnected");
-        // Three times: the arriving message, and the `None` that each of
-        // the two ways a connection can end sends to mark it.
-        assert_eq!(*counts[3].lock().unwrap(), 3, "message");
+        assert_eq!(*counts[1].lock().unwrap(), 1, "disconnected");
+        // Twice: the arriving message, and the `None` that marks the end.
+        assert_eq!(*counts[2].lock().unwrap(), 2, "message");
     }
 
     /// `remove_callbacks` clears the callbacks and leaves a stream open:
@@ -3865,7 +3799,8 @@ mod tests {
 
     /// A completed `disconnect()` ends the message stream on the callback
     /// route and for the synchronous message consumers, as v1.x did; the
-    /// event consumers are not told. (The async streams are fed by the event
+    /// event consumers and the disconnected callback hear of it from the
+    /// `Client` cause that follows. (The async streams are fed by the event
     /// loop's sinks; see
     /// `runtime::sinks::tests::test_disconnect_done_ends_only_the_message_streams`.)
     #[test]
@@ -3879,7 +3814,12 @@ mod tests {
 
         cli.dispatch_event(Ev::DisconnectDone);
 
-        assert_eq!(*counts[3].lock().unwrap(), 1, "message callback given None");
+        assert_eq!(*counts[2].lock().unwrap(), 1, "message callback given None");
+        assert_eq!(
+            *counts[1].lock().unwrap(),
+            0,
+            "disconnected waits for the cause"
+        );
         assert!(
             matches!(sync_msgs.try_recv(), Ok(None)),
             "a sync consumer ends with None"
@@ -3892,11 +3832,9 @@ mod tests {
     }
 
     /// A server DISCONNECT ends the connection on the callback route and
-    /// for the synchronous consumers, and it is the *only* notice sent:
-    /// `connection_lost` means the connection was lost unexpectedly, which
-    /// this was not. Every established connection gets one or the other,
-    /// never both and never neither. (The async streams are fed by the
-    /// event loop's sinks, not by the dispatcher; see
+    /// for the synchronous consumers: `disconnected` with the `Server`
+    /// cause, and `None` to the message routes. (The async streams are fed
+    /// by the event loop's sinks, not by the dispatcher; see
     /// `runtime::sinks::tests::test_server_disconnect_ends_the_message_streams_too`.)
     #[test]
     fn test_server_disconnect_ends_every_dispatched_route() {
@@ -3906,21 +3844,21 @@ mod tests {
         let counts = count_all_callbacks(&cli);
         let sync_msgs = cli.start_consuming();
         let sync_events = cli.start_consuming_events(10);
+        let cause = record_cause(&cli);
 
-        cli.dispatch_event(Ev::Disconnected {
-            reason_code: ReasonCode::ServerShuttingDown,
-            props: Properties::new(),
-        });
+        let disc = Disconnect::with_properties(ReasonCode::ServerShuttingDown, None);
+        cli.dispatch_event(Ev::Disconnected(DisconnectCause::Server(disc)));
 
-        // The callback route: `disconnected` with the reason, the message
-        // callback with `None`, and nothing on `connection_lost`.
-        assert_eq!(*counts[2].lock().unwrap(), 1, "disconnected");
-        assert_eq!(*counts[3].lock().unwrap(), 1, "message callback given None");
-        assert_eq!(
-            *counts[1].lock().unwrap(),
-            0,
-            "connection_lost must not fire"
-        );
+        // The callback route: `disconnected` with the reason, and the
+        // message callback with `None`.
+        assert!(matches!(
+            cause.lock().unwrap().take(),
+            Some(DisconnectCause::Server(Disconnect {
+                reason_code: ReasonCode::ServerShuttingDown,
+                ..
+            }))
+        ));
+        assert_eq!(*counts[2].lock().unwrap(), 1, "message callback given None");
 
         // The synchronous consumers end the same way.
         assert!(
@@ -3930,8 +3868,8 @@ mod tests {
         assert!(
             matches!(
                 sync_events.try_recv(),
-                Ok(Event::Disconnected { reason_code, .. })
-                    if reason_code == ReasonCode::ServerShuttingDown
+                Ok(Event::Disconnected(DisconnectCause::Server(d)))
+                    if d.reason_code == ReasonCode::ServerShuttingDown
             ),
             "a sync event consumer is given the reason"
         );
@@ -3941,23 +3879,71 @@ mod tests {
         assert!(sync_events.try_recv().is_err());
     }
 
-    /// The counterpart: a connection lost without a DISCONNECT reports
-    /// `connection_lost` and not `disconnected`.
+    /// A lost connection reports `disconnected` with the error, and ends
+    /// the message routes with `None`.
     #[test]
-    fn test_lost_connection_does_not_report_disconnected() {
+    fn test_lost_connection_reports_the_error() {
+        let cli = test_client();
+        let counts = count_all_callbacks(&cli);
+        let sync_msgs = cli.start_consuming();
+        let sync_events = cli.start_consuming_events(10);
+        let cause = record_cause(&cli);
+
+        cli.dispatch_event(lost());
+
+        assert!(matches!(
+            cause.lock().unwrap().take(),
+            Some(DisconnectCause::Error(e)) if matches!(*e, Error::Disconnected)
+        ));
+        assert_eq!(*counts[2].lock().unwrap(), 1, "message callback given None");
+        assert!(matches!(sync_msgs.try_recv(), Ok(None)));
+        assert!(matches!(
+            sync_events.try_recv(),
+            Ok(Event::Disconnected(DisconnectCause::Error(_)))
+        ));
+    }
+
+    /// A `disconnect()` that closed a connection reports `disconnected` with
+    /// the `Client` cause, to the callback and the event consumers. The
+    /// message routes had their `None` from `DisconnectDone`, so they are
+    /// given no second one.
+    #[test]
+    fn test_client_disconnect_reports_the_client_cause() {
         use crate::runtime::Event as Ev;
 
         let cli = test_client();
         let counts = count_all_callbacks(&cli);
         let sync_msgs = cli.start_consuming();
         let sync_events = cli.start_consuming_events(10);
+        let cause = record_cause(&cli);
 
-        cli.dispatch_event(Ev::ConnectionLost(Error::Disconnected));
+        cli.dispatch_event(Ev::DisconnectDone);
+        cli.dispatch_event(Ev::Disconnected(DisconnectCause::Client));
 
-        assert_eq!(*counts[1].lock().unwrap(), 1, "connection lost");
-        assert_eq!(*counts[2].lock().unwrap(), 0, "disconnected must not fire");
-        assert_eq!(*counts[3].lock().unwrap(), 1, "message callback given None");
+        assert!(matches!(
+            cause.lock().unwrap().take(),
+            Some(DisconnectCause::Client)
+        ));
+        assert_eq!(
+            *counts[2].lock().unwrap(),
+            1,
+            "one `None`, from the disconnect"
+        );
         assert!(matches!(sync_msgs.try_recv(), Ok(None)));
-        assert!(matches!(sync_events.try_recv(), Ok(Event::ConnectionLost)));
+        assert!(sync_msgs.try_recv().is_err(), "and only one");
+        assert!(matches!(
+            sync_events.try_recv(),
+            Ok(Event::Disconnected(DisconnectCause::Client))
+        ));
+        assert!(sync_events.try_recv().is_err());
+    }
+
+    /// Replaces the disconnected callback with one that records the cause
+    /// it is given.
+    fn record_cause(cli: &AsyncClient) -> Arc<Mutex<Option<DisconnectCause>>> {
+        let cause = Arc::new(Mutex::new(None));
+        let c = cause.clone();
+        cli.set_disconnected_callback(move |_, cause| *c.lock().unwrap() = Some(cause));
+        cause
     }
 }

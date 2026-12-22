@@ -85,8 +85,10 @@ fn main() {
 
         // Notification callback(s)
 
-        cli.set_disconnected_callback(|_, _props, reason| {
-            println!("Server disconnected with reason: {}", reason);
+        cli.set_disconnected_callback(|_, cause| {
+            if let mqtt::DisconnectCause::Server(disc) = cause {
+                println!("Server disconnected with reason: {}", disc.reason_code);
+            }
         });
 
         // Get message stream before connecting.

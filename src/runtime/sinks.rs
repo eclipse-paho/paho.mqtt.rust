@@ -39,7 +39,7 @@
 //! [`start_consuming`]: crate::AsyncClient::start_consuming
 //! [`start_consuming_events`]: crate::AsyncClient::start_consuming_events
 
-use crate::{Event, Message, Properties, ReasonCode};
+use crate::{DisconnectCause, Event, Message};
 use async_channel::{Sender, TrySendError};
 use std::{future::Future, pin::Pin};
 
@@ -145,8 +145,8 @@ impl Sinks {
     ///
     /// Message streams carry messages alone, so they are not told; the one
     /// thing they do see is the end of the connection, through
-    /// [`deliver_connection_lost`](Self::deliver_connection_lost) or
-    /// [`deliver_disconnected`](Self::deliver_disconnected).
+    /// [`deliver_disconnected`](Self::deliver_disconnected) or
+    /// [`deliver_disconnect_done`](Self::deliver_disconnect_done).
     pub(crate) fn deliver_event(&mut self, ev: Event) -> Option<Parked> {
         self.prune();
         let mut blocked = Blocked::default();
@@ -170,37 +170,15 @@ impl Sinks {
         blocked.into_parked()
     }
 
-    /// Tells every sink the connection has ended: `None` to the message
-    /// streams, as the message callback is given, and `ev` to the event
-    /// streams.
-    ///
-    /// A connection ends in one of two ways, and `ev` says which:
-    /// [`Event::ConnectionLost`] when it was lost unexpectedly, or
-    /// [`Event::Disconnected`] when the server closed it and said why. A
-    /// message stream cannot carry a reason, so it sees the same `None`
-    /// either way — what it needs to know is that the connection is over.
-    ///
-    /// Sent from the same task that fed them the messages, after the last of
-    /// those, so the end cannot overtake what came before it.
-    fn deliver_session_end(&mut self, ev: Event) -> Option<Parked> {
-        self.prune();
-        let mut blocked = Blocked::default();
-        for sink in &self.list {
-            match sink {
-                Sink::Messages(tx) => blocked.push_msg(tx, None),
-                Sink::Events(tx) => blocked.push_event(tx, ev.clone()),
-            }
-        }
-        blocked.into_parked()
-    }
-
     /// Tells the message streams that a `disconnect()` has completed, with
     /// `None`, as the message callback is told.
     ///
-    /// The event streams are not told: they hear of connection changes
-    /// through events, and a `disconnect()` the application made itself is
-    /// not one, as in v1.x. Nor is any stream closed, so a stream that
-    /// carries on after the `None` is fed again by the next connection.
+    /// The event streams are not told here: they hear of the connection the
+    /// `disconnect()` closed, if there was one, from a
+    /// [`DisconnectCause::Client`] given to
+    /// [`deliver_disconnected`](Self::deliver_disconnected). Nor is any
+    /// stream closed, so a stream that carries on after the `None` is fed
+    /// again by the next connection.
     pub(crate) fn deliver_disconnect_done(&mut self) -> Option<Parked> {
         self.prune();
         let mut blocked = Blocked::default();
@@ -212,25 +190,32 @@ impl Sinks {
         blocked.into_parked()
     }
 
-    /// Ends the connection on every sink, unexpectedly: `None` to the
-    /// message streams and [`Event::ConnectionLost`] to the event streams.
-    pub(crate) fn deliver_connection_lost(&mut self) -> Option<Parked> {
-        self.deliver_session_end(Event::ConnectionLost)
-    }
-
-    /// Ends the connection on every sink because the server closed it:
-    /// `None` to the message streams and [`Event::Disconnected`], carrying
-    /// the reason, to the event streams.
+    /// Tells every sink that an established connection has ended:
+    /// [`Event::Disconnected`], carrying the cause, to the event streams, and
+    /// `None` to the message streams, as the message callback is given.
     ///
-    /// The counterpart to
-    /// [`deliver_connection_lost`](Self::deliver_connection_lost); a
-    /// connection that was established gets one or the other, never both.
-    pub(crate) fn deliver_disconnected(
-        &mut self,
-        reason_code: ReasonCode,
-        props: Properties,
-    ) -> Option<Parked> {
-        self.deliver_session_end(disconnected_event(reason_code, props))
+    /// A message stream cannot carry a cause, so it sees the same `None`
+    /// whatever ended the connection — what it needs to know is that the
+    /// connection is over. The exception is [`DisconnectCause::Client`]: a
+    /// `disconnect()` gives the message streams their `None` through
+    /// [`deliver_disconnect_done`](Self::deliver_disconnect_done), once for
+    /// each call, so this adds none.
+    ///
+    /// Sent from the same task that fed them the messages, after the last of
+    /// those, so the end cannot overtake what came before it.
+    pub(crate) fn deliver_disconnected(&mut self, cause: DisconnectCause) -> Option<Parked> {
+        self.prune();
+        let ends_messages = cause.ends_messages();
+        let ev = Event::Disconnected(cause);
+        let mut blocked = Blocked::default();
+        for sink in &self.list {
+            match sink {
+                Sink::Messages(tx) if ends_messages => blocked.push_msg(tx, None),
+                Sink::Messages(_) => {}
+                Sink::Events(tx) => blocked.push_event(tx, ev.clone()),
+            }
+        }
+        blocked.into_parked()
     }
 }
 
@@ -293,12 +278,6 @@ pub(crate) fn chain(first: Option<Parked>, second: Option<Parked>) -> Option<Par
     }
 }
 
-/// Builds the public `Disconnected` event. Keeps the mapping to the public
-/// types in this module, where the rest of it lives.
-fn disconnected_event(reason_code: ReasonCode, props: Properties) -> Event {
-    Event::Disconnected { props, reason_code }
-}
-
 /////////////////////////////////////////////////////////////////////////////
 //                              Unit Tests
 /////////////////////////////////////////////////////////////////////////////
@@ -306,7 +285,8 @@ fn disconnected_event(reason_code: ReasonCode, props: Properties) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::QOS_1;
+    use crate::{Disconnect, Error, QOS_1, ReasonCode};
+    use std::sync::Arc;
 
     fn msg(topic: &str) -> Message {
         Message::new(topic, "payload", QOS_1)
@@ -386,20 +366,24 @@ mod tests {
         sinks.add(Sink::Messages(mtx));
         sinks.add(Sink::Events(etx));
 
-        assert!(sinks.deliver_connection_lost().is_none());
+        let cause = DisconnectCause::Error(Arc::new(Error::Disconnected));
+        assert!(sinks.deliver_disconnected(cause).is_none());
 
         assert!(
             mrx.try_recv().unwrap().is_none(),
             "end of the message stream"
         );
-        assert!(matches!(erx.try_recv().unwrap(), Event::ConnectionLost));
+        assert!(matches!(
+            erx.try_recv().unwrap(),
+            Event::Disconnected(DisconnectCause::Error(e)) if matches!(*e, Error::Disconnected)
+        ));
     }
 
     /// A server DISCONNECT ends the connection just as a lost one does, so
     /// the message streams get the same `None`; only the event streams can
-    /// carry the reason. The two are alternatives — a connection that was
-    /// established sees one or the other, never both — so a message stream
-    /// that was not given its `None` here would never get one.
+    /// carry the reason. A connection that was established ends once, with
+    /// one cause, so a message stream that was not given its `None` here
+    /// would never get one.
     #[test]
     fn test_server_disconnect_ends_the_message_streams_too() {
         let (mtx, mrx) = async_channel::unbounded();
@@ -408,9 +392,10 @@ mod tests {
         sinks.add(Sink::Messages(mtx));
         sinks.add(Sink::Events(etx));
 
+        let disc = Disconnect::with_properties(ReasonCode::ServerShuttingDown, None);
         assert!(
             sinks
-                .deliver_disconnected(ReasonCode::ServerShuttingDown, Properties::new())
+                .deliver_disconnected(DisconnectCause::Server(disc))
                 .is_none()
         );
 
@@ -420,10 +405,10 @@ mod tests {
         );
         assert!(matches!(
             erx.try_recv().unwrap(),
-            Event::Disconnected {
+            Event::Disconnected(DisconnectCause::Server(Disconnect {
                 reason_code: ReasonCode::ServerShuttingDown,
                 ..
-            }
+            }))
         ));
 
         // And nothing more on either.
@@ -432,7 +417,8 @@ mod tests {
     }
 
     /// A completed `disconnect()` gives the message streams their `None`,
-    /// as v1.x did, and tells the event streams nothing. Neither is closed.
+    /// as v1.x did, and tells the event streams nothing: they hear of it
+    /// from the `Client` cause. Neither is closed.
     #[test]
     fn test_disconnect_done_ends_only_the_message_streams() {
         let (mtx, mrx) = async_channel::unbounded();
@@ -452,6 +438,29 @@ mod tests {
         assert!(!mrx.is_closed() && !erx.is_closed());
     }
 
+    /// A `Client` cause goes to the event streams only: the message streams
+    /// had their `None` from each completed `disconnect()`.
+    #[test]
+    fn test_client_cause_skips_message_streams() {
+        let (mtx, mrx) = async_channel::unbounded::<Option<Message>>();
+        let (etx, erx) = async_channel::unbounded();
+        let mut sinks = Sinks::default();
+        sinks.add(Sink::Messages(mtx));
+        sinks.add(Sink::Events(etx));
+
+        assert!(
+            sinks
+                .deliver_disconnected(DisconnectCause::Client)
+                .is_none()
+        );
+
+        assert!(mrx.try_recv().is_err(), "no second `None`");
+        assert!(matches!(
+            erx.try_recv().unwrap(),
+            Event::Disconnected(DisconnectCause::Client)
+        ));
+    }
+
     /// A connection event goes to the event streams only.
     #[test]
     fn test_connection_event_skips_message_streams() {
@@ -461,18 +470,12 @@ mod tests {
         sinks.add(Sink::Messages(mtx));
         sinks.add(Sink::Events(etx));
 
-        sinks.deliver_event(disconnected_event(
-            ReasonCode::NormalDisconnection,
-            Properties::new(),
-        ));
+        sinks.deliver_event(Event::Connected(Default::default()));
 
         assert!(
             mrx.try_recv().is_err(),
             "a message stream has no event to see"
         );
-        assert!(matches!(
-            erx.try_recv().unwrap(),
-            Event::Disconnected { .. }
-        ));
+        assert!(matches!(erx.try_recv().unwrap(), Event::Connected(_)));
     }
 }

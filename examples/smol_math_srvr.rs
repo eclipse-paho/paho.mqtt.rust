@@ -237,12 +237,12 @@ fn main() -> mqtt::Result<()> {
                         eprintln!("Error: {}", err);
                     }
                 }
-                mqtt::Event::ConnectionLost => {
+                mqtt::Event::Disconnected(mqtt::DisconnectCause::Error(_)) => {
                     if !try_reconnect(&cli, conn_opts.clone()).await {
                         break;
                     }
                 }
-                mqtt::Event::Disconnected { .. } => break,
+                mqtt::Event::Disconnected(_) => break,
                 _ => {}
             }
         }

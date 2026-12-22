@@ -120,15 +120,15 @@ fn main() {
                     }
                     println!("{}", msg);
                 }
-                Event::ConnectionLost => {
-                    println!("Lost connection. Attempting reconnect...");
+                Event::Disconnected(mqtt::DisconnectCause::Error(err)) => {
+                    println!("Lost connection: {}. Attempting reconnect...", err);
                     while let Err(err) = cli.reconnect().await {
                         println!("  Error reconnecting: {}", err);
                         smol::Timer::after(RECONN_RETRY_PERIOD).await;
                     }
                 }
-                Event::Disconnected { reason_code, .. } => {
-                    println!("Disconnected: {}\nExiting.", reason_code);
+                Event::Disconnected(cause) => {
+                    println!("{}\nExiting.", cause);
                     break;
                 }
             }

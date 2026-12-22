@@ -30,8 +30,8 @@
 
 use crate::{
     AsyncClient, AsyncReceiver, ConnectOptions, ConnectResponse, ConnectionState, CreateOptions,
-    DeliveryToken, DisconnectOptions, Error, Event, Message, MqttVersion, Properties,
-    PublishResponse, QoS, ReasonCode, Result, SubscribeOptions, SubscribeResponse, SyncReceiver,
+    DeliveryToken, DisconnectCause, DisconnectOptions, Error, Event, Message, MqttVersion,
+    Properties, PublishResponse, QoS, Result, SubscribeOptions, SubscribeResponse, SyncReceiver,
     UserData,
 };
 use std::time::Duration;
@@ -450,28 +450,17 @@ impl Client {
         self.cli.remove_connected_callback();
     }
 
-    /// Sets the callback for when the connection to the broker is lost.
-    pub fn set_connection_lost_callback<F>(&self, cb: F)
-    where
-        F: FnMut(&AsyncClient) + Send + 'static,
-    {
-        self.cli.set_connection_lost_callback(cb);
-    }
-
-    /// Removes the callback for when the connection is lost.
-    pub fn remove_connection_lost_callback(&self) {
-        self.cli.remove_connection_lost_callback();
-    }
-
-    /// Sets the callback for when a DISCONNECT packet arrives from the broker.
+    /// Sets the callback for when a connection ends, with the cause.
+    ///
+    /// See [`AsyncClient::set_disconnected_callback`].
     pub fn set_disconnected_callback<F>(&self, cb: F)
     where
-        F: FnMut(&AsyncClient, Properties, ReasonCode) + Send + 'static,
+        F: FnMut(&AsyncClient, DisconnectCause) + Send + 'static,
     {
         self.cli.set_disconnected_callback(cb);
     }
 
-    /// Removes the callback for when a DISCONNECT packet is received.
+    /// Removes the callback for when a connection ends.
     pub fn remove_disconnected_callback(&self) {
         self.cli.remove_disconnected_callback();
     }

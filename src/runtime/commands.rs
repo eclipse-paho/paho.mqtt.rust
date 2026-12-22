@@ -39,9 +39,9 @@ use paho_mqtt_codec::{
 
 use super::sinks::Sink;
 use crate::{
-    AuthHandler, ClientPersistence, ConnectResponse, ConnectionState, CreateOptions, Error,
-    Message, PublishResponse, SubscribeOptions, SubscribeResponse, UnsubscribeResponse,
-    token::Completer,
+    AuthHandler, ClientPersistence, ConnectResponse, ConnectionState, CreateOptions,
+    DisconnectCause, Error, Message, PublishResponse, SubscribeOptions, SubscribeResponse,
+    UnsubscribeResponse, token::Completer,
 };
 
 #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
@@ -54,7 +54,7 @@ use std::collections::HashMap;
 /// Created with the event loop (`RuntimeHandle::new`) and held only by it and
 /// the session it is running, so the loop is the one writer. That is the
 /// point: the `connected` flag this replaced was also cleared by the
-/// dispatcher thread when it got round to a `ConnectionLost`, by which time
+/// dispatcher thread when it got round to a lost connection, by which time
 /// an automatic reconnect could already have set it again — leaving a
 /// connected client reporting itself disconnected. The API reads the state
 /// through a [`StateView`], which cannot write.
@@ -706,17 +706,12 @@ pub(crate) enum Command {
 pub(crate) enum Event {
     /// A connection to the broker was successfully established (CONNACK received).
     Connected(ConnectResponse),
-    /// The network connection was lost unexpectedly.
-    ConnectionLost(Error),
     /// An application message arrived from the broker.
     MessageArrived(Message),
-    /// The broker sent a DISCONNECT packet (v5) or cleanly closed the connection.
-    Disconnected {
-        /// Disconnect reason code (always `NormalDisconnection` for v3.1.1).
-        reason_code: ReasonCode,
-        /// MQTT v5 properties; empty for v3.1.1.
-        props: CodecProperties,
-    },
+    /// An established connection ended, for the reason given; see
+    /// [`DisconnectCause`] for when each is sent. Every `Connected` is
+    /// followed by exactly one.
+    Disconnected(DisconnectCause),
     /// A TLS error occurred during connection setup (only when the `tls`
     /// feature is enabled and TLS is configured).
     TlsError(crate::TlsError),

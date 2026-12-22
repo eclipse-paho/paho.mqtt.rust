@@ -103,9 +103,11 @@ fn main() -> mqtt::Result<()> {
 
     // Set a closure to be called when the client loses the connection.
     // It will simply end the session.
-    cli.set_connection_lost_callback(|_cli| {
-        println!("*** Connection lost ***");
-        process::exit(2);
+    cli.set_disconnected_callback(|_cli, cause| {
+        if let mqtt::DisconnectCause::Error(err) = cause {
+            println!("*** Connection lost: {} ***", err);
+            process::exit(2);
+        }
     });
 
     // Attach a closure to the client to receive callbacks on incoming

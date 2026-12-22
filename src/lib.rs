@@ -216,7 +216,7 @@ pub use crossbeam_channel::{self as sync_channel, Receiver as SyncReceiver};
 
 /// Re-export the codec
 pub use paho_mqtt_codec::{
-    self, MQTT_VERSION_3, MQTT_VERSION_3_1, MQTT_VERSION_3_1_1, MQTT_VERSION_5,
+    self, Disconnect, MQTT_VERSION_3, MQTT_VERSION_3_1, MQTT_VERSION_3_1_1, MQTT_VERSION_5,
     MQTT_VERSION_DEFAULT, MqttVersion, QOS_0, QOS_1, QOS_2, QoS, ReasonCode, topic as topic_rules,
 };
 
@@ -229,8 +229,7 @@ pub use crate::auth::{AuthCallback, AuthChallenge, AuthHandler};
 pub mod async_client;
 #[cfg(any(feature = "tokio", feature = "smol"))]
 pub use crate::async_client::{
-    AsyncClient, ConnectedCallback, ConnectionLostCallback, DisconnectedCallback,
-    MessageArrivedCallback, TlsErrorCallback,
+    AsyncClient, ConnectedCallback, DisconnectedCallback, MessageArrivedCallback, TlsErrorCallback,
 };
 
 /// The synchronous API
@@ -245,7 +244,7 @@ pub use crate::{
     create_options::{CreateOptions, CreateOptionsBuilder, RuntimeMode},
     disconnect_options::{DisconnectOptions, DisconnectOptionsBuilder},
     error::{Error, ProxyError, Result, TlsError, TlsErrorKind},
-    event::Event,
+    event::{DisconnectCause, Event},
     message::{IntoPayload, Message, MessageBuilder},
     persistence::{
         ClientPersistence, ClientPersistenceBox, Durability, FilePersistence, LogPersistence,

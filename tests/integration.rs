@@ -4750,20 +4750,20 @@ fn test_connected_callback() {
     cli.disconnect(None).wait().ok();
 }
 
-// The connection_lost callback must fire when the broker closes our session
-// from under us (duplicate client_id takeover).
+// The disconnected callback must fire, with an `Error` cause, when the
+// broker closes our session from under us (duplicate client_id takeover).
 #[test]
 fn test_connection_lost_callback() {
     use std::sync::mpsc;
 
     const CLIENT_ID: &str = "paho-rust-v2-connlost-cb";
 
-    let (tx, rx) = mpsc::channel::<()>();
+    let (tx, rx) = mpsc::channel::<mqtt::DisconnectCause>();
 
     // Deliberately v3: it has no server DISCONNECT packet, so a takeover
-    // simply closes the socket and the client has to infer the loss. That is
-    // what `connection_lost` is for. The v5 case, where the broker announces
-    // the takeover with a reason, is the test below.
+    // simply closes the socket and the client has to infer the loss, which
+    // it reports as an `Error` cause. The v5 case, where the broker
+    // announces the takeover with a reason, is the test below.
     let cli = mqtt::AsyncClient::new(
         mqtt::CreateOptionsBuilder::new()
             .server_uri(HOST)
@@ -4772,11 +4772,8 @@ fn test_connection_lost_callback() {
             .finalize(),
     )
     .unwrap();
-    cli.set_connection_lost_callback(move |_cli| {
-        let _ = tx.send(());
-    });
-    cli.set_disconnected_callback(|_, _, rc| {
-        panic!("v3 has no server DISCONNECT, yet `disconnected` fired with {rc:?}");
+    cli.set_disconnected_callback(move |_, cause| {
+        let _ = tx.send(cause);
     });
 
     let opts = mqtt::ConnectOptionsBuilder::new_v3().finalize();
@@ -4796,24 +4793,29 @@ fn test_connection_lost_callback() {
         .wait()
         .expect("intruder connect failed");
 
-    rx.recv_timeout(Duration::from_secs(5))
-        .expect("connection_lost callback did not fire within 5 s");
+    let cause = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("disconnected callback did not fire within 5 s");
+    assert!(
+        matches!(cause, mqtt::DisconnectCause::Error(_)),
+        "v3 has no server DISCONNECT, so the cause is an error, not {cause:?}"
+    );
 
     drop(intruder);
 }
 
 /// The v5 counterpart, against a real broker: a session taken over by
 /// another client with the same identifier is announced with a DISCONNECT
-/// carrying `SessionTakenOver`, so it is reported as `disconnected` with
-/// that reason — and **not** as `connection_lost`, which means a connection
-/// lost without notice.
+/// carrying `SessionTakenOver`, so it is reported with the `Server` cause
+/// and that reason, and only once — not again as an `Error` when the socket
+/// then closes.
 #[test]
 fn test_v5_session_taken_over_reports_disconnected() {
     use std::sync::mpsc;
 
     const CLIENT_ID: &str = "paho-rust-v2-takeover-v5";
 
-    let (tx, rx) = mpsc::channel::<Result<mqtt::ReasonCode, ()>>();
+    let (tx, rx) = mpsc::channel::<mqtt::DisconnectCause>();
 
     let cli = mqtt::AsyncClient::new(
         mqtt::CreateOptionsBuilder::new()
@@ -4822,12 +4824,8 @@ fn test_v5_session_taken_over_reports_disconnected() {
             .finalize(),
     )
     .unwrap();
-    let dtx = tx.clone();
-    cli.set_disconnected_callback(move |_, _props, rc| {
-        let _ = dtx.send(Ok(rc));
-    });
-    cli.set_connection_lost_callback(move |_cli| {
-        let _ = tx.send(Err(()));
+    cli.set_disconnected_callback(move |_, cause| {
+        let _ = tx.send(cause);
     });
 
     cli.connect(None).wait().expect("connect failed");
@@ -4844,23 +4842,85 @@ fn test_v5_session_taken_over_reports_disconnected() {
         .wait()
         .expect("intruder connect failed");
 
-    // Whichever callback fires first; it must be `disconnected`.
     let first = rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("neither callback fired within 5 s");
-    assert_eq!(
-        Ok(mqtt::ReasonCode::SessionTakenOver),
-        first,
-        "a takeover is announced, so it is `disconnected`, not `connection_lost`"
+        .expect("the disconnected callback did not fire within 5 s");
+    assert!(
+        matches!(
+            &first,
+            mqtt::DisconnectCause::Server(d) if d.reason_code == mqtt::ReasonCode::SessionTakenOver
+        ),
+        "a takeover is announced, so the cause is the server's DISCONNECT, not {first:?}"
     );
 
-    // And the other one must not follow.
+    // And no second cause follows.
     assert!(
         rx.recv_timeout(Duration::from_millis(500)).is_err(),
-        "only one of `disconnected` and `connection_lost` may fire"
+        "a connection ends once"
     );
 
     drop(intruder);
+}
+
+/// A `disconnect()` that closes a connection is reported to the
+/// disconnected callback with the `Client` cause, once however many
+/// `disconnect()` calls there were, and after the message callback's `None`.
+/// One made while there is no connection reports nothing: there is no
+/// connection for it to end.
+#[test]
+fn test_client_disconnect_reports_the_client_cause() {
+    use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode};
+    use std::sync::{Arc, Mutex};
+
+    let broker = common::spawn_broker_seq(1, |pkt, _conn| match pkt {
+        Packet::Connect(_) => {
+            vec![Packet::ConnAck(ConnAck::new(false, ReasonCode::Success))].into()
+        }
+        _ => common::Reply::none(),
+    });
+
+    let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let l = log.clone();
+    cli.set_disconnected_callback(move |_, cause| l.lock().unwrap().push(format!("{cause:?}")));
+    let l = log.clone();
+    cli.set_message_callback(move |_, msg| {
+        if msg.is_none() {
+            l.lock().unwrap().push("none".into());
+        }
+    });
+    let events = cli.start_consuming_events(None);
+
+    cli.connect(mqtt::ConnectOptionsBuilder::new_v5().finalize())
+        .wait()
+        .expect("connect failed");
+    cli.disconnect(None).wait().expect("disconnect failed");
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !log.lock().unwrap().iter().any(|e| e == "Client") && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // With no connection, this one has nothing to end.
+    cli.disconnect(None)
+        .wait()
+        .expect("second disconnect failed");
+    std::thread::sleep(Duration::from_millis(300));
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["none", "Client", "none"],
+        "a `None` for each disconnect, and one `Client` cause for the connection"
+    );
+    assert!(matches!(events.try_recv(), Ok(mqtt::Event::Connected(_))));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(mqtt::Event::Disconnected(mqtt::DisconnectCause::Client))
+    ));
+    assert!(
+        events.try_recv().is_err(),
+        "nothing for the second disconnect"
+    );
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -5002,15 +5062,15 @@ fn test_max_inflight() {
 // Async stream API
 /////////////////////////////////////////////////////////////////////////////
 
-/// A broker-initiated DISCONNECT (v5) is reported as `disconnected`, with
-/// its reason code, and **not** as `connection_lost`: that one means the
-/// connection was lost unexpectedly, which an announced close is not. Every
-/// established connection ends with one of the two, never both.
+/// A broker-initiated DISCONNECT (v5) is reported to the disconnected
+/// callback with the `Server` cause and its reason code, and only that: the
+/// socket closing after it is not reported again as an `Error` cause. Every
+/// established connection ends once.
 ///
 /// The message routes still have to be told the connection is over, so the
 /// DISCONNECT carries the `None` that a lost connection would have.
 #[test]
-fn test_server_disconnect_reports_disconnected_not_lost() {
+fn test_server_disconnect_reports_the_server_cause_only() {
     use mqtt::paho_mqtt_codec::{ConnAck, Disconnect, Packet, ReasonCode, SubAck};
     use std::sync::{Arc, Mutex};
 
@@ -5037,15 +5097,17 @@ fn test_server_disconnect_reports_disconnected_not_lost() {
 
     let mut cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
 
-    // One log for all three callbacks, so the test can see not just what
-    // fired but in what order — and, more to the point, what did not.
+    // One log for both callbacks, so the test can see not just what fired
+    // but in what order — and, more to the point, what did not.
     let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
     let l = log.clone();
-    cli.set_connection_lost_callback(move |_| l.lock().unwrap().push("lost".into()));
-    let l = log.clone();
-    cli.set_disconnected_callback(move |_, _props, rc| {
-        l.lock().unwrap().push(format!("disconnected:{}", rc as u8))
+    cli.set_disconnected_callback(move |_, cause| {
+        l.lock().unwrap().push(match cause {
+            mqtt::DisconnectCause::Server(d) => format!("disconnected:{}", d.reason_code as u8),
+            mqtt::DisconnectCause::Client => "client".into(),
+            mqtt::DisconnectCause::Error(_) => "lost".into(),
+        })
     });
     let l = log.clone();
     cli.set_message_callback(move |_, msg| {
@@ -5079,10 +5141,8 @@ fn test_server_disconnect_reports_disconnected_not_lost() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    // ... then give anything else that was coming time to arrive. Without
-    // this the assertion below would pass against the old behaviour, which
-    // delivered the stream's `None` from the `ConnectionLost` arm *before*
-    // invoking the lost callback.
+    // ... then give anything else that was coming time to arrive, so that
+    // a second cause would be seen.
     std::thread::sleep(Duration::from_millis(500));
 
     let log = log.lock().unwrap().clone();
@@ -5094,8 +5154,8 @@ fn test_server_disconnect_reports_disconnected_not_lost() {
         "the disconnected callback should carry the server's reason code; log: {log:?}"
     );
     assert!(
-        !log.contains(&"lost".to_string()),
-        "connection_lost must not fire for an announced disconnect; log: {log:?}"
+        !log.contains(&"lost".to_string()) && !log.contains(&"client".to_string()),
+        "an announced disconnect is reported once; log: {log:?}"
     );
     assert!(
         log.contains(&"none".to_string()),
@@ -5175,7 +5235,8 @@ fn stream_recv<T>(stream: &mqtt::AsyncReceiver<T>) -> Option<T> {
 /// A completed `disconnect()` ends the message streams and consumers with
 /// `None`, as it did in v1.x, after the messages that came before it, so a
 /// loop reading until `None` finishes. The streams stay open, and the next
-/// connection feeds them again. Event streams are not told.
+/// connection feeds them again. Event streams are told with the `Client`
+/// cause.
 #[test]
 fn test_disconnect_ends_the_message_streams() {
     let topic = topic!("stream/disconnect_none");
@@ -5216,13 +5277,19 @@ fn test_disconnect_ends_the_message_streams() {
         "the consumer was not ended"
     );
 
-    // The event stream saw the connection and the message, and nothing for
-    // the disconnect the application made itself.
+    // The event stream saw the connection, the message, and the end of the
+    // connection, with the `Client` cause.
     std::thread::sleep(Duration::from_millis(200));
     let evs: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
     assert!(
-        evs.iter()
-            .all(|e| matches!(e, mqtt::Event::Connected(_) | mqtt::Event::Message(_))),
+        matches!(
+            evs.as_slice(),
+            [
+                mqtt::Event::Connected(_),
+                mqtt::Event::Message(_),
+                mqtt::Event::Disconnected(mqtt::DisconnectCause::Client)
+            ]
+        ),
         "unexpected events: {evs:?}"
     );
 
@@ -5768,7 +5835,7 @@ fn test_current_server_uri_names_the_server_connected_to() {
 /// callback thread is still working through the old connection's events.
 ///
 /// The `connected` flag this replaced was also cleared by the callback
-/// thread when it reached `ConnectionLost`. Held up here by a slow message
+/// thread when it reached the end of the connection. Held up here by a slow message
 /// callback, it got there after the event loop had already reconnected, and
 /// left a connected client reporting itself disconnected.
 #[test]
@@ -5821,17 +5888,18 @@ fn test_is_connected_survives_a_late_connection_lost() {
         }),
         "the client should have reconnected"
     );
-    // Long enough for the callback thread to reach the `ConnectionLost`.
+    // Long enough for the callback thread to reach the end of the connection.
     std::thread::sleep(Duration::from_millis(1000));
 
     assert_eq!(cli.state(), mqtt::ConnectionState::Connected);
     assert!(cli.is_connected());
 }
 
-/// The state has already moved on when the `connection_lost` callback runs:
-/// `Disconnected` without automatic reconnect, `Retrying` with it.
+/// The state has already moved on when the disconnected callback runs for a
+/// lost connection: `Disconnected` without automatic reconnect, `Retrying`
+/// with it.
 #[test]
-fn test_connection_lost_callback_sees_the_new_state() {
+fn test_disconnected_callback_sees_the_new_state() {
     use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode};
     use std::sync::{Arc, Mutex};
 
@@ -5848,7 +5916,13 @@ fn test_connection_lost_callback_sees_the_new_state() {
         let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
         let seen: Arc<Mutex<Option<mqtt::ConnectionState>>> = Arc::default();
         let s = Arc::clone(&seen);
-        cli.set_connection_lost_callback(move |cli| *s.lock().unwrap() = Some(cli.state()));
+        cli.set_disconnected_callback(move |cli, cause| {
+            assert!(
+                matches!(cause, mqtt::DisconnectCause::Error(_)),
+                "{cause:?}"
+            );
+            *s.lock().unwrap() = Some(cli.state());
+        });
 
         let mut opts = mqtt::ConnectOptionsBuilder::new_v5();
         if auto_reconnect {

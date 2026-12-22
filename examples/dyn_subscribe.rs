@@ -99,9 +99,9 @@ fn main() {
         subscribe_topics(cli);
     });
 
-    // Set a closure to be called whenever the client loses the connection.
-    cli.set_connection_lost_callback(|_| {
-        println!("Connection lost. Attempting reconnect.");
+    // Set a closure to be called whenever a connection ends.
+    cli.set_disconnected_callback(|_, cause| {
+        println!("Connection ended ({}). Attempting reconnect.", cause);
     });
 
     // Attach a closure to the client to receive callback
