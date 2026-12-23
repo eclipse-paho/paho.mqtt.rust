@@ -898,6 +898,48 @@ impl ConnectOptionsBuilder {
         self
     }
 
+    /// Sets how long the server keeps the session after the connection
+    /// closes, in seconds: the v5 Session Expiry Interval, in the connect
+    /// properties.
+    ///
+    /// Zero, like leaving the property out, ends the session with the
+    /// connection; `u32::MAX` is a session that never expires. As with
+    /// [`session_expiry`](Self::session_expiry), this replaces any Session
+    /// Expiry Interval already in the connect properties, should be called
+    /// after [`properties`](Self::properties), and is MQTT v5 only.
+    pub fn session_expiry_interval(&mut self, secs: u32) -> &mut Self {
+        self.0.props.remove(PropertyId::SessionExpiryInterval);
+        self.0.props.push_session_expiry_interval(secs);
+        self
+    }
+
+    /// Sets the session expiry to a number of minutes.
+    ///
+    /// The same as [`session_expiry_interval`](Self::session_expiry_interval)
+    /// with `minutes * 60` seconds, saturating at `u32::MAX`, a session that
+    /// never expires.
+    pub fn session_expiry_minutes(&mut self, minutes: u32) -> &mut Self {
+        self.session_expiry_interval(minutes.saturating_mul(60))
+    }
+
+    /// Sets the session expiry to a number of hours.
+    ///
+    /// The same as [`session_expiry_interval`](Self::session_expiry_interval)
+    /// with `hours * 3600` seconds, saturating at `u32::MAX`, a session that
+    /// never expires.
+    pub fn session_expiry_hours(&mut self, hours: u32) -> &mut Self {
+        self.session_expiry_interval(hours.saturating_mul(3600))
+    }
+
+    /// Sets the session expiry to a number of days.
+    ///
+    /// The same as [`session_expiry_interval`](Self::session_expiry_interval)
+    /// with `days * 86_400` seconds, saturating at `u32::MAX`, a session that
+    /// never expires.
+    pub fn session_expiry_days(&mut self, days: u32) -> &mut Self {
+        self.session_expiry_interval(days.saturating_mul(86_400))
+    }
+
     /// Sets the additional HTTP headers that will be sent in the
     /// WebSocket opening handshake.
     ///
@@ -1370,5 +1412,58 @@ mod tests {
             .session_expiry(Duration::from_secs(60))
             .finalize();
         assert!(matches!(opts.check(), Err(Error::WrongMqttVersion)));
+    }
+
+    #[test]
+    fn test_session_expiry_in_larger_units() {
+        let secs = |b: &mut ConnectOptionsBuilder| b.finalize().props.get_session_expiry_interval();
+
+        assert_eq!(
+            secs(ConnectOptionsBuilder::new_v5().session_expiry_minutes(5)),
+            Some(300)
+        );
+        assert_eq!(
+            secs(ConnectOptionsBuilder::new_v5().session_expiry_hours(1)),
+            Some(3600)
+        );
+        assert_eq!(
+            secs(ConnectOptionsBuilder::new_v5().session_expiry_days(1)),
+            Some(86_400)
+        );
+        assert_eq!(
+            secs(ConnectOptionsBuilder::new_v5().session_expiry_days(0)),
+            Some(0)
+        );
+
+        // Past the property's range, and past u64 seconds, it is "never".
+        assert_eq!(
+            secs(ConnectOptionsBuilder::new_v5().session_expiry_days(50_000)),
+            Some(u32::MAX)
+        );
+        assert_eq!(
+            secs(ConnectOptionsBuilder::new_v5().session_expiry_minutes(u32::MAX)),
+            Some(u32::MAX)
+        );
+
+        assert_eq!(
+            secs(ConnectOptionsBuilder::new_v5().session_expiry_interval(90)),
+            Some(90)
+        );
+
+        // They replace one another, and session_expiry, whichever is used.
+        let opts = ConnectOptionsBuilder::new_v5()
+            .session_expiry_days(1)
+            .session_expiry_hours(2)
+            .finalize();
+        assert_eq!(opts.props.get_session_expiry_interval(), Some(7200));
+        assert_eq!(opts.props.len(), 1);
+
+        let opts = ConnectOptionsBuilder::new_v5()
+            .session_expiry(Duration::from_secs(5))
+            .session_expiry_interval(10)
+            .finalize();
+        assert_eq!(opts.props.get_session_expiry_interval(), Some(10));
+        assert_eq!(opts.props.len(), 1);
+        assert!(opts.props.is_valid());
     }
 }

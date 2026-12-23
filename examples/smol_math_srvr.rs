@@ -204,7 +204,7 @@ fn main() -> mqtt::Result<()> {
         // session of 60 sec. But we set a clean start.
         let mut conn_opts = mqtt::ConnectOptionsBuilder::new_v5()
             .clean_start(true)
-            .session_expiry(Duration::from_secs(60))
+            .session_expiry_minutes(1)
             .finalize();
 
         // Connect and wait for it to complete or fail

@@ -92,7 +92,7 @@ fn main() -> mqtt::Result<()> {
     let conn_opts = mqtt::ConnectOptionsBuilder::new_v5()
         .keep_alive_interval(Duration::from_secs(20))
         .clean_start(false)
-        .session_expiry(Duration::from_secs(86400))
+        .session_expiry_days(1)
         .will_message(lwt)
         .finalize();
 
