@@ -102,11 +102,6 @@ fn main() -> mqtt::Result<()> {
 
         let corr_id = b"1";
 
-        let props = mqtt::properties![
-            ResponseTopic(reply_topic.clone()),
-            CorrelationData(corr_id.to_vec().into()),
-        ];
-
         // The request topic will be of the form:
         //     "requests/math/<operation>"
         // where we get <operation> ("add", "mult", etc) from the command line.
@@ -122,12 +117,14 @@ fn main() -> mqtt::Result<()> {
 
         let payload = json!(math_args).to_string();
 
-        // Create a message and publish it
+        // Create a request message, with the topic for the reply and the
+        // correlation data that will identify it, and publish it.
         let msg = mqtt::MessageBuilder::new()
             .topic(req_topic)
             .payload(payload)
             .qos(QOS)
-            .properties(props)
+            .response_topic(&reply_topic)
+            .correlation_data(&corr_id[..])
             .finalize();
 
         let start_time = Instant::now();

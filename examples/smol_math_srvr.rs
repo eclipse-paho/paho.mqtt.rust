@@ -151,11 +151,8 @@ async fn handle_request(cli: &mqtt::AsyncClient, msg: mqtt::Message) -> mqtt::Re
         let x = func(&params);
         println!("    Result: {}", x);
 
-        // Form a reply message, using the correlation ID
-
-        let props = mqtt::properties![CorrelationData(corr_id)];
-
-        // Create the reply message and publish it on the response topic
+        // Create the reply message, with the request's correlation ID, and
+        // publish it on the response topic.
 
         let payload = json!(x).to_string();
 
@@ -163,7 +160,7 @@ async fn handle_request(cli: &mqtt::AsyncClient, msg: mqtt::Message) -> mqtt::Re
             .topic(reply_to)
             .payload(payload)
             .qos(QOS)
-            .properties(props)
+            .correlation_data(corr_id)
             .finalize();
 
         let _ = cli.publish(msg).await;
