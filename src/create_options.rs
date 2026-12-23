@@ -333,9 +333,9 @@ impl CreateOptions {
     /// The v1.x `new_v3()` took no arguments, so a call written against it
     /// still needs the server URI and client ID added. Equivalent to
     /// [`new`](Self::new) followed by setting
-    /// [`mqtt_version`](Self::mqtt_version) to [`MQTT_VERSION_3_1_1`].
+    /// [`mqtt_version`](Self::mqtt_version) to [`MqttVersion::V3_1_1`].
     ///
-    /// [`MQTT_VERSION_3_1_1`]: crate::MQTT_VERSION_3_1_1
+    /// [`MqttVersion::V3_1_1`]: crate::MqttVersion::V3_1_1
     pub fn new_v3<U, C>(server_uri: U, client_id: C) -> Self
     where
         U: Into<String>,

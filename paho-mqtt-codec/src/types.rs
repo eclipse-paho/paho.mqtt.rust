@@ -20,8 +20,8 @@
 
 //! MQTT support types.
 //!
-//! Each concept is an enum ([`MqttVersion`], [`QoS`]) with a few named
-//! constants of the same type (`MQTT_VERSION_5`, `QOS_1`, …) as a second
+//! Each concept is an enum ([`MqttVersion`], [`QoS`]). `QoS` also has a few
+//! named constants of the same type (`QOS_0`, `QOS_1`, `QOS_2`) as a second
 //! spelling. The constants exist for compatibility with the Paho MQTT Rust
 //! client's earlier v1 API, whose values came from the Paho C library.
 //! New code should typically prefer the enum variants for safety.
@@ -76,21 +76,6 @@ impl MqttVersion {
         self == Self::V5
     }
 }
-
-/// Connect with the default MQTT version (currently v5).
-pub const MQTT_VERSION_DEFAULT: MqttVersion = MqttVersion::Default;
-
-/// Connect with MQTT v3.1.
-pub const MQTT_VERSION_3_1: MqttVersion = MqttVersion::V3_1;
-
-/// Connect with MQTT v3.1.1.
-pub const MQTT_VERSION_3_1_1: MqttVersion = MqttVersion::V3_1_1;
-
-/// Connect with MQTT v3.1.1, the current v3 revision.
-pub const MQTT_VERSION_3: MqttVersion = MqttVersion::V3_1_1;
-
-/// Connect with MQTT v5.
-pub const MQTT_VERSION_5: MqttVersion = MqttVersion::V5;
 
 impl TryFrom<u8> for MqttVersion {
     type Error = Error;
@@ -219,15 +204,12 @@ mod tests {
     }
 
     #[test]
-    fn test_mqtt_version_constants() {
-        assert_eq!(MQTT_VERSION_3_1, MqttVersion::V3_1);
-        assert_eq!(MQTT_VERSION_3_1 as u8, 3);
-        assert_eq!(MQTT_VERSION_3_1_1, MqttVersion::V3_1_1);
-        assert_eq!(MQTT_VERSION_3, MqttVersion::V3_1_1);
-        assert_eq!(MQTT_VERSION_5, MqttVersion::V5);
-        assert_eq!(MQTT_VERSION_DEFAULT, MqttVersion::default());
-        assert_eq!(MQTT_VERSION_3_1_1 as u8, 4);
-        assert_eq!(MQTT_VERSION_5 as u8, 5);
+    fn test_mqtt_version_values() {
+        assert_eq!(MqttVersion::V3_1 as u8, 3);
+        assert_eq!(MqttVersion::V3_1_1 as u8, 4);
+        assert_eq!(MqttVersion::V5 as u8, 5);
+        assert_eq!(MqttVersion::V3, MqttVersion::V3_1_1);
+        assert_eq!(MqttVersion::Default, MqttVersion::default());
     }
 
     #[test]

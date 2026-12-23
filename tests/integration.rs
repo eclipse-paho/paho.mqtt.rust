@@ -216,7 +216,7 @@ fn test_connect_disconnect_v3_1() {
     let cli = v3_1_client("paho-v31-connect");
     let rsp = cli
         .connect(mqtt::ConnectOptions::with_mqtt_version(
-            mqtt::MQTT_VERSION_3_1,
+            mqtt::MqttVersion::V3_1,
         ))
         .wait()
         .expect("v3.1 connect failed");
@@ -230,7 +230,7 @@ fn test_publish_subscribe_v3_1() {
     let topic = topic!("v31/pub_sub");
     let sub = v3_1_client("paho-v31-sub");
     sub.connect(mqtt::ConnectOptions::with_mqtt_version(
-        mqtt::MQTT_VERSION_3_1,
+        mqtt::MqttVersion::V3_1,
     ))
     .wait()
     .expect("sub connect failed");
@@ -242,7 +242,7 @@ fn test_publish_subscribe_v3_1() {
     let pub_cli = v3_1_client("paho-v31-pub");
     pub_cli
         .connect(mqtt::ConnectOptions::with_mqtt_version(
-            mqtt::MQTT_VERSION_3_1,
+            mqtt::MqttVersion::V3_1,
         ))
         .wait()
         .expect("pub connect failed");
@@ -1531,7 +1531,7 @@ fn test_v5_assigned_client_id() {
     let cli = mqtt::CreateOptionsBuilder::new()
         .server_uri(HOST)
         .client_id("")
-        .mqtt_version(mqtt::MQTT_VERSION_5)
+        .mqtt_version(mqtt::MqttVersion::V5)
         .create_async_client()
         .unwrap();
     assert_eq!(cli.client_id(), "");
@@ -2319,7 +2319,7 @@ fn test_v5_auth_method_must_match() {
 fn test_session_present_after_a_clean_start_fails_the_connect() {
     use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode};
 
-    for ver in [mqtt::MQTT_VERSION_3_1_1, mqtt::MQTT_VERSION_5] {
+    for ver in [mqtt::MqttVersion::V3_1_1, mqtt::MqttVersion::V5] {
         let broker = common::spawn_broker(move |pkt| match pkt {
             Packet::Connect(_) => vec![Packet::ConnAck(ConnAck::new(true, ReasonCode::Success))],
             _ => vec![],
@@ -2335,7 +2335,7 @@ fn test_session_present_after_a_clean_start_fails_the_connect() {
         );
         assert!(!cli.is_connected());
         // v3.1.1 has no DISCONNECT for a client to give a reason in.
-        if ver == mqtt::MQTT_VERSION_5 {
+        if ver == mqtt::MqttVersion::V5 {
             assert!(broker.wait_until(TIMEOUT, |_| !disconnect_codes(&broker).is_empty()));
             assert_eq!(disconnect_codes(&broker), [ReasonCode::ProtocolError]);
         }
@@ -2949,7 +2949,7 @@ fn test_qos2_persists_pubrel_after_pubrec() {
     let store = common::SpyPersistence::new();
     let cli = mqtt::CreateOptionsBuilder::new()
         .server_uri(broker.uri.clone())
-        .mqtt_version(mqtt::MQTT_VERSION_5)
+        .mqtt_version(mqtt::MqttVersion::V5)
         .user_persistence(store.clone())
         .create_async_client()
         .unwrap();
@@ -3206,14 +3206,14 @@ fn test_session_that_ends_with_its_connection_is_discarded() {
     // (protocol version, first connection's clean flag, CONNECT expiry,
     // DISCONNECT expiry, whether the session ends with the connection)
     let cases = [
-        (mqtt::MQTT_VERSION_3_1, true, None, None, true),
-        (mqtt::MQTT_VERSION_3_1_1, true, None, None, true),
-        (mqtt::MQTT_VERSION_3_1, false, None, None, false),
-        (mqtt::MQTT_VERSION_5, false, None, None, true),
-        (mqtt::MQTT_VERSION_5, false, Some(3600), Some(0), true),
+        (mqtt::MqttVersion::V3_1, true, None, None, true),
+        (mqtt::MqttVersion::V3_1_1, true, None, None, true),
+        (mqtt::MqttVersion::V3_1, false, None, None, false),
+        (mqtt::MqttVersion::V5, false, None, None, true),
+        (mqtt::MqttVersion::V5, false, Some(3600), Some(0), true),
         // (A DISCONNECT may not raise a CONNECT's 0; `disconnect()` refuses
         // it, which `test_disconnect_options_are_checked` covers.)
-        (mqtt::MQTT_VERSION_5, true, Some(3600), None, false),
+        (mqtt::MqttVersion::V5, true, Some(3600), None, false),
     ];
 
     for (ver, clean, connect_expiry, disconnect_expiry, ends) in cases {
@@ -3221,7 +3221,7 @@ fn test_session_that_ends_with_its_connection_is_discarded() {
         // A compliant broker: it has the session on the second connection
         // only if the session outlived the first. A v3.1 CONNACK has no
         // Session Present flag to say so (the bit is reserved).
-        let present = !ends && ver != mqtt::MQTT_VERSION_3_1;
+        let present = !ends && ver != mqtt::MqttVersion::V3_1;
         let broker = common::spawn_broker_seq(2, move |pkt, conn| match (pkt, conn) {
             (Packet::Connect(_), 0) => {
                 vec![Packet::ConnAck(ConnAck::new(false, ReasonCode::Success))].into()
@@ -3246,7 +3246,7 @@ fn test_session_that_ends_with_its_connection_is_discarded() {
         .unwrap();
         let opts = |clean: bool| {
             let mut b = mqtt::ConnectOptionsBuilder::with_mqtt_version(ver);
-            if ver == mqtt::MQTT_VERSION_5 {
+            if ver == mqtt::MqttVersion::V5 {
                 b.clean_start(clean).properties(expiry(connect_expiry));
             } else {
                 b.clean_session(clean);
@@ -3643,7 +3643,7 @@ fn test_clean_start_clears_persistence() {
 
     let cli = mqtt::CreateOptionsBuilder::new()
         .server_uri(broker.uri.clone())
-        .mqtt_version(mqtt::MQTT_VERSION_5)
+        .mqtt_version(mqtt::MqttVersion::V5)
         .restore_messages(true)
         .user_persistence(store.clone())
         .create_async_client()
@@ -4006,7 +4006,7 @@ fn unlistable_store() -> UnlistableStore {
 fn unlistable_store_client(uri: &str, store: UnlistableStore, restore: bool) -> mqtt::AsyncClient {
     mqtt::CreateOptionsBuilder::new()
         .server_uri(uri)
-        .mqtt_version(mqtt::MQTT_VERSION_5)
+        .mqtt_version(mqtt::MqttVersion::V5)
         .restore_messages(restore)
         .user_persistence(store)
         .create_async_client()
@@ -4096,7 +4096,7 @@ fn test_no_restore_clears_the_store() {
 
     let cli = mqtt::CreateOptionsBuilder::new()
         .server_uri(&broker.uri)
-        .mqtt_version(mqtt::MQTT_VERSION_5)
+        .mqtt_version(mqtt::MqttVersion::V5)
         .restore_messages(false)
         .user_persistence(store.clone())
         .create_async_client()
@@ -4172,7 +4172,7 @@ fn test_persisted_messages_restored_on_connect() {
 
     let cli = mqtt::CreateOptionsBuilder::new()
         .server_uri(broker.uri.clone())
-        .mqtt_version(mqtt::MQTT_VERSION_5)
+        .mqtt_version(mqtt::MqttVersion::V5)
         .restore_messages(true)
         .user_persistence(store.clone())
         .create_async_client()
@@ -4760,7 +4760,7 @@ fn test_connection_lost_callback() {
         mqtt::CreateOptionsBuilder::new()
             .server_uri(HOST)
             .client_id(CLIENT_ID)
-            .mqtt_version(mqtt::MQTT_VERSION_3_1_1)
+            .mqtt_version(mqtt::MqttVersion::V3_1_1)
             .finalize(),
     )
     .unwrap();
@@ -4776,7 +4776,7 @@ fn test_connection_lost_callback() {
         mqtt::CreateOptionsBuilder::new()
             .server_uri(HOST)
             .client_id(CLIENT_ID)
-            .mqtt_version(mqtt::MQTT_VERSION_3_1_1)
+            .mqtt_version(mqtt::MqttVersion::V3_1_1)
             .finalize(),
     )
     .unwrap();

@@ -237,8 +237,7 @@ pub use crossbeam_channel::{self as sync_channel, Receiver as SyncReceiver};
 
 /// Re-export the codec
 pub use paho_mqtt_codec::{
-    self, Disconnect, MQTT_VERSION_3, MQTT_VERSION_3_1, MQTT_VERSION_3_1_1, MQTT_VERSION_5,
-    MQTT_VERSION_DEFAULT, MqttVersion, QOS_0, QOS_1, QOS_2, QoS, ReasonCode, topic as topic_rules,
+    self, Disconnect, MqttVersion, QOS_0, QOS_1, QOS_2, QoS, ReasonCode, topic as topic_rules,
 };
 
 /// MQTT v5 enhanced authentication
@@ -324,10 +323,7 @@ pub mod server_response {
 #[doc(hidden)]
 /// The v1.x home of the version and QoS types, now from the codec.
 pub mod types {
-    pub use paho_mqtt_codec::{
-        MQTT_VERSION_3_1, MQTT_VERSION_3_1_1, MQTT_VERSION_5, MQTT_VERSION_DEFAULT, MqttVersion,
-        QOS_0, QOS_1, QOS_2, QoS,
-    };
+    pub use paho_mqtt_codec::{MqttVersion, QOS_0, QOS_1, QOS_2, QoS};
 }
 
 #[doc(hidden)]
@@ -426,7 +422,7 @@ mod tests {
             reason_code::ReasonCode,
             server_response::ConnectResponse,
             ssl_options::{SslOptions, SslOptionsBuilder, SslVersion},
-            types::{MQTT_VERSION_5, MqttVersion, QOS_1, QoS},
+            types::{MqttVersion, QOS_1, QoS},
         };
 
         let res: Result<()> = Err(Error::Disconnected);
@@ -434,7 +430,7 @@ mod tests {
         let _store: Box<dyn ClientPersistence> = Box::new(MemPersistence::new());
         assert_eq!(ConnectResponse::default().reason_code, ReasonCode::Success);
         assert_eq!(QOS_1, QoS::QoS1);
-        assert_eq!(MQTT_VERSION_5, MqttVersion::V5);
+        assert_eq!(MqttVersion::V5 as u8, 5);
 
         let tls: SslOptions = SslOptionsBuilder::new()
             .ssl_version(SslVersion::Tls_1_2)

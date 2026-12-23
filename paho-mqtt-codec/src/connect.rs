@@ -663,18 +663,15 @@ impl ConnAck {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Property, PropertyId,
-        types::{MQTT_VERSION_3_1_1, MQTT_VERSION_5},
-    };
+    use crate::{Property, PropertyId};
     use bytes::{BufMut, BytesMut};
 
     fn v311() -> MqttVersion {
-        MQTT_VERSION_3_1_1
+        MqttVersion::V3_1_1
     }
 
     fn v5() -> MqttVersion {
-        MQTT_VERSION_5
+        MqttVersion::V5
     }
 
     // ---- v311 encode ----

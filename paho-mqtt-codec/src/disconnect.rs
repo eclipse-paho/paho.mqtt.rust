@@ -197,18 +197,15 @@ impl Disconnect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Error, Property, PropertyId,
-        types::{MQTT_VERSION_3_1_1, MQTT_VERSION_5},
-    };
+    use crate::{Error, Property, PropertyId};
     use bytes::BytesMut;
 
     fn v311() -> MqttVersion {
-        MQTT_VERSION_3_1_1
+        MqttVersion::V3_1_1
     }
 
     fn v5() -> MqttVersion {
-        MQTT_VERSION_5
+        MqttVersion::V5
     }
 
     fn round_trip(d: Disconnect, ver: MqttVersion) {

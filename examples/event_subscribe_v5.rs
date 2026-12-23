@@ -39,7 +39,7 @@
  *******************************************************************************/
 
 use futures::executor::block_on;
-use paho_mqtt::{self as mqtt, Event, MQTT_VERSION_5};
+use paho_mqtt::{self as mqtt, Event};
 use std::{env, process, time::Duration};
 
 // The topics to which we subscribe.
@@ -88,7 +88,7 @@ fn main() {
         // For a persistent v5 session, we must set the Session Expiry Interval
         // on the server. Here we set that requests will persist for an hour
         // (3600sec) if the service disconnects or restarts.
-        let conn_opts = mqtt::ConnectOptionsBuilder::with_mqtt_version(MQTT_VERSION_5)
+        let conn_opts = mqtt::ConnectOptionsBuilder::with_mqtt_version(mqtt::MqttVersion::V5)
             .clean_start(false)
             .session_expiry_hours(1)
             .will_message(lwt)

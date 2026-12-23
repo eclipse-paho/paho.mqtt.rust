@@ -6,6 +6,8 @@
 # Usage: ./buildtst.sh [options]
 #
 #   --no-msrv        Skip the MSRV toolchain (stable only)
+#   --no-fips        Skip the `fips` feature sets (they need CMake and Go, and
+#                    the FIPS module is slow to build)
 #   --integration    Also run tests/integration.rs (needs a Mosquitto broker:
 #                    mosquitto -c tests/broker/mosquitto.conf)
 #   --fuzz           Also run each fuzz target briefly (needs nightly + cargo-fuzz)
@@ -13,30 +15,48 @@
 #
 # The MSRV is read from Cargo.toml. Steps that need a tool or target that is
 # not installed are skipped with a notice rather than failing.
+#
+# A rustls feature (`tls`, `smol-tls`) needs a crypto provider feature with it
+# (`aws-lc`, `ring`, or `fips`) whenever the default features are off, so every
+# rustls feature set below names one. See doc/build_features.md.
 
 set -u
 
 NO_MSRV=0
+NO_FIPS=0
 INTEGRATION=0
 FUZZ=0
 BENCH=0
 for arg in "$@"; do
     case "$arg" in
         --no-msrv)     NO_MSRV=1 ;;
+        --no-fips)     NO_FIPS=1 ;;
         --integration) INTEGRATION=1 ;;
         --fuzz)        FUZZ=1 ;;
         --bench)       BENCH=1 ;;
-        -h|--help)     sed -n '2,17p' "$0"; exit 0 ;;
+        -h|--help)     sed -n '2,21p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
 
-# Feature sets for the main crate, matching .github/workflows/rust.yml.
+# Feature sets for the main crate, each built with --no-default-features: a
+# superset of those in .github/workflows/rust.yml. Each backend on its own,
+# then with TLS and WebSocket on each rustls provider, and the OpenSSL backend.
 FEATURE_SETS=(
     "tokio"
-    "tokio,tls,websocket,serde"
-    "smol,smol-tls,smol-websocket,serde"
+    "tokio,tls,websocket,serde,aws-lc"
+    "tokio,tls,websocket,ring"
     "openssl,websocket"
+    "openssl,websocket,serde"
+    "smol"
+    "smol,smol-tls,smol-websocket,serde,aws-lc"
+    "smol,smol-tls,smol-websocket,ring"
+)
+
+# The FIPS provider, built only when CMake and Go are installed.
+FIPS_FEATURE_SETS=(
+    "tokio,tls,websocket,fips"
+    "smol,smol-tls,smol-websocket,fips"
 )
 
 # A bare-metal target with no std at all, to prove the codec's no_std claim.
@@ -71,6 +91,26 @@ if [[ ${NO_MSRV} == 0 ]]; then
     fi
 fi
 printf "\nToolchains: %s\n" "${TOOLCHAINS[*]}"
+
+if [[ ${NO_FIPS} == 0 ]]; then
+    if command -v cmake >/dev/null && command -v go >/dev/null; then
+        FEATURE_SETS+=("${FIPS_FEATURE_SETS[@]}")
+    else
+        skip "fips feature sets: need CMake and Go to build the FIPS module"
+    fi
+fi
+printf "Feature sets:\n"
+printf "    %s\n" "${FEATURE_SETS[@]}"
+
+# ---- Main crate: the default features -------------------------------------
+
+# What a plain `paho-mqtt = "2"` dependency gets: tokio, and aws-lc, which does
+# nothing until a rustls feature is turned on.
+for VER in "${TOOLCHAINS[@]}"; do
+    step "Check and unit tests [default features] on ${VER}"
+    run cargo "+${VER}" check --workspace --all-targets
+    run cargo "+${VER}" test --workspace --lib --no-fail-fast
+done
 
 # ---- Main crate: check + unit tests per feature set and toolchain ----------
 
@@ -113,13 +153,32 @@ run cargo check --no-default-features --features serde --all-targets
 run cargo test --no-default-features --no-fail-fast
 run cargo clippy --no-deps --all-targets --no-default-features -- -D warnings
 
-# And the reverse must be refused rather than silently picking a backend.
-step "Both backends at once is a compile error"
-if cargo check --no-default-features --features tokio,smol >/dev/null 2>&1; then
-    printf "\n*** FAILED: tokio + smol should not build\n"
-    exit 1
-fi
-echo "    cargo check --no-default-features --features tokio,smol  (correctly refused)"
+# ---- Feature combinations the crate refuses --------------------------------
+
+# Each of these is a compile_error! in lib.rs, so that a build can't silently
+# pick a backend or a provider, or leave one out.
+step "Refused feature combinations are compile errors"
+REFUSED_SETS=(
+    "tokio,smol"           # two runtime backends
+    "tokio,tls"            # rustls with no crypto provider
+    "smol,smol-tls"        # the same, on smol
+    "tokio,tls,fips,ring"  # two providers, one of them FIPS
+    "tokio,fips"           # fips with no rustls feature to apply to
+)
+for FEATURES in "${REFUSED_SETS[@]}"; do
+    if cargo check --no-default-features --features "${FEATURES}" >/dev/null 2>&1; then
+        printf "\n*** FAILED: [%s] should not build\n" "${FEATURES}"
+        exit 1
+    fi
+    echo "    cargo check --no-default-features --features ${FEATURES}  (correctly refused)"
+done
+
+# ---- Command-line tools ----------------------------------------------------
+
+# `utils` builds paho_dump_store, which needs no runtime backend.
+step "Command-line tools (utils)"
+run cargo check --no-default-features --features utils --all-targets
+run cargo clippy --no-deps --all-targets --no-default-features --features utils -- -D warnings
 
 # ---- Codec: no_std ---------------------------------------------------------
 
@@ -162,7 +221,9 @@ fi
 
 if [[ ${INTEGRATION} == 1 ]]; then
     step "Integration tests against localhost broker"
-    for FEATURES in "tokio,websocket" "smol,smol-websocket"; do
+    # The TLS tests bring their own broker and certificates, so the TLS
+    # features cost nothing more than the build; one provider for each backend.
+    for FEATURES in "tokio,tls,websocket,aws-lc" "smol,smol-tls,smol-websocket,ring"; do
         run cargo test --test integration --no-default-features --features "${FEATURES}" --no-fail-fast
     done
 fi

@@ -1993,12 +1993,11 @@ impl<'a> IntoIterator for &'a Properties {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::MQTT_VERSION_5;
     use alloc::{string::ToString, vec};
     use bytes::BytesMut;
 
     fn v5() -> MqttVersion {
-        MQTT_VERSION_5
+        MqttVersion::V5
     }
 
     fn round_trip(props: &Properties) {
@@ -3319,10 +3318,10 @@ mod tests {
         p.push_content_type("application/json");
 
         let mut dst = BytesMut::new();
-        p.encode(&mut dst, MQTT_VERSION_5).unwrap();
+        p.encode(&mut dst, MqttVersion::V5).unwrap();
 
         let mut src = dst.freeze();
-        let back = Properties::decode(&mut src, MQTT_VERSION_5).unwrap();
+        let back = Properties::decode(&mut src, MqttVersion::V5).unwrap();
         assert_eq!(back, p, "the wire form did not carry the same values");
         assert_eq!(back.get_content_type().as_deref(), Some("application/json"));
         assert_eq!(back.get_subscription_identifier(), Some(4444));
@@ -3393,7 +3392,7 @@ mod tests {
         p.push(Property::RetainAvailable(2));
         let mut dst = BytesMut::new();
         assert_eq!(
-            p.encode(&mut dst, MQTT_VERSION_5),
+            p.encode(&mut dst, MqttVersion::V5),
             Err(Error::ProtocolError)
         );
     }
@@ -3595,7 +3594,7 @@ mod tests {
         let props = Properties::builder().topic_alias(0).finalize();
         let mut dst = BytesMut::new();
         assert_eq!(
-            props.encode(&mut dst, MQTT_VERSION_5),
+            props.encode(&mut dst, MqttVersion::V5),
             Err(Error::ProtocolError),
             "a topic alias of 0 is invalid"
         );
@@ -3636,14 +3635,14 @@ mod tests {
 
         assert_eq!(from_slice, pushed);
         assert_eq!(
-            from_slice.encoded_size(MQTT_VERSION_5),
-            pushed.encoded_size(MQTT_VERSION_5)
+            from_slice.encoded_size(MqttVersion::V5),
+            pushed.encoded_size(MqttVersion::V5)
         );
 
         let mut a = BytesMut::new();
         let mut b = BytesMut::new();
-        from_slice.encode(&mut a, MQTT_VERSION_5).unwrap();
-        pushed.encode(&mut b, MQTT_VERSION_5).unwrap();
+        from_slice.encode(&mut a, MqttVersion::V5).unwrap();
+        pushed.encode(&mut b, MqttVersion::V5).unwrap();
         assert_eq!(a, b);
     }
 
@@ -3693,7 +3692,7 @@ mod tests {
         let props = Properties::from(&bad[..]);
         let mut dst = BytesMut::new();
         assert_eq!(
-            props.encode(&mut dst, MQTT_VERSION_5),
+            props.encode(&mut dst, MqttVersion::V5),
             Err(Error::ProtocolError)
         );
     }
@@ -3988,8 +3987,8 @@ mod tests {
         pushed.push(Property::TopicAlias(7));
         assert_eq!(p, pushed);
         assert_eq!(
-            p.encoded_size(MQTT_VERSION_5),
-            pushed.encoded_size(MQTT_VERSION_5)
+            p.encoded_size(MqttVersion::V5),
+            pushed.encoded_size(MqttVersion::V5)
         );
     }
 
@@ -4010,7 +4009,7 @@ mod tests {
         assert!(p.is_valid());
 
         let mut dst = BytesMut::new();
-        p.encode(&mut dst, MQTT_VERSION_5).unwrap();
+        p.encode(&mut dst, MqttVersion::V5).unwrap();
     }
 
     /// A second non-repeatable identifier is refused the same way.
@@ -4056,7 +4055,7 @@ mod tests {
         assert!(!p.is_valid());
         let mut dst = BytesMut::new();
         assert_eq!(
-            p.encode(&mut dst, MQTT_VERSION_5),
+            p.encode(&mut dst, MqttVersion::V5),
             Err(Error::ProtocolError),
             "is_valid() should predict what encode does"
         );
@@ -4065,7 +4064,7 @@ mod tests {
         p.remove(PropertyId::TopicAlias);
         assert!(p.is_valid());
         let mut dst = BytesMut::new();
-        p.encode(&mut dst, MQTT_VERSION_5).unwrap();
+        p.encode(&mut dst, MqttVersion::V5).unwrap();
     }
 
     /// Validity is about the properties themselves, not the packet carrying

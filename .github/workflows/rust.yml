@@ -10,6 +10,11 @@ env:
   CARGO_TERM_COLOR: always
   MSRV: "1.89.0"
 
+# The feature sets match buildtst.sh. Every set that turns on a rustls feature
+# (`tls`, `smol-tls`) names a crypto provider (`aws-lc`, `ring`, or `fips`),
+# since the default features, which carry `aws-lc`, are off. The `fips` sets
+# run on Linux only, in their own job: the FIPS module needs CMake and Go.
+
 jobs:
   fmt:
     name: Rust Format Check
@@ -37,17 +42,25 @@ jobs:
         features:
           - tokio
           - tokio,tls,websocket,serde,aws-lc
+          - tokio,tls,websocket,ring
+          - smol
           - smol,smol-tls,smol-websocket,serde,aws-lc
-          # The other rustls provider, for targets aws-lc-rs doesn't build
-          # on. `fips` is checked by the Clippy job, on Linux only.
-          - tokio,tls,ring
-          - smol,smol-tls,ring
+          - smol,smol-tls,smol-websocket,ring
         include:
-          # OpenSSL backend is tokio-only; system OpenSSL on Linux,
-          # vendored build elsewhere.
+          # The OpenSSL backend is tokio-only: the system OpenSSL on Linux,
+          # a vendored build elsewhere.
           - os: ubuntu-latest
             rust: stable
             features: openssl,websocket
+          - os: ubuntu-latest
+            rust: stable
+            features: openssl,websocket,serde
+          - os: ubuntu-latest
+            rust: "1.89.0"
+            features: openssl,websocket
+          - os: ubuntu-latest
+            rust: "1.89.0"
+            features: openssl,websocket,serde
           - os: windows-latest
             rust: stable
             features: openssl-vendored,websocket
@@ -75,12 +88,14 @@ jobs:
         features:
           - tokio
           - tokio,tls,websocket,serde,aws-lc
-          - openssl,websocket
-          - smol,smol-tls,smol-websocket,serde,aws-lc
           - tokio,tls,websocket,ring
-          - smol,smol-tls,ring
-          - tokio,tls,fips
-          - smol,smol-tls,fips
+          - smol
+          - smol,smol-tls,smol-websocket,serde,aws-lc
+          - smol,smol-tls,smol-websocket,ring
+          - openssl,websocket
+          - openssl,websocket,serde
+          - tokio,tls,websocket,fips
+          - smol,smol-tls,smol-websocket,fips
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
@@ -98,13 +113,28 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RUSTDOCFLAGS: -D warnings
+    strategy:
+      fail-fast: false
+      matrix:
+        # Not --all-features: that would enable both runtime backends, which
+        # is a compile error. One pass per feature set instead, so a doc link
+        # that resolves only under some features is still caught.
+        features:
+          - tokio
+          - tokio,tls,websocket,serde,aws-lc
+          - tokio,tls,websocket,ring
+          - smol
+          - smol,smol-tls,smol-websocket,serde,aws-lc
+          - smol,smol-tls,smol-websocket,ring
+          - openssl,websocket
+          - openssl,websocket,serde
+          - tokio,tls,websocket,fips
+          - smol,smol-tls,smol-websocket,fips
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      # Not --all-features: that would enable both runtime backends, which is
-      # a compile error. One pass per backend instead.
-      - run: cargo doc --workspace --no-deps --features tokio,tls,websocket,serde
-      - run: cargo doc --workspace --no-deps --no-default-features --features smol,smol-tls,smol-websocket,serde,aws-lc
+      - name: Docs
+        run: cargo doc --workspace --no-deps --no-default-features --features ${{ matrix.features }}
 
   test:
     name: Rust Unit Tests
@@ -120,8 +150,33 @@ jobs:
           - stable
           - "1.89.0"  # MSRV — keep in sync with env.MSRV
         features:
+          - tokio
           - tokio,tls,websocket,serde,aws-lc
+          - tokio,tls,websocket,ring
+          - smol
           - smol,smol-tls,smol-websocket,serde,aws-lc
+          - smol,smol-tls,smol-websocket,ring
+        include:
+          # The OpenSSL backend is tokio-only: the system OpenSSL on Linux,
+          # a vendored build elsewhere.
+          - os: ubuntu-latest
+            rust: stable
+            features: openssl,websocket
+          - os: ubuntu-latest
+            rust: stable
+            features: openssl,websocket,serde
+          - os: ubuntu-latest
+            rust: "1.89.0"
+            features: openssl,websocket
+          - os: ubuntu-latest
+            rust: "1.89.0"
+            features: openssl,websocket,serde
+          - os: windows-latest
+            rust: stable
+            features: openssl-vendored,websocket
+          - os: macos-latest
+            rust: stable
+            features: openssl-vendored,websocket
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
@@ -137,15 +192,78 @@ jobs:
       - name: Doc tests
         run: cargo test --workspace --doc --no-default-features --features ${{ matrix.features }} --no-fail-fast
 
+  defaults:
+    name: Rust Default Features
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+        rust:
+          - stable
+          - "1.89.0"  # MSRV — keep in sync with env.MSRV
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+
+      - uses: ./.github/actions/msrv-resolve
+        if: matrix.rust != 'stable'
+
+      # What a plain `paho-mqtt = "2"` dependency gets: tokio, and aws-lc,
+      # which does nothing until a rustls feature is turned on.
+      - name: Build check (default features)
+        run: cargo check --workspace --all-targets
+
+      - name: Unit tests (default features)
+        run: cargo test --workspace --lib --no-fail-fast
+
+  fips:
+    name: Rust FIPS Build and Unit Tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust:
+          - stable
+          - "1.89.0"  # MSRV — keep in sync with env.MSRV
+        features:
+          - tokio,tls,websocket,fips
+          - smol,smol-tls,smol-websocket,fips
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+
+      - uses: ./.github/actions/msrv-resolve
+        if: matrix.rust != 'stable'
+
+      # The runner image has CMake and Go, which aws-lc-fips-sys needs.
+      - name: Build check
+        run: cargo check --workspace --no-default-features --features ${{ matrix.features }} --all-targets
+
+      - name: Unit tests
+        run: cargo test --workspace --lib --no-default-features --features ${{ matrix.features }} --no-fail-fast
+
+      - name: Doc tests
+        run: cargo test --workspace --doc --no-default-features --features ${{ matrix.features }} --no-fail-fast
+
   integration:
     name: Integration Tests
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
+        # The TLS tests bring their own broker and certificates; one rustls
+        # provider for each backend.
         features:
-          - tokio,websocket
-          - smol,smol-websocket
+          - tokio,tls,websocket,aws-lc
+          - smol,smol-tls,smol-websocket,ring
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -198,13 +316,25 @@ jobs:
       - name: Clippy lints (no runtime)
         run: cargo clippy --no-deps --all-targets --no-default-features -- -D warnings
 
-      # Two backends at once must be refused rather than silently picking one.
-      - name: Both backends is a compile error
+      # `utils` builds paho_dump_store, which needs no runtime backend.
+      - name: Build check and clippy (utils)
         run: |
-          if cargo check --no-default-features --features tokio,smol 2>/dev/null; then
-            echo "expected tokio + smol to fail the build"
-            exit 1
-          fi
+          cargo check --no-default-features --features utils --all-targets
+          cargo clippy --no-deps --all-targets --no-default-features --features utils -- -D warnings
+
+      # Each of these is a compile_error! in lib.rs, so that a build can't
+      # silently pick a backend or a provider, or leave one out: two backends,
+      # rustls with no provider (on each backend), fips with ring, and fips
+      # with no rustls feature.
+      - name: Refused feature combinations are compile errors
+        run: |
+          for features in tokio,smol tokio,tls smol,smol-tls tokio,tls,fips,ring tokio,fips; do
+            if cargo check --no-default-features --features "$features" 2>/dev/null; then
+              echo "expected [$features] to fail the build"
+              exit 1
+            fi
+            echo "[$features] correctly refused"
+          done
 
   codec-no-std:
     name: Codec no_std Tests

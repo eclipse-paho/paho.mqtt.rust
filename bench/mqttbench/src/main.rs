@@ -137,7 +137,7 @@ fn create_opts(args: &Args) -> mqtt::CreateOptions {
         b = b.persistence(dir);
     }
     if args.v5 {
-        b = b.mqtt_version(mqtt::MQTT_VERSION_5);
+        b = b.mqtt_version(mqtt::MqttVersion::V5);
     }
     #[cfg(feature = "tokio")]
     if let Some(n) = args.rt_threads {
