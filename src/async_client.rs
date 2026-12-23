@@ -1387,15 +1387,13 @@ impl AsyncClient {
     /// * `topic` The topic to unsubscribe.
     /// * `props` MQTT v5 properties for the unsubscribe.
     ///
-    pub fn try_unsubscribe_with_options<S>(
-        &self,
-        topic: S,
-        props: Properties,
-    ) -> Result<UnsubscribeToken>
+    pub fn try_unsubscribe_with_options<S, P>(&self, topic: S, props: P) -> Result<UnsubscribeToken>
     where
         S: Into<String>,
+        P: Into<Option<Properties>>,
     {
         let topic = topic.into();
+        let props = props.into().unwrap_or_default();
         check_filters([&topic], self.mqtt_version())?;
         self.require_v5_for_props(&props)?;
         check_packet_props(&props, paho_mqtt_codec::PacketType::Unsubscribe)?;
@@ -1425,9 +1423,10 @@ impl AsyncClient {
     /// * `topic` The topic to unsubscribe.
     /// * `props` MQTT v5 properties for the unsubscribe.
     ///
-    pub fn unsubscribe_with_options<S>(&self, topic: S, props: Properties) -> UnsubscribeToken
+    pub fn unsubscribe_with_options<S, P>(&self, topic: S, props: P) -> UnsubscribeToken
     where
         S: Into<String>,
+        P: Into<Option<Properties>>,
     {
         self.try_unsubscribe_with_options(topic, props)
             .unwrap_or_else(UnsubscribeToken::from_err)
@@ -1484,14 +1483,16 @@ impl AsyncClient {
     /// * `topics` The topics to unsubscribe.
     /// * `props` MQTT v5 properties for the unsubscribe.
     ///
-    pub fn try_unsubscribe_many_with_options<T>(
+    pub fn try_unsubscribe_many_with_options<T, P>(
         &self,
         topics: &[T],
-        props: Properties,
+        props: P,
     ) -> Result<UnsubscribeManyToken>
     where
         T: AsRef<str>,
+        P: Into<Option<Properties>>,
     {
+        let props = props.into().unwrap_or_default();
         check_filters(topics, self.mqtt_version())?;
         self.require_v5_for_props(&props)?;
         check_packet_props(&props, paho_mqtt_codec::PacketType::Unsubscribe)?;
@@ -1522,13 +1523,14 @@ impl AsyncClient {
     /// * `topics` The topics to unsubscribe.
     /// * `props` MQTT v5 properties for the unsubscribe.
     ///
-    pub fn unsubscribe_many_with_options<T>(
+    pub fn unsubscribe_many_with_options<T, P>(
         &self,
         topics: &[T],
-        props: Properties,
+        props: P,
     ) -> UnsubscribeManyToken
     where
         T: AsRef<str>,
+        P: Into<Option<Properties>>,
     {
         self.try_unsubscribe_many_with_options(topics, props)
             .unwrap_or_else(UnsubscribeManyToken::from_err)

@@ -309,9 +309,10 @@ impl Client {
     ///   previous subscribe.
     /// * `props` MQTT v5 properties for the unsubscribe.
     ///
-    pub fn unsubscribe_with_options<S>(&self, topic: S, props: Properties) -> Result<()>
+    pub fn unsubscribe_with_options<S, P>(&self, topic: S, props: P) -> Result<()>
     where
         S: Into<String>,
+        P: Into<Option<Properties>>,
     {
         self.cli
             .unsubscribe_with_options(topic, props)
@@ -342,9 +343,10 @@ impl Client {
     ///   previous subscribe.
     /// * `props` MQTT v5 properties for the unsubscribe.
     ///
-    pub fn unsubscribe_many_with_options<T>(&self, topics: &[T], props: Properties) -> Result<()>
+    pub fn unsubscribe_many_with_options<T, P>(&self, topics: &[T], props: P) -> Result<()>
     where
         T: AsRef<str>,
+        P: Into<Option<Properties>>,
     {
         self.cli
             .unsubscribe_many_with_options(topics, props)

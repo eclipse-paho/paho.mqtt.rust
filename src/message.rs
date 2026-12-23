@@ -412,9 +412,14 @@ impl MessageBuilder {
     ///
     /// # Arguments
     ///
-    /// `props` The collection of properties to include with the message.
-    pub fn properties(mut self, props: Properties) -> Self {
-        self.0.props = props;
+    /// `props` The collection of properties to include with the message:
+    /// a [`Properties`], a [`PropertiesBuilder`](crate::PropertiesBuilder)
+    /// without `finalize()`, or `None` to clear them.
+    pub fn properties<P>(mut self, props: P) -> Self
+    where
+        P: Into<Option<Properties>>,
+    {
+        self.0.props = props.into().unwrap_or_default();
         self
     }
 

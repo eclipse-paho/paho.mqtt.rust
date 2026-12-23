@@ -1660,7 +1660,7 @@ typed_property_accessors! {
         get_u32, u32, u32,
         r"the largest packet the sender will accept, in bytes \[MQTT-3.1.2.11.4\]";
     SubscriptionIdentifier, subscription_identifier, push_subscription_identifier, get_subscription_identifier,
-        get_var_int, impl Into<u32>, u32,
+        get_var_int, u32, u32,
         r"the subscription identifier \[MQTT-3.8.2.1.2\], which a PUBLISH may carry more than once";
     CorrelationData, correlation_data, push_correlation_data, get_correlation_data,
         get_binary, impl Into<Bytes>, Bytes,

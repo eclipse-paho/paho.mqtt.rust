@@ -862,9 +862,15 @@ impl ConnectOptionsBuilder {
     ///
     /// # Arguments
     ///
-    /// `props` The collection of properties to include with the connect message.
-    pub fn properties(&mut self, props: Properties) -> &mut Self {
-        self.0.props = props;
+    /// `props` The collection of properties to include with the connect
+    /// message: a [`Properties`], a
+    /// [`PropertiesBuilder`](crate::PropertiesBuilder) without `finalize()`,
+    /// or `None` to clear them.
+    pub fn properties<P>(&mut self, props: P) -> &mut Self
+    where
+        P: Into<Option<Properties>>,
+    {
+        self.0.props = props.into().unwrap_or_default();
         self
     }
 
