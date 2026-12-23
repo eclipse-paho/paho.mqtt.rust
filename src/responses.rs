@@ -69,6 +69,18 @@ impl ConnectResponse {
             .map(|secs| Duration::from_secs(secs as u64))
     }
 
+    /// The session expiry the server imposed, if it overrode the requested
+    /// one (v5 `SessionExpiryInterval` in the CONNACK). The session follows
+    /// this value; `None` means the server accepted the client's.
+    ///
+    /// A session that never expires reads as `u32::MAX` seconds, and zero
+    /// as a session that ends with the connection.
+    pub fn session_expiry(&self) -> Option<Duration> {
+        self.properties
+            .get_u32(PropertyId::SessionExpiryInterval)
+            .map(|secs| Duration::from_secs(u64::from(secs)))
+    }
+
     /// How many QoS 1/2 publishes the server will accept unacknowledged at
     /// once (v5 `ReceiveMaximum`, default 65 535). The client caps its own
     /// in-flight window at this, narrowed further by `max_inflight`.
@@ -123,6 +135,18 @@ impl ConnectResponse {
         self.flag_prop(PropertyId::SharedSubscriptionAvailable)
     }
 
+    /// The base of a response topic the server suggests (v5
+    /// `ResponseInformation`), from which a client forms the topics it asks
+    /// to be answered on.
+    ///
+    /// The server sends it only when the client asked, with
+    /// [`ConnectOptionsBuilder::request_response_info`](crate::ConnectOptionsBuilder::request_response_info),
+    /// and may decline even then. Its form is up to the server; a common use
+    /// is a prefix the client may publish and subscribe below.
+    pub fn response_information(&self) -> Option<&str> {
+        self.properties.get_str(PropertyId::ResponseInformation)
+    }
+
     /// Another server the client should use instead (v5 `ServerReference`),
     /// typically alongside a `UseAnotherServer` or `ServerMoved` reason code.
     pub fn server_reference(&self) -> Option<&str> {
@@ -171,6 +195,14 @@ pub struct PublishResponse {
 }
 
 impl PublishResponse {
+    /// A human-readable note from the server about the outcome (v5
+    /// `ReasonString`). Diagnostic only — never for programmatic decisions.
+    ///
+    /// These responses report only success, so a server rarely sends one.
+    pub fn reason_string(&self) -> Option<&str> {
+        self.properties.get_str(PropertyId::ReasonString)
+    }
+
     /// Create a new response
     pub fn new(reason_code: ReasonCode, properties: Properties) -> Self {
         Self {
@@ -208,6 +240,14 @@ pub struct SubscribeResponse {
 }
 
 impl SubscribeResponse {
+    /// A human-readable note from the server about the outcome (v5
+    /// `ReasonString`). Diagnostic only — never for programmatic decisions.
+    ///
+    /// With [`subscribe_many`](crate::AsyncClient::subscribe_many), which succeeds even when some filters are refused, it may explain the refusals.
+    pub fn reason_string(&self) -> Option<&str> {
+        self.properties.get_str(PropertyId::ReasonString)
+    }
+
     /// Create a new response
     pub fn new(reason_codes: Vec<ReasonCode>, properties: Properties) -> Self {
         Self {
@@ -239,6 +279,14 @@ pub struct UnsubscribeResponse {
 }
 
 impl UnsubscribeResponse {
+    /// A human-readable note from the server about the outcome (v5
+    /// `ReasonString`). Diagnostic only — never for programmatic decisions.
+    ///
+    /// With [`unsubscribe_many`](crate::AsyncClient::unsubscribe_many), which succeeds even when some filters are refused, it may explain the refusals.
+    pub fn reason_string(&self) -> Option<&str> {
+        self.properties.get_str(PropertyId::ReasonString)
+    }
+
     /// Create a new response
     pub fn new(reason_codes: Vec<ReasonCode>, properties: Properties) -> Self {
         Self {
@@ -280,6 +328,8 @@ mod tests {
         assert_eq!(rsp.assigned_client_id(), None);
         assert_eq!(rsp.server_reference(), None);
         assert_eq!(rsp.reason_string(), None);
+        assert_eq!(rsp.response_information(), None);
+        assert_eq!(rsp.session_expiry(), None);
     }
 
     #[test]
@@ -293,6 +343,8 @@ mod tests {
             Property::ServerKeepAlive(30),
             Property::AssignedClientIdentifier("auto-1".into()),
             Property::SharedSubscriptionAvailable(0),
+            Property::ResponseInformation("replies/auto-1/".into()),
+            Property::SessionExpiryInterval(120),
         ]);
         assert_eq!(rsp.receive_maximum(), 10);
         assert_eq!(rsp.topic_alias_maximum(), 5);
@@ -302,8 +354,31 @@ mod tests {
         assert_eq!(rsp.server_keep_alive(), Some(Duration::from_secs(30)));
         assert_eq!(rsp.assigned_client_id(), Some("auto-1"));
         assert!(!rsp.shared_subscriptions_available());
+        assert_eq!(rsp.response_information(), Some("replies/auto-1/"));
+        assert_eq!(rsp.session_expiry(), Some(Duration::from_secs(120)));
         // Untouched flags keep their defaults.
         assert!(rsp.wildcard_subscriptions_available());
+    }
+
+    #[test]
+    fn test_ack_reason_strings() {
+        let note = || -> Properties { [Property::ReasonString("note".into())].into() };
+
+        assert_eq!(PublishResponse::default().reason_string(), None);
+        assert_eq!(
+            PublishResponse::new(ReasonCode::NoMatchingSubscribers, note()).reason_string(),
+            Some("note")
+        );
+        assert_eq!(SubscribeResponse::default().reason_string(), None);
+        assert_eq!(
+            SubscribeResponse::new(vec![ReasonCode::Success], note()).reason_string(),
+            Some("note")
+        );
+        assert_eq!(UnsubscribeResponse::default().reason_string(), None);
+        assert_eq!(
+            UnsubscribeResponse::new(vec![ReasonCode::Success], note()).reason_string(),
+            Some("note")
+        );
     }
 
     /// Every response type is plain data and survives a serde round trip.

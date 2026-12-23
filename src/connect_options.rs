@@ -1008,8 +1008,8 @@ impl ConnectOptionsBuilder {
     /// Information.
     ///
     /// The default, without it, is `false`. The server may decline. Its
-    /// answer, if any, is the Response Information property of the
-    /// connect response's [`properties`](crate::ConnectResponse::properties).
+    /// answer, if any, is
+    /// [`ConnectResponse::response_information`](crate::ConnectResponse::response_information).
     /// See [`receive_maximum`](Self::receive_maximum) for what the connect
     /// property setters have in common.
     pub fn request_response_info(&mut self, request: bool) -> &mut Self {

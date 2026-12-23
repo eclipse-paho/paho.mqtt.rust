@@ -314,6 +314,22 @@ pub enum ProxyError {
     MalformedStatusLine(String),
 }
 
+impl Error {
+    /// The server's human-readable explanation of a refusal (v5
+    /// `ReasonString`), when the error is a reason code it sent with one:
+    /// a refused connect, publish, subscribe or unsubscribe.
+    ///
+    /// Diagnostic only, for logs; match on the reason code, not on this.
+    /// Looks through [`Error::Publish`] to its cause.
+    pub fn reason_string(&self) -> Option<&str> {
+        match self {
+            Error::ReasonCode(_, props) => props.get_str(crate::PropertyId::ReasonString),
+            Error::Publish(cause, _) => cause.reason_string(),
+            _ => None,
+        }
+    }
+}
+
 /// `io::Error` is not `Clone`, so the I/O variant is cloned by re-creating an
 /// error of the same kind carrying the original's message. The `source()`
 /// chain of the original is not preserved. Every other variant clones its
@@ -507,5 +523,24 @@ mod tests {
         let err = Error::Persistence("disk full".into());
         assert_eq!("Persistence error: disk full", err.to_string());
         assert!(matches!(err.clone(), Error::Persistence(s) if s == "disk full"));
+    }
+
+    #[test]
+    fn test_reason_string() {
+        use crate::Property;
+
+        let props: Properties = [Property::ReasonString("quota used up".into())].into();
+        let err = Error::ReasonCode(ReasonCode::QuotaExceeded, props);
+        assert_eq!(err.reason_string(), Some("quota used up"));
+
+        // Through a publish failure to its cause.
+        let wrapped = Error::Publish(Box::new(err), Box::default());
+        assert_eq!(wrapped.reason_string(), Some("quota used up"));
+
+        assert_eq!(
+            Error::ReasonCode(ReasonCode::NotAuthorized, Properties::new()).reason_string(),
+            None
+        );
+        assert_eq!(Error::Disconnected.reason_string(), None);
     }
 }

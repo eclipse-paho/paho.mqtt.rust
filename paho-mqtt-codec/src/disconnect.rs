@@ -29,7 +29,9 @@
 //! v3 DISCONNECT and a v5 normal-disconnect are byte-identical on the
 //! wire.
 
-use crate::{Error, MqttVersion, PacketType, Properties, ReasonCode, Result, wire::expect_end};
+use crate::{
+    Error, MqttVersion, PacketType, Properties, PropertyId, ReasonCode, Result, wire::expect_end,
+};
 use bytes::{Buf, BufMut, Bytes};
 
 #[cfg(feature = "serde")]
@@ -63,6 +65,26 @@ impl Disconnect {
     /// [`Disconnect::default`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The human-readable reason for the disconnect (v5 `ReasonString`), for
+    /// diagnostics only; `None` if absent or on v3.
+    pub fn reason_string(&self) -> Option<&str> {
+        self.properties.get_str(PropertyId::ReasonString)
+    }
+
+    /// Another server the client should use instead (v5 `ServerReference`),
+    /// sent by a server alongside `UseAnotherServer` or `ServerMoved`
+    /// (§3.14.2.2.5); `None` if absent or on v3.
+    pub fn server_reference(&self) -> Option<&str> {
+        self.properties.get_str(PropertyId::ServerReference)
+    }
+
+    /// The Session Expiry Interval the client sets with its DISCONNECT (v5
+    /// `SessionExpiryInterval`), replacing the one from the CONNECT; `None`
+    /// if absent or on v3. A server must not send it (MQTT-3.14.2-2).
+    pub fn session_expiry_interval(&self) -> Option<u32> {
+        self.properties.get_session_expiry_interval()
     }
 
     /// Creates a DISCONNECT carrying an MQTT v5 reason code and properties.
@@ -538,5 +560,29 @@ mod tests {
         let d = Disconnect::with_properties(ReasonCode::NormalDisconnection, props);
         let mut dst = BytesMut::new();
         assert_eq!(d.encode(&mut dst, v5()), Err(Error::MalformedPacket));
+    }
+
+    #[test]
+    fn test_property_accessors() {
+        let d = Disconnect::new();
+        assert_eq!(d.reason_string(), None);
+        assert_eq!(d.server_reference(), None);
+        assert_eq!(d.session_expiry_interval(), None);
+
+        let d = Disconnect::with_properties(
+            ReasonCode::UseAnotherServer,
+            [
+                Property::ReasonString("maintenance".into()),
+                Property::ServerReference("mqtt2.example.com".into()),
+            ],
+        );
+        assert_eq!(d.reason_string(), Some("maintenance"));
+        assert_eq!(d.server_reference(), Some("mqtt2.example.com"));
+
+        let d = Disconnect::with_properties(
+            ReasonCode::NormalDisconnection,
+            [Property::SessionExpiryInterval(60)],
+        );
+        assert_eq!(d.session_expiry_interval(), Some(60));
     }
 }

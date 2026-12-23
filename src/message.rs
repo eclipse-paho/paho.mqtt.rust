@@ -305,6 +305,24 @@ impl Message {
         &self.props
     }
 
+    /// The Subscription Identifiers of a received message: one for each of
+    /// the client's subscriptions it matched that was made with an
+    /// identifier, in the order the server sent them (v5).
+    ///
+    /// When a message matches several of the client's subscriptions, a
+    /// server may send one copy carrying an identifier for each, or a copy
+    /// per subscription (§3.3.4); in the first case
+    /// `properties().get_subscription_identifier()` returns only the first. Empty for a message matched by no identified subscription,
+    /// on v3, and for a message the application built.
+    pub fn subscription_identifiers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.props
+            .get_all(PropertyId::SubscriptionIdentifier)
+            .filter_map(|p| match p {
+                crate::Property::SubscriptionIdentifier(n) => Some(*n),
+                _ => None,
+            })
+    }
+
     /// Gets the message identifier.
     pub fn msgid(&self) -> Option<u16> {
         self.msgid
@@ -852,5 +870,21 @@ mod tests {
         let msg = opt.expect("Some");
         assert_eq!(msg.topic(), "will");
         assert_eq!(msg.payload(), b"gone");
+    }
+
+    #[test]
+    fn test_subscription_identifiers() {
+        use crate::Property;
+
+        let msg = Message::new("t", "x", QoS::AtMostOnce);
+        assert_eq!(msg.subscription_identifiers().count(), 0);
+
+        let mut msg = Message::new("t", "x", QoS::AtMostOnce);
+        msg.props.push(Property::SubscriptionIdentifier(3));
+        msg.props.push(Property::ContentType("text/plain".into()));
+        msg.props.push(Property::SubscriptionIdentifier(7));
+        let ids: Vec<u32> = msg.subscription_identifiers().collect();
+        assert_eq!(ids, [3, 7]);
+        assert_eq!(msg.properties().get_subscription_identifier(), Some(3));
     }
 }
