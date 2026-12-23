@@ -19,7 +19,10 @@
  *    Frank Pagliughi - initial implementation and documentation
  *******************************************************************************/
 
-use crate::{QoS, properties::Properties};
+use crate::{
+    QoS,
+    properties::{Properties, PropertyId},
+};
 use bytes::{Bytes, BytesMut};
 use paho_mqtt_codec::Publish as PublishPacket;
 #[cfg(feature = "serde")]
@@ -29,6 +32,7 @@ use std::{
     collections::VecDeque,
     ffi::{CStr, CString},
     fmt,
+    time::Duration,
 };
 
 /////////////////////////////////////////////////////////////////////////////
@@ -425,9 +429,143 @@ impl MessageBuilder {
         self
     }
 
+    /// Sets how long the server may hold the message for a subscriber
+    /// before discarding it: the v5 Message Expiry Interval.
+    ///
+    /// The property carries whole seconds, so a fractional second is rounded
+    /// up, and a duration of more than `u32::MAX` seconds (about 136 years)
+    /// is sent as `u32::MAX`. Without it, the message does not expire. A
+    /// server forwarding the message sets the property to the time that
+    /// remains.
+    ///
+    /// Like the other property setters here, this replaces a Message Expiry
+    /// Interval already set, should be called after
+    /// [`properties`](Self::properties), which replaces the whole collection,
+    /// and is MQTT v5 only: on a v3 connection the publish fails with
+    /// [`Error::WrongMqttVersion`](crate::Error::WrongMqttVersion).
+    pub fn message_expiry(self, expiry: Duration) -> Self {
+        let secs = expiry
+            .as_secs()
+            .saturating_add(u64::from(expiry.subsec_nanos() != 0));
+        self.message_expiry_interval(u32::try_from(secs).unwrap_or(u32::MAX))
+    }
+
+    /// Sets how long the server may hold the message for a subscriber, in
+    /// seconds: the v5 Message Expiry Interval.
+    ///
+    /// As with [`message_expiry`](Self::message_expiry), this replaces a
+    /// Message Expiry Interval already set, should be called after
+    /// [`properties`](Self::properties), and is MQTT v5 only.
+    pub fn message_expiry_interval(mut self, secs: u32) -> Self {
+        self.0.props.remove(PropertyId::MessageExpiryInterval);
+        self.0.props.push_message_expiry_interval(secs);
+        self
+    }
+
+    /// Sets the message expiry to a number of minutes.
+    ///
+    /// The same as [`message_expiry_interval`](Self::message_expiry_interval)
+    /// with `minutes * 60` seconds, saturating at `u32::MAX`.
+    pub fn message_expiry_minutes(self, minutes: u32) -> Self {
+        self.message_expiry_interval(minutes.saturating_mul(60))
+    }
+
+    /// Sets the message expiry to a number of hours.
+    ///
+    /// The same as [`message_expiry_interval`](Self::message_expiry_interval)
+    /// with `hours * 3600` seconds, saturating at `u32::MAX`.
+    pub fn message_expiry_hours(self, hours: u32) -> Self {
+        self.message_expiry_interval(hours.saturating_mul(3600))
+    }
+
+    /// Sets the message expiry to a number of days.
+    ///
+    /// The same as [`message_expiry_interval`](Self::message_expiry_interval)
+    /// with `days * 86_400` seconds, saturating at `u32::MAX`.
+    pub fn message_expiry_days(self, days: u32) -> Self {
+        self.message_expiry_interval(days.saturating_mul(86_400))
+    }
+
+    /// Sets the content type of the payload, by convention a MIME type such
+    /// as `"application/json"`: the v5 Content Type.
+    ///
+    /// Replaces a content type already set; see
+    /// [`message_expiry`](Self::message_expiry) for what the property
+    /// setters have in common.
+    pub fn content_type<S: Into<String>>(mut self, content_type: S) -> Self {
+        self.0.props.remove(PropertyId::ContentType);
+        self.0.props.push_content_type(content_type);
+        self
+    }
+
+    /// Sets the topic a response to this message should be published to:
+    /// the v5 Response Topic, which marks the message as a request.
+    ///
+    /// Replaces a response topic already set; see
+    /// [`message_expiry`](Self::message_expiry) for what the property
+    /// setters have in common.
+    pub fn response_topic<S: Into<String>>(mut self, topic: S) -> Self {
+        self.0.props.remove(PropertyId::ResponseTopic);
+        self.0.props.push_response_topic(topic);
+        self
+    }
+
+    /// Sets the data a requester uses to match a response to its request:
+    /// the v5 Correlation Data. A responder copies it into its reply.
+    ///
+    /// Replaces correlation data already set; see
+    /// [`message_expiry`](Self::message_expiry) for what the property
+    /// setters have in common.
+    pub fn correlation_data<B: Into<Bytes>>(mut self, data: B) -> Self {
+        self.0.props.remove(PropertyId::CorrelationData);
+        self.0.props.push_correlation_data(data);
+        self
+    }
+
+    /// Marks the payload as UTF-8 text, or not: the v5 Payload Format
+    /// Indicator.
+    ///
+    /// `true` sends the indicator as 1, UTF-8. `false` removes it, since
+    /// leaving it out already means unspecified bytes. The client does not
+    /// check the payload; a receiver may refuse one marked UTF-8 that is
+    /// not, with reason code Payload Format Invalid (§3.3.2.3.2). See
+    /// [`message_expiry`](Self::message_expiry) for what the property
+    /// setters have in common.
+    pub fn payload_format_utf8(mut self, utf8: bool) -> Self {
+        self.0.props.remove(PropertyId::PayloadFormatIndicator);
+        if utf8 {
+            self.0.props.push_payload_format_indicator(1);
+        }
+        self
+    }
+
+    /// Adds a user property, a name-value pair the application defines.
+    ///
+    /// Unlike the other property setters this adds rather than replaces:
+    /// user properties may repeat, even with the same name, and are kept in
+    /// order. It is MQTT v5 only, and should be called after
+    /// [`properties`](Self::properties), which replaces the whole
+    /// collection.
+    pub fn user_property<K, V>(mut self, key: K, val: V) -> Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.0.props.push_user(key, val);
+        self
+    }
+
     /// Finalize the builder to create the message.
     pub fn finalize(self) -> Message {
         self.0
+    }
+}
+
+/// Finalizes a builder into the message it built, the same as
+/// [`MessageBuilder::finalize`].
+impl From<MessageBuilder> for Message {
+    fn from(builder: MessageBuilder) -> Self {
+        builder.finalize()
     }
 }
 
@@ -584,5 +722,113 @@ mod tests {
         let addr = src.as_ptr();
         let msg = Message::new("t", src, QOS);
         assert_eq!(msg.payload().as_ptr(), addr);
+    }
+
+    #[test]
+    fn test_builder_property_setters() {
+        let msg = MessageBuilder::new()
+            .topic("req/x")
+            .payload("{}")
+            .message_expiry(Duration::from_millis(1500))
+            .content_type("application/json")
+            .response_topic("replies/me")
+            .correlation_data(&b"42"[..])
+            .payload_format_utf8(true)
+            .user_property("trace-id", "abc")
+            .user_property("trace-id", "def")
+            .finalize();
+
+        let p = msg.properties();
+        assert_eq!(p.get_message_expiry_interval(), Some(2), "rounded up");
+        assert_eq!(p.get_content_type().as_deref(), Some("application/json"));
+        assert_eq!(p.get_response_topic().as_deref(), Some("replies/me"));
+        assert_eq!(p.get_correlation_data().as_deref(), Some(&b"42"[..]));
+        assert_eq!(p.get_payload_format_indicator(), Some(1));
+        let users: Vec<_> = p.user_iter().collect();
+        assert_eq!(users, [("trace-id", "abc"), ("trace-id", "def")]);
+        assert!(p.is_valid());
+    }
+
+    #[test]
+    fn test_builder_property_setters_replace() {
+        let msg = MessageBuilder::new()
+            .topic("t")
+            .message_expiry(Duration::from_secs(10))
+            .message_expiry(Duration::MAX)
+            .content_type("text/plain")
+            .content_type("application/json")
+            .response_topic("a")
+            .response_topic("b")
+            .correlation_data(vec![1u8])
+            .correlation_data(vec![2u8])
+            .payload_format_utf8(true)
+            .payload_format_utf8(false)
+            .finalize();
+
+        let p = msg.properties();
+        assert_eq!(p.len(), 4);
+        assert_eq!(p.get_message_expiry_interval(), Some(u32::MAX));
+        assert_eq!(p.get_content_type().as_deref(), Some("application/json"));
+        assert_eq!(p.get_response_topic().as_deref(), Some("b"));
+        assert_eq!(p.get_correlation_data().as_deref(), Some(&[2u8][..]));
+        assert_eq!(p.get_payload_format_indicator(), None);
+        assert!(p.is_valid());
+    }
+
+    #[test]
+    fn test_builder_message_expiry_units() {
+        let secs = |b: MessageBuilder| b.finalize().props.get_message_expiry_interval();
+
+        assert_eq!(
+            secs(MessageBuilder::new().message_expiry_interval(90)),
+            Some(90)
+        );
+        assert_eq!(
+            secs(MessageBuilder::new().message_expiry_minutes(5)),
+            Some(300)
+        );
+        assert_eq!(
+            secs(MessageBuilder::new().message_expiry_hours(1)),
+            Some(3600)
+        );
+        assert_eq!(
+            secs(MessageBuilder::new().message_expiry_days(1)),
+            Some(86_400)
+        );
+        assert_eq!(
+            secs(MessageBuilder::new().message_expiry_days(50_000)),
+            Some(u32::MAX)
+        );
+        assert_eq!(
+            secs(MessageBuilder::new().message_expiry_minutes(u32::MAX)),
+            Some(u32::MAX)
+        );
+
+        // They replace one another, and message_expiry, whichever is used.
+        let msg = MessageBuilder::new()
+            .message_expiry(Duration::from_secs(5))
+            .message_expiry_days(1)
+            .message_expiry_minutes(2)
+            .finalize();
+        assert_eq!(msg.props.get_message_expiry_interval(), Some(120));
+        assert_eq!(msg.props.len(), 1);
+        assert!(msg.props.is_valid());
+    }
+
+    #[test]
+    fn test_from_builder() {
+        let bld = MessageBuilder::new()
+            .topic("t")
+            .payload("hello")
+            .qos(QoS::AtLeastOnce)
+            .content_type("text/plain");
+        let msg: Message = bld.into();
+        assert_eq!(msg.topic(), "t");
+        assert_eq!(msg.payload(), b"hello");
+        assert_eq!(msg.qos(), QoS::AtLeastOnce);
+        assert_eq!(
+            msg.properties().get_content_type().as_deref(),
+            Some("text/plain")
+        );
     }
 }
