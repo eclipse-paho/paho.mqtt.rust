@@ -109,28 +109,6 @@ impl TryFrom<u8> for MqttVersion {
     }
 }
 
-impl TryFrom<u32> for MqttVersion {
-    type Error = Error;
-
-    /// This is a legacy conversion from Paho MQTT v1
-    fn try_from(ver: u32) -> Result<Self, Error> {
-        u8::try_from(ver)
-            .map_err(|_| Error::UnsupportedProtocolVersion)
-            .and_then(Self::try_from)
-    }
-}
-
-impl TryFrom<i32> for MqttVersion {
-    type Error = Error;
-
-    /// This is a legacy conversion from Paho MQTT v1
-    fn try_from(ver: i32) -> Result<Self, Error> {
-        u8::try_from(ver)
-            .map_err(|_| Error::UnsupportedProtocolVersion)
-            .and_then(Self::try_from)
-    }
-}
-
 impl fmt::Display for MqttVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -209,28 +187,6 @@ impl TryFrom<u8> for QoS {
     }
 }
 
-impl TryFrom<u32> for QoS {
-    type Error = Error;
-
-    /// This is a legacy conversion from Paho MQTT v1
-    fn try_from(qos: u32) -> Result<Self, Error> {
-        u8::try_from(qos)
-            .map_err(|_| Error::BadQoS)
-            .and_then(Self::try_from)
-    }
-}
-
-impl TryFrom<i32> for QoS {
-    type Error = Error;
-
-    /// This is a legacy conversion from Paho MQTT v1
-    fn try_from(qos: i32) -> Result<Self, Error> {
-        u8::try_from(qos)
-            .map_err(|_| Error::BadQoS)
-            .and_then(Self::try_from)
-    }
-}
-
 /////////////////////////////////////////////////////////////////////////////
 //                              Unit Tests
 /////////////////////////////////////////////////////////////////////////////
@@ -260,21 +216,6 @@ mod tests {
                 "{bad}"
             );
         }
-    }
-
-    #[test]
-    fn test_mqtt_version_try_from_wider_ints() {
-        assert_eq!(MqttVersion::try_from(4_u32), Ok(MqttVersion::V3_1_1));
-        assert_eq!(MqttVersion::try_from(5_i32), Ok(MqttVersion::V5));
-        // Out-of-range values must not be truncated into a valid byte.
-        assert_eq!(
-            MqttVersion::try_from(0x105_u32),
-            Err(Error::UnsupportedProtocolVersion)
-        );
-        assert_eq!(
-            MqttVersion::try_from(-1_i32),
-            Err(Error::UnsupportedProtocolVersion)
-        );
     }
 
     #[test]
@@ -313,16 +254,6 @@ mod tests {
         assert_eq!(QoS::try_from(1_u8), Ok(QoS::AtLeastOnce));
         assert_eq!(QoS::try_from(2_u8), Ok(QoS::ExactlyOnce));
         assert_eq!(QoS::try_from(3_u8), Err(Error::BadQoS));
-    }
-
-    #[test]
-    fn test_qos_try_from_wider_ints() {
-        assert_eq!(QoS::try_from(0_i32), Ok(QoS::AtMostOnce));
-        assert_eq!(QoS::try_from(1_u32), Ok(QoS::AtLeastOnce));
-        assert_eq!(QoS::try_from(2_i32), Ok(QoS::ExactlyOnce));
-        assert_eq!(QoS::try_from(3_i32), Err(Error::BadQoS));
-        assert_eq!(QoS::try_from(-1_i32), Err(Error::BadQoS));
-        assert_eq!(QoS::try_from(0x100_u32), Err(Error::BadQoS));
     }
 
     #[test]

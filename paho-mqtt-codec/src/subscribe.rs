@@ -54,6 +54,23 @@ pub enum RetainHandling {
     DoNotSend = 2,
 }
 
+impl TryFrom<u8> for RetainHandling {
+    type Error = Error;
+
+    /// Converts the two-bit option value into a retain handling.
+    ///
+    /// Returns [`Error::ProtocolError`] for 3, which the specification
+    /// reserves (§3.8.3.1), and for anything that doesn't fit in two bits.
+    fn try_from(val: u8) -> Result<Self> {
+        match val {
+            0 => Ok(Self::SendOnSubscribe),
+            1 => Ok(Self::SendIfNew),
+            2 => Ok(Self::DoNotSend),
+            _ => Err(Error::ProtocolError),
+        }
+    }
+}
+
 /////////////////////////////////////////////////////////////////////////////
 
 /// A single topic-filter entry inside a SUBSCRIBE packet.
@@ -229,12 +246,8 @@ impl Subscribe {
                     if options & 0xC0 != 0 {
                         return Err(Error::MalformedPacket); // reserved bits must be 0
                     }
-                    let rh = match (options >> 4) & 0x03 {
-                        0 => RetainHandling::SendOnSubscribe,
-                        1 => RetainHandling::SendIfNew,
-                        2 => RetainHandling::DoNotSend,
-                        _ => return Err(Error::ProtocolError), // retain handling 3 (§3.8.3.1)
-                    };
+                    // Retain handling 3 is a Protocol Error (§3.8.3.1).
+                    let rh = RetainHandling::try_from((options >> 4) & 0x03)?;
                     (options & 0x04 != 0, options & 0x08 != 0, rh)
                 }
                 _ => {
@@ -408,6 +421,23 @@ mod tests {
     };
     use alloc::vec;
     use bytes::BytesMut;
+
+    #[test]
+    fn test_retain_handling_try_from_u8() {
+        assert_eq!(
+            RetainHandling::try_from(0),
+            Ok(RetainHandling::SendOnSubscribe)
+        );
+        assert_eq!(RetainHandling::try_from(1), Ok(RetainHandling::SendIfNew));
+        assert_eq!(RetainHandling::try_from(2), Ok(RetainHandling::DoNotSend));
+        for bad in [3_u8, 4, 255] {
+            assert_eq!(
+                RetainHandling::try_from(bad),
+                Err(Error::ProtocolError),
+                "{bad}"
+            );
+        }
+    }
 
     fn v311() -> MqttVersion {
         MQTT_VERSION_3_1_1

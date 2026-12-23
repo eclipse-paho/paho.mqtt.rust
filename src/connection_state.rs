@@ -20,6 +20,8 @@
 
 //! The state of a client's connection to the broker.
 
+use crate::{Error, Result};
+
 /// Where a client's connection to the broker stands.
 ///
 /// Returned by `AsyncClient::state()` and `Client::state()`. It is kept by
@@ -68,19 +70,34 @@ impl ConnectionState {
     /// here; it reads as [`Disconnected`](Self::Disconnected), the state that
     /// promises nothing.
     pub(crate) fn from_u8(n: u8) -> Self {
-        match n {
-            1 => Self::Connecting,
-            2 => Self::Connected,
-            3 => Self::Disconnecting,
-            4 => Self::Retrying,
-            5 => Self::Reconnecting,
-            _ => Self::Disconnected,
-        }
+        Self::try_from(n).unwrap_or(Self::Disconnected)
     }
 
     /// The state as stored in an atomic.
     pub(crate) fn as_u8(self) -> u8 {
         self as u8
+    }
+}
+
+impl TryFrom<u8> for ConnectionState {
+    type Error = Error;
+
+    /// Converts a state's discriminant back into the state.
+    ///
+    /// Returns [`Error::InvalidArgument`] for a value that names no state.
+    fn try_from(n: u8) -> Result<Self> {
+        use ConnectionState::*;
+        match n {
+            0 => Ok(Disconnected),
+            1 => Ok(Connecting),
+            2 => Ok(Connected),
+            3 => Ok(Disconnecting),
+            4 => Ok(Retrying),
+            5 => Ok(Reconnecting),
+            _ => Err(Error::InvalidArgument(format!(
+                "invalid value for ConnectionState: {n}"
+            ))),
+        }
     }
 }
 
@@ -104,6 +121,12 @@ mod tests {
             Reconnecting,
         ] {
             assert_eq!(ConnectionState::from_u8(state.as_u8()), state);
+            assert_eq!(ConnectionState::try_from(state as u8).unwrap(), state);
         }
+        assert!(matches!(
+            ConnectionState::try_from(6),
+            Err(Error::InvalidArgument(msg)) if msg.contains('6')
+        ));
+        assert_eq!(ConnectionState::from_u8(6), ConnectionState::Disconnected);
     }
 }

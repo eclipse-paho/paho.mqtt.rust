@@ -424,35 +424,6 @@ impl TryFrom<u8> for ReasonCode {
     }
 }
 
-impl TryFrom<u32> for ReasonCode {
-    type Error = Error;
-
-    /// Converts an integer into a reason code.
-    ///
-    /// Fails, as for a byte, with [`Error::ProtocolError`] for any value the
-    /// MQTT v5 specification does not define, including one that doesn't fit
-    /// in a byte.
-    fn try_from(code: u32) -> Result<Self, Error> {
-        u8::try_from(code)
-            .map_err(|_| Error::ProtocolError)
-            .and_then(Self::try_from)
-    }
-}
-
-impl TryFrom<i32> for ReasonCode {
-    type Error = Error;
-
-    /// Converts an integer into a reason code.
-    ///
-    /// Fails, as for a byte, with [`Error::ProtocolError`] for any value the
-    /// MQTT v5 specification does not define, including a negative one.
-    fn try_from(code: i32) -> Result<Self, Error> {
-        u8::try_from(code)
-            .map_err(|_| Error::ProtocolError)
-            .and_then(Self::try_from)
-    }
-}
-
 impl fmt::Display for ReasonCode {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         use ReasonCode::*;
@@ -572,22 +543,6 @@ mod tests {
         // Other packets have no side-specific codes.
         assert!(NoMatchingSubscribers.is_allowed_from(PacketType::PubAck, c));
         assert!(NoMatchingSubscribers.is_allowed_from(PacketType::PubAck, s));
-    }
-
-    #[test]
-    fn test_try_from_wider_ints() {
-        assert_eq!(
-            ReasonCode::try_from(0x87_u32),
-            Ok(ReasonCode::NotAuthorized)
-        );
-        assert_eq!(
-            ReasonCode::try_from(0x87_i32),
-            Ok(ReasonCode::NotAuthorized)
-        );
-        // Undefined, out of a byte's range, or negative: all ProtocolError.
-        assert_eq!(ReasonCode::try_from(0x03_u32), Err(Error::ProtocolError));
-        assert_eq!(ReasonCode::try_from(0x100_u32), Err(Error::ProtocolError));
-        assert_eq!(ReasonCode::try_from(-1_i32), Err(Error::ProtocolError));
     }
 
     #[test]

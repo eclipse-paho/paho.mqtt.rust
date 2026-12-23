@@ -63,7 +63,7 @@ use paho_mqtt_codec::types::*;
 use std::{
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread,
     time::Duration,
@@ -355,7 +355,7 @@ pub(crate) struct InnerAsyncClient {
     /// just returned.
     state: StateView,
     /// The MQTT version of the connection.
-    mqtt_version: AtomicU32,
+    mqtt_version: AtomicU8,
     /// The client identifier that the server assigned, if the client
     /// connected with an empty one. Set by the event loop before the
     /// connect token resolves.
@@ -406,7 +406,7 @@ impl InnerAsyncClient {
         Self {
             cmd_tx,
             state,
-            mqtt_version: AtomicU32::new(ver as u32),
+            mqtt_version: AtomicU8::new(ver as u8),
             assigned_id: Arc::new(RwLock::new(None)),
             opts,
             conn_opts: RwLock::new(ConnectOptions {
@@ -1613,13 +1613,13 @@ impl AsyncClient {
 
     /// Gets the most recent MQTT version for the client.
     pub fn mqtt_version(&self) -> MqttVersion {
-        MqttVersion::try_from(self.mqtt_version_raw())
+        MqttVersion::try_from(self.inner.mqtt_version.load(Ordering::SeqCst))
             .expect("stored MQTT version always originates from a valid MqttVersion")
     }
 
     /// The raw, integer value of the MQTT version.
     pub fn mqtt_version_raw(&self) -> u32 {
-        self.inner.mqtt_version.load(Ordering::SeqCst)
+        u32::from(self.inner.mqtt_version.load(Ordering::SeqCst))
     }
 
     /// Sets the current MQTT version.
@@ -1627,7 +1627,7 @@ impl AsyncClient {
     where
         V: Into<MqttVersion>,
     {
-        let ver = ver.into() as u32;
+        let ver = ver.into() as u8;
         trace!("Updating client MQTT version: {}", ver);
         self.inner.mqtt_version.store(ver, Ordering::SeqCst);
     }
@@ -3184,9 +3184,7 @@ mod tests {
             assert!(bad(cli.try_subscribe_many(&["ok", f], &[1, 1]).map(drop)));
             assert!(bad(cli.try_unsubscribe_many(&["ok", f]).map(drop)));
         }
-        assert!(empty(
-            cli.try_subscribe_many(&none, &[] as &[i32]).map(drop)
-        ));
+        assert!(empty(cli.try_subscribe_many(&none, &[] as &[u8]).map(drop)));
         assert!(empty(cli.try_subscribe_many_same_qos(&none, 1).map(drop)));
         assert!(empty(cli.try_unsubscribe_many(&none).map(drop)));
 
