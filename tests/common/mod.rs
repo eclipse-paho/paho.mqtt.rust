@@ -383,6 +383,18 @@ impl TestCerts {
     }
 }
 
+/// The provider for the test brokers: ring, whatever provider the client
+/// under test was built with, so the servers do not change with it.
+///
+/// rustls deprecated `ring::default_provider()` because ring has no
+/// post-quantum key exchange; that does not matter to a local test server,
+/// and there is no replacement.
+#[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Starts a TLS broker that additionally *requires* a client certificate
 /// signed by the test CA, for exercising mutual TLS.
 #[cfg(feature = "tls")]
@@ -398,7 +410,7 @@ where
         .unwrap();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        ring_provider(),
     )
     .build()
     .unwrap();
@@ -447,11 +459,9 @@ where
     let received = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&received);
 
-    let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap();
+    let builder = rustls::ServerConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap();
     let cfg = match verifier {
         Some(v) => builder.with_client_cert_verifier(v),
         None => builder.with_no_client_auth(),
@@ -599,17 +609,15 @@ where
     let recorded = Arc::clone(&received);
 
     let cfg = Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(certs.cert_der.clone())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certs.key_der.clone())),
-        )
-        .unwrap(),
+        rustls::ServerConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(certs.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certs.key_der.clone())),
+            )
+            .unwrap(),
     );
 
     let handle = std::thread::spawn(move || {

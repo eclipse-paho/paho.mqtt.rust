@@ -162,7 +162,7 @@ paho-mqtt = { version = "2.0", default-features = false, features = ["tokio", "t
 - **aws-lc-rs** is the default, as it is for rustls. It is also the provider `fips` builds on, so the default and FIPS builds share one code path. It ships pre-generated bindings for the common targets; on others it needs bindgen with libclang, and sometimes CMake.
 - **ring** builds with `cc` alone on a wide range of targets, which makes it the safer choice for cross-building. For that to help, aws-lc-rs must be left out of the build, which means turning off the default features as shown above.
 
-The two offer the same TLS 1.2 and 1.3 cipher suites under the same names, which is what `TlsOptions::enabled_cipher_suites` takes. aws-lc-rs also offers the post-quantum hybrid key exchange X25519MLKEM768, and prefers it.
+The two offer the same TLS 1.2 and 1.3 cipher suites under the same names, which is what `TlsOptions::enabled_cipher_suites` takes. aws-lc-rs also offers the post-quantum hybrid key exchange X25519MLKEM768, and prefers it; ring has no post-quantum key exchange. For that reason rustls 0.23.48 deprecated `rustls::crypto::ring::default_provider()`, naming no replacement. The provider still works and the client still offers it, but choose `aws-lc` where a recorded TLS session must stay confidential against a future quantum computer.
 
 ### `fips`
 

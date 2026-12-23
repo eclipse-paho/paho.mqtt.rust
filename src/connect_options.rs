@@ -940,6 +940,101 @@ impl ConnectOptionsBuilder {
         self.session_expiry_interval(days.saturating_mul(86_400))
     }
 
+    /// Sets how many QoS 1 and 2 messages the server may send this client
+    /// before it has acknowledged them: the v5 Receive Maximum.
+    ///
+    /// The client enforces it: a server that goes over it is disconnected
+    /// with Receive Maximum Exceeded. Without it the limit is 65,535. This
+    /// is the inbound limit; [`max_inflight`](Self::max_inflight) is the
+    /// outbound one. Zero is not allowed, and fails the connect with
+    /// [`Error::InvalidArgument`].
+    ///
+    /// Like the other connect property setters, this replaces a value
+    /// already set, should be called after [`properties`](Self::properties),
+    /// which replaces the whole collection, and is MQTT v5 only: on a v3
+    /// connection the connect fails with [`Error::WrongMqttVersion`].
+    pub fn receive_maximum(&mut self, max: u16) -> &mut Self {
+        self.0.props.remove(PropertyId::ReceiveMaximum);
+        self.0.props.push_receive_maximum(max);
+        self
+    }
+
+    /// Sets the largest packet, in bytes, the client will accept from the
+    /// server: the v5 Maximum Packet Size.
+    ///
+    /// The client enforces it, refusing a larger packet before buffering
+    /// its body, and the server must not send one. Without it the limit is
+    /// the protocol's own, 268,435,460 bytes. Zero is not allowed, and fails
+    /// the connect with [`Error::InvalidArgument`]. See
+    /// [`receive_maximum`](Self::receive_maximum) for what the connect
+    /// property setters have in common.
+    pub fn maximum_packet_size(&mut self, max: u32) -> &mut Self {
+        self.0.props.remove(PropertyId::MaximumPacketSize);
+        self.0.props.push_maximum_packet_size(max);
+        self
+    }
+
+    /// Sets the highest topic alias the server may use when sending to this
+    /// client: the v5 Topic Alias Maximum.
+    ///
+    /// The client resolves the aliases the server sends, up to this many.
+    /// Without it, or with zero, the server may send none. This is the
+    /// inbound limit; the server's, for what the client sends, is
+    /// [`ConnectResponse::topic_alias_maximum`](crate::ConnectResponse::topic_alias_maximum).
+    /// See [`receive_maximum`](Self::receive_maximum) for what the connect
+    /// property setters have in common.
+    pub fn topic_alias_maximum(&mut self, max: u16) -> &mut Self {
+        self.0.props.remove(PropertyId::TopicAliasMaximum);
+        self.0.props.push_topic_alias_maximum(max);
+        self
+    }
+
+    /// Sets whether the server may send a Reason String or User Properties
+    /// when something fails: the v5 Request Problem Information.
+    ///
+    /// The default, without it, is `true`. With `false` the server may put
+    /// them only on a PUBLISH, CONNACK or DISCONNECT, and the client treats
+    /// them anywhere else as a protocol error. See
+    /// [`receive_maximum`](Self::receive_maximum) for what the connect
+    /// property setters have in common.
+    pub fn request_problem_info(&mut self, request: bool) -> &mut Self {
+        self.0.props.remove(PropertyId::RequestProblemInformation);
+        self.0.props.push_request_problem_information(request);
+        self
+    }
+
+    /// Sets whether the client asks the server for Response Information,
+    /// the base of a response topic, in the CONNACK: the v5 Request Response
+    /// Information.
+    ///
+    /// The default, without it, is `false`. The server may decline. Its
+    /// answer, if any, is the Response Information property of the
+    /// connect response's [`properties`](crate::ConnectResponse::properties).
+    /// See [`receive_maximum`](Self::receive_maximum) for what the connect
+    /// property setters have in common.
+    pub fn request_response_info(&mut self, request: bool) -> &mut Self {
+        self.0.props.remove(PropertyId::RequestResponseInformation);
+        self.0.props.push_request_response_information(request);
+        self
+    }
+
+    /// Adds a user property to the CONNECT, a name-value pair the
+    /// application defines.
+    ///
+    /// Unlike the other connect property setters this adds rather than
+    /// replaces: user properties may repeat, even with the same name, and
+    /// are kept in order. It is MQTT v5 only, and should be called after
+    /// [`properties`](Self::properties), which replaces the whole
+    /// collection.
+    pub fn user_property<K, V>(&mut self, key: K, val: V) -> &mut Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.0.props.push_user(key, val);
+        self
+    }
+
     /// Sets the additional HTTP headers that will be sent in the
     /// WebSocket opening handshake.
     ///
@@ -1548,5 +1643,66 @@ mod tests {
         // The forms that worked before still do.
         assert!(take(None).is_none());
         assert!(take(ConnectOptions::new_v5()).is_some());
+    }
+
+    #[test]
+    fn test_connect_property_setters() {
+        let opts = ConnectOptionsBuilder::new_v5()
+            .receive_maximum(20)
+            .maximum_packet_size(1 << 20)
+            .topic_alias_maximum(10)
+            .request_problem_info(false)
+            .request_response_info(true)
+            .user_property("app", "test")
+            .user_property("app", "again")
+            .finalize();
+
+        let p = &opts.props;
+        assert_eq!(p.get_receive_maximum(), Some(20));
+        assert_eq!(p.get_maximum_packet_size(), Some(1 << 20));
+        assert_eq!(p.get_topic_alias_maximum(), Some(10));
+        assert_eq!(p.get_request_problem_information(), Some(false));
+        assert_eq!(p.get_request_response_information(), Some(true));
+        let users: Vec<_> = p.user_iter().collect();
+        assert_eq!(users, [("app", "test"), ("app", "again")]);
+        assert!(p.is_valid());
+        assert!(opts.check().is_ok());
+
+        // The single-valued ones replace what was set before.
+        let opts = ConnectOptionsBuilder::new_v5()
+            .receive_maximum(1)
+            .receive_maximum(2)
+            .maximum_packet_size(100)
+            .maximum_packet_size(200)
+            .topic_alias_maximum(1)
+            .topic_alias_maximum(2)
+            .request_problem_info(true)
+            .request_problem_info(false)
+            .request_response_info(false)
+            .request_response_info(true)
+            .finalize();
+        assert_eq!(opts.props.len(), 5);
+        assert_eq!(opts.props.get_receive_maximum(), Some(2));
+        assert_eq!(opts.props.get_maximum_packet_size(), Some(200));
+        assert_eq!(opts.props.get_topic_alias_maximum(), Some(2));
+        assert!(opts.check().is_ok());
+
+        // Zero is not a valid Receive Maximum or Maximum Packet Size.
+        for opts in [
+            ConnectOptionsBuilder::new_v5()
+                .receive_maximum(0)
+                .finalize(),
+            ConnectOptionsBuilder::new_v5()
+                .maximum_packet_size(0)
+                .finalize(),
+        ] {
+            assert!(matches!(opts.check(), Err(Error::InvalidArgument(_))));
+        }
+
+        // Like any connect property, they need v5.
+        let opts = ConnectOptionsBuilder::new_v3()
+            .receive_maximum(10)
+            .finalize();
+        assert!(matches!(opts.check(), Err(Error::WrongMqttVersion)));
     }
 }

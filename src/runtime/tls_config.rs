@@ -243,7 +243,13 @@ fn crypto_provider() -> rustls::crypto::CryptoProvider {
     #[cfg(feature = "fips")]
     return rustls::crypto::default_fips_provider();
 
+    // rustls deprecated this constructor because ring has no post-quantum
+    // key exchange, not because it is going away; it names no replacement,
+    // and silences the warning for its own calls. aws-lc-rs, the default,
+    // has the hybrid X25519MLKEM768. `ring` remains for those who ask for
+    // it, chiefly to cross-build without aws-lc-rs.
     #[cfg(all(feature = "ring", not(feature = "fips")))]
+    #[allow(deprecated)]
     return rustls::crypto::ring::default_provider();
 
     #[cfg(all(feature = "aws-lc", not(any(feature = "ring", feature = "fips"))))]
