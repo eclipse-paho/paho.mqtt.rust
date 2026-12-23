@@ -213,6 +213,16 @@ impl ConnectOptions {
         #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
         crate::runtime::ws_util::check_headers(&self.http_headers)?;
 
+        // Only a Will may carry a Will Delay Interval. In the connect
+        // properties, where the builder leaves one set with no Will, it would
+        // fail the encode as a malformed packet.
+        if self.props.contains(PropertyId::WillDelayInterval) {
+            return Err(Error::InvalidArgument(
+                "a Will Delay Interval needs a Will message; it cannot be a connect property"
+                    .into(),
+            ));
+        }
+
         // No properties allowed with MQTT v3
         if !self.props.is_empty() && self.mqtt_version < MqttVersion::V5 {
             return Err(Error::WrongMqttVersion);
@@ -518,8 +528,12 @@ fn redact_userinfo(uri: &str) -> std::borrow::Cow<'_, str> {
 /////////////////////////////////////////////////////////////////////////////
 
 /// Builder to create the options to connect to the MQTT server.
+///
+/// Besides the options, it holds a Will Delay Interval set with
+/// [`will_delay`](Self::will_delay), which is put into the Will when the
+/// options are built, so that it may be set before or after the Will.
 #[derive(Default, Clone)]
-pub struct ConnectOptionsBuilder(ConnectOptions);
+pub struct ConnectOptionsBuilder(ConnectOptions, Option<u32>);
 
 impl ConnectOptionsBuilder {
     /// Creates a new `ConnectOptionsBuilder` with the default options, which
@@ -537,31 +551,31 @@ impl ConnectOptionsBuilder {
     /// The default is v5, so a v3 connection must say so — either here or
     /// with [`with_mqtt_version`](Self::with_mqtt_version).
     pub fn new_v3() -> Self {
-        Self(ConnectOptions::new_v3())
+        Self(ConnectOptions::new_v3(), None)
     }
 
     /// Creates a new `ConnectOptionsBuilder` for MQTT v5
     pub fn new_v5() -> Self {
-        Self(ConnectOptions::new_v5())
+        Self(ConnectOptions::new_v5(), None)
     }
 
     /// Creates a new `ConnectOptionsBuilder` for connecting over websockets,
     /// with the longer keep-alive interval those need and, by default, MQTT
     /// v5. See [`new_ws_v3`](Self::new_ws_v3) for v3.1.1.
     pub fn new_ws() -> Self {
-        Self(ConnectOptions::new_ws())
+        Self(ConnectOptions::new_ws(), None)
     }
 
     /// Creates a new `ConnectOptionsBuilder` for connecting to MQTT v3.1.1
     /// over websockets.
     pub fn new_ws_v3() -> Self {
-        Self(ConnectOptions::new_ws_v3())
+        Self(ConnectOptions::new_ws_v3(), None)
     }
 
     /// Creates a new `ConnectOptionsBuilder` for connecting to MQTT v5
     /// over websockets.
     pub fn new_ws_v5() -> Self {
-        Self(ConnectOptions::new_ws_v5())
+        Self(ConnectOptions::new_ws_v5(), None)
     }
 
     /// Creates a new set of `ConnectOptionsBuilder` for the specified MQTT
@@ -574,7 +588,7 @@ impl ConnectOptionsBuilder {
     where
         V: Into<MqttVersion>,
     {
-        Self(ConnectOptions::with_mqtt_version(ver))
+        Self(ConnectOptions::with_mqtt_version(ver), None)
     }
 
     /// Sets the keep alive interval for the client session.
@@ -672,6 +686,48 @@ impl ConnectOptionsBuilder {
         M: Into<Option<Message>>,
     {
         self.0.will = will.into();
+        self
+    }
+
+    /// Sets how long the server waits, after the connection is lost, before
+    /// it publishes the Will: the v5 Will Delay Interval, in the Will's
+    /// properties.
+    ///
+    /// A client that reconnects within the delay, to the same session,
+    /// stops the Will being sent, so a brief network drop does not announce
+    /// the client as gone. The server publishes the Will when the delay
+    /// passes or the session ends, whichever comes first, so a delay longer
+    /// than the [session expiry](Self::session_expiry) has the effect of the
+    /// session expiry.
+    ///
+    /// The property carries whole seconds, so a fractional second is rounded
+    /// up, and a duration of more than `u32::MAX` seconds, up to and
+    /// including [`Duration::MAX`], is sent as `u32::MAX`. `Duration::ZERO`,
+    /// like leaving the property out, publishes the Will at once.
+    ///
+    /// The delay is held by the builder and put into the Will when the
+    /// options are built, replacing any Will Delay Interval in the Will's own
+    /// properties, so it may be set before or after
+    /// [`will_message`](Self::will_message). It needs a Will: without one,
+    /// the connect fails with [`Error::InvalidArgument`]. It is MQTT v5
+    /// only: on a v3 connection the connect fails with
+    /// [`Error::WrongMqttVersion`].
+    pub fn will_delay(&mut self, delay: Duration) -> &mut Self {
+        let secs = delay
+            .as_secs()
+            .saturating_add(u64::from(delay.subsec_nanos() != 0));
+        self.will_delay_interval(u32::try_from(secs).unwrap_or(u32::MAX))
+    }
+
+    /// Sets how long the server waits, after the connection is lost, before
+    /// it publishes the Will, in seconds: the v5 Will Delay Interval.
+    ///
+    /// Zero publishes the Will at once. As with
+    /// [`will_delay`](Self::will_delay), it may be set before or after
+    /// [`will_message`](Self::will_message), needs a Will, and is MQTT v5
+    /// only.
+    pub fn will_delay_interval(&mut self, secs: u32) -> &mut Self {
+        self.1 = Some(secs);
         self
     }
 
@@ -1116,7 +1172,24 @@ impl ConnectOptionsBuilder {
 
     /// Finalize the builder to create the connect options.
     pub fn finalize(&self) -> ConnectOptions {
-        self.0.clone()
+        Self::build(self.0.clone(), self.1)
+    }
+
+    /// Puts a Will Delay Interval set on the builder into the Will.
+    ///
+    /// With no Will it goes into the connect properties instead, where it
+    /// does not belong, so that [`ConnectOptions::check`] reports the
+    /// mistake when the connect is made rather than the delay being lost.
+    fn build(mut opts: ConnectOptions, will_delay: Option<u32>) -> ConnectOptions {
+        if let Some(secs) = will_delay {
+            let props = match &mut opts.will {
+                Some(will) => &mut will.props,
+                None => &mut opts.props,
+            };
+            props.remove(PropertyId::WillDelayInterval);
+            props.push_will_delay_interval(secs);
+        }
+        opts
     }
 }
 
@@ -1124,7 +1197,7 @@ impl ConnectOptionsBuilder {
 /// [`ConnectOptionsBuilder::finalize`] but without the copy.
 impl From<ConnectOptionsBuilder> for ConnectOptions {
     fn from(builder: ConnectOptionsBuilder) -> Self {
-        builder.0
+        ConnectOptionsBuilder::build(builder.0, builder.1)
     }
 }
 
@@ -1614,6 +1687,60 @@ mod tests {
             .will_message(None)
             .finalize();
         assert!(opts.will.is_none());
+    }
+
+    #[test]
+    fn test_will_delay() {
+        let will = || {
+            crate::MessageBuilder::new()
+                .topic("status/me")
+                .payload("gone")
+        };
+        let delay = |opts: &ConnectOptions| opts.will.as_ref()?.props.get_will_delay_interval();
+
+        // Before or after the Will, the delay ends up in it.
+        let opts = ConnectOptionsBuilder::new_v5()
+            .will_delay_interval(30)
+            .will_message(will())
+            .finalize();
+        assert_eq!(delay(&opts), Some(30));
+        assert!(opts.props.is_empty());
+        assert!(opts.check().is_ok());
+
+        let opts = ConnectOptionsBuilder::new_v5()
+            .will_message(will())
+            .will_delay(Duration::from_millis(1500))
+            .finalize();
+        assert_eq!(delay(&opts), Some(2));
+
+        // It replaces one already in the Will, and the last setting wins.
+        let opts: ConnectOptions = ConnectOptionsBuilder::new_v5()
+            .will_message(will().properties([Property::WillDelayInterval(5)]))
+            .will_delay_interval(10)
+            .will_delay(Duration::MAX)
+            .into();
+        let w = opts.will.as_ref().unwrap();
+        assert_eq!(w.props.get_all(PropertyId::WillDelayInterval).count(), 1);
+        assert_eq!(delay(&opts), Some(u32::MAX));
+
+        // By value too.
+        let mut b = ConnectOptionsBuilder::new_v5();
+        b.will_message(will()).will_delay_interval(7);
+        assert_eq!(delay(&ConnectOptions::from(b)), Some(7));
+
+        // With no Will the mistake is reported, not lost.
+        let opts = ConnectOptionsBuilder::new_v5()
+            .will_delay_interval(30)
+            .finalize();
+        assert!(opts.will.is_none());
+        assert!(matches!(opts.check(), Err(Error::InvalidArgument(_))));
+
+        // A Will with properties needs v5.
+        let opts = ConnectOptionsBuilder::new_v3()
+            .will_message(will())
+            .will_delay_interval(30)
+            .finalize();
+        assert!(matches!(opts.check(), Err(Error::WrongMqttVersion)));
     }
 
     #[test]

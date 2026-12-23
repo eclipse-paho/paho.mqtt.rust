@@ -1,18 +1,19 @@
 // paho-mqtt/examples/mqttrs_chat.rs
 //
-// This is a Paho MQTT v5 C++ sample application.
+// This is a Paho MQTT Rust v5 sample application.
 //
 //!
-//! It's an example of how to create a client for performing remote procedure
-//! calls using MQTT with the 'response topic' and 'correlation data'
-//! properties.
+//! It's a simple group chat: each user runs a copy with their name and a
+//! group, and every line typed is published to the group's topic for the
+//! others to see. When a user leaves, or their connection is lost, the
+//! group is told through the user's Last Will and Testament (LWT).
 //!
 //! The sample demonstrates:
 //!  - Connecting to an MQTT v5 server/broker
 //!  - Using the "Topic" type to publish and subscribe
 //!  - Using asynchronous tokens
 //!  - Handling message and disconnect callbacks with closures
-//!  - v5 properties, like `WillDelayInterval` and `SessionExpiraryInterval`
+//!  - v5 properties, like the Will Delay Interval and Session Expiry Interval
 //
 
 /*******************************************************************************
@@ -61,16 +62,12 @@ fn main() -> mqtt::Result<()> {
     const QOS: mqtt::QoS = mqtt::QOS_1;
     const NO_LOCAL: bool = true;
 
-    // The LWT is broadcast to the group if our connection is lost
-    // But wait 10sec for reconnect before broadcasting it.
-
-    let lwt_props = mqtt::properties![WillDelayInterval(10)];
-
+    // The LWT is broadcast to the group if our connection is lost.
+    // The connect options delay it, to give us a chance to reconnect.
     let lwt = mqtt::MessageBuilder::new()
         .topic(&chat_topic)
         .payload(format!("<<< {} left the group >>>", chat_user))
         .qos(QOS)
-        .properties(lwt_props)
         .finalize();
 
     // Create a client to the specified host, no persistence
@@ -87,17 +84,20 @@ fn main() -> mqtt::Result<()> {
 
     // Connect with MQTT v5 and a persistent server session (no clean start).
     // For a persistent v5 session, we must set the Session Expiry Interval
-    // on the server. Here we set that requests will persist for a day
-    // (86,400sec) if the service disconnects or restarts.
+    // on the server. Here the server keeps our session (the subscription,
+    // and any messages for us) for a day (86,400sec) after we disconnect.
+    // The server waits 10sec for us to reconnect before it broadcasts the
+    // LWT.
     let conn_opts = mqtt::ConnectOptionsBuilder::new_v5()
         .keep_alive_interval(Duration::from_secs(20))
         .clean_start(false)
         .session_expiry_days(1)
         .will_message(lwt)
+        .will_delay(Duration::from_secs(10))
         .finalize();
 
     // Set a closure to be called when the client loses the connection.
-    // It will simply end the session.
+    // It simply exits the app; the server keeps the session.
     cli.set_disconnected_callback(|_cli, cause| {
         if let mqtt::DisconnectCause::Error(err) = cause {
             println!("*** Connection lost: {} ***", err);
@@ -125,7 +125,8 @@ fn main() -> mqtt::Result<()> {
         process::exit(1);
     }
 
-    // Subscribe to the group messages.
+    // Subscribe to the group messages, but with "no local" so that the
+    // server doesn't send us back the ones we publish.
 
     println!("Joining the group '{}'...", chat_group);
     topic.subscribe_with_options(NO_LOCAL, None).wait()?;
@@ -137,7 +138,7 @@ fn main() -> mqtt::Result<()> {
         .wait()?;
 
     // Read messages from the console and publish them.
-    // Quit when the use enters an empty line, or a read error occurs.
+    // Quit when the user enters an empty line, or a read error occurs.
 
     loop {
         let mut input = String::new();
@@ -155,7 +156,10 @@ fn main() -> mqtt::Result<()> {
                     break;
                 }
             }
-            Err(err) => println!("Error: {}", err),
+            Err(err) => {
+                eprintln!("Error: {}", err);
+                break;
+            }
         }
     }
 
@@ -164,7 +168,7 @@ fn main() -> mqtt::Result<()> {
 
     if cli.is_connected() {
         println!("Leaving the group...");
-        // Disconnect and tell the server to publish the LWT (after the expiry)
+        // Disconnect and tell the server to publish the LWT (after the delay)
         let opts = mqtt::DisconnectOptionsBuilder::new()
             .publish_will_message()
             .finalize();

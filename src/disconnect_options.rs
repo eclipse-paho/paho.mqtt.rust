@@ -152,6 +152,23 @@ impl DisconnectOptionsBuilder {
         self
     }
 
+    /// Adds a user property to the DISCONNECT, a name-value pair the
+    /// application defines.
+    ///
+    /// Unlike the other disconnect property setters this adds rather than
+    /// replaces: user properties may repeat, even with the same name, and
+    /// are kept in order. It is MQTT v5 only, and should be called after
+    /// [`properties`](Self::properties), which replaces the whole
+    /// collection.
+    pub fn user_property<K, V>(&mut self, key: K, val: V) -> &mut Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.0.props.push_user(key, val);
+        self
+    }
+
     /// Changes how long the server keeps the session after this disconnect:
     /// the v5 Session Expiry Interval, overriding the one sent in the
     /// CONNECT.
@@ -437,5 +454,17 @@ mod tests {
         // The forms that worked before still do.
         assert!(take(None).is_none());
         assert!(take(DisconnectOptions::new()).is_some());
+    }
+
+    #[test]
+    fn test_user_property() {
+        let opts = DisconnectOptionsBuilder::new()
+            .reason_string("bye")
+            .user_property("k", "1")
+            .user_property("k", "2")
+            .finalize();
+        let users: Vec<_> = opts.props.user_iter().collect();
+        assert_eq!(users, [("k", "1"), ("k", "2")]);
+        assert_eq!(opts.props.get_reason_string().as_deref(), Some("bye"));
     }
 }
