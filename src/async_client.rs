@@ -871,6 +871,9 @@ impl AsyncClient {
     /// error immediately if there's a problem creating or queuing the
     /// message.
     ///
+    /// `msg` is a [`Message`] or anything that converts into one, such as a
+    /// [`MessageBuilder`](crate::MessageBuilder) without `finalize()`.
+    ///
     /// On failure returns [`Error::Publish`], which carries the cause and
     /// hands the message back, so that a message which never reached the
     /// broker can be kept and sent again:
@@ -904,7 +907,11 @@ impl AsyncClient {
     /// cli.publish(msg);
     /// # }
     /// ```
-    pub fn try_publish(&self, msg: Message) -> Result<DeliveryToken> {
+    pub fn try_publish<M>(&self, msg: M) -> Result<DeliveryToken>
+    where
+        M: Into<Message>,
+    {
+        let msg = msg.into();
         debug!("Publish: {:?}", msg);
 
         if let Err(cause) = self.require_v5_for_props(&msg.props) {
@@ -992,6 +999,9 @@ impl AsyncClient {
     ///
     /// Returns a Delivery Token to track the progress of the operation.
     ///
+    /// `msg` is a [`Message`] or anything that converts into one, such as a
+    /// [`MessageBuilder`](crate::MessageBuilder) without `finalize()`.
+    ///
     /// A synchronous failure fails the token with the cause — `Disconnected`
     /// or `WrongMqttVersion`. The message is not handed back, this call having
     /// taken it; use [`try_publish`](Self::try_publish) to keep it.
@@ -1002,7 +1012,10 @@ impl AsyncClient {
     /// `RetainNotSupported` (RETAIN, when Retain Available is 0); see
     /// [`ConnectResponse::maximum_qos`] and
     /// [`ConnectResponse::retain_available`]. It is not downgraded.
-    pub fn publish(&self, msg: Message) -> DeliveryToken {
+    pub fn publish<M>(&self, msg: M) -> DeliveryToken
+    where
+        M: Into<Message>,
+    {
         match self.try_publish(msg) {
             // Unwrap the message this call has taken ownership of, so the
             // token reports the same cause it always did.
@@ -3423,6 +3436,38 @@ mod tests {
             Ok(_) => panic!("the message should not have been queued"),
             Err(err) => panic!("expected the message back, got {err}"),
         }
+    }
+
+    /// A builder is accepted in place of a message, and converted before
+    /// anything else, so the message handed back is the one it built.
+    #[test]
+    fn test_try_publish_takes_a_builder() {
+        let cli = test_client();
+        assert!(cli.inner.cmd_tx.close(), "the channel was already closed");
+
+        let bld = crate::MessageBuilder::new()
+            .topic("data/b")
+            .payload("built")
+            .qos(crate::QOS_1)
+            .content_type("text/plain");
+        match cli.try_publish(bld) {
+            Err(Error::Publish(cause, back)) => {
+                assert!(matches!(*cause, Error::Disconnected), "{cause}");
+                assert_eq!(back.topic(), "data/b");
+                assert_eq!(back.payload(), b"built");
+                assert_eq!(back.qos(), crate::QOS_1);
+                assert_eq!(
+                    back.properties().get_content_type().as_deref(),
+                    Some("text/plain")
+                );
+            }
+            Ok(_) => panic!("the message should not have been queued"),
+            Err(err) => panic!("expected the message back, got {err}"),
+        }
+
+        // publish() takes one too, and fails its token with the cause.
+        let tok = cli.publish(crate::MessageBuilder::new().topic("data/b"));
+        assert!(matches!(tok.wait(), Err(Error::Disconnected)));
     }
 
     /// The same for a message the connection's version cannot carry, which

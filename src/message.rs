@@ -569,6 +569,20 @@ impl From<MessageBuilder> for Message {
     }
 }
 
+/// Lets a builder stand in for an optional message, so that a parameter
+/// taking `Into<Option<Message>>`, such as
+/// [`ConnectOptionsBuilder::will_message`](crate::ConnectOptionsBuilder::will_message),
+/// accepts it without `finalize()`.
+///
+/// `Into` does not chain, so the impl above does not reach
+/// `Option<Message>` on its own; the standard library's `From<T> for
+/// Option<T>` covers a finished [`Message`].
+impl From<MessageBuilder> for Option<Message> {
+    fn from(builder: MessageBuilder) -> Self {
+        Some(builder.finalize())
+    }
+}
+
 /////////////////////////////////////////////////////////////////////////////
 //                              Unit Tests
 /////////////////////////////////////////////////////////////////////////////
@@ -830,5 +844,13 @@ mod tests {
             msg.properties().get_content_type().as_deref(),
             Some("text/plain")
         );
+    }
+
+    #[test]
+    fn test_builder_into_optional_message() {
+        let opt: Option<Message> = MessageBuilder::new().topic("will").payload("gone").into();
+        let msg = opt.expect("Some");
+        assert_eq!(msg.topic(), "will");
+        assert_eq!(msg.payload(), b"gone");
     }
 }

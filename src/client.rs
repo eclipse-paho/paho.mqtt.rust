@@ -175,12 +175,24 @@ impl Client {
     /// cause and the message itself, so it can be sent again — if the
     /// client's command channel is closed or the message needs a protocol
     /// version the connection is not using.
-    pub fn try_publish(&self, msg: Message) -> Result<DeliveryToken> {
+    ///
+    /// `msg` is a [`Message`] or anything that converts into one, such as a
+    /// [`MessageBuilder`](crate::MessageBuilder) without `finalize()`.
+    pub fn try_publish<M>(&self, msg: M) -> Result<DeliveryToken>
+    where
+        M: Into<Message>,
+    {
         self.cli.try_publish(msg)
     }
 
-    /// Publishes a message to an MQTT broker
-    pub fn publish(&self, msg: Message) -> Result<PublishResponse> {
+    /// Publishes a message to an MQTT broker.
+    ///
+    /// `msg` is a [`Message`] or anything that converts into one, such as a
+    /// [`MessageBuilder`](crate::MessageBuilder) without `finalize()`.
+    pub fn publish<M>(&self, msg: M) -> Result<PublishResponse>
+    where
+        M: Into<Message>,
+    {
         self.cli.publish(msg).wait_for(self.timeout)
     }
 

@@ -1466,4 +1466,26 @@ mod tests {
         assert_eq!(opts.props.len(), 1);
         assert!(opts.props.is_valid());
     }
+
+    #[test]
+    fn test_will_message_from_builder() {
+        let opts = ConnectOptionsBuilder::new_v5()
+            .will_message(
+                crate::MessageBuilder::new()
+                    .topic("status/me")
+                    .payload("offline")
+                    .qos(QoS::AtLeastOnce),
+            )
+            .finalize();
+        let will = opts.will.as_ref().expect("a Will");
+        assert_eq!(will.topic(), "status/me");
+        assert_eq!(will.payload(), b"offline");
+
+        // None still clears it.
+        let opts = ConnectOptionsBuilder::new_v5()
+            .will_message(crate::MessageBuilder::new().topic("x"))
+            .will_message(None)
+            .finalize();
+        assert!(opts.will.is_none());
+    }
 }
