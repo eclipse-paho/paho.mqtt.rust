@@ -48,6 +48,7 @@ use crate::{
     wire::{get_binary, get_utf8, put_binary, put_utf8},
 };
 use bytes::{Buf, BufMut, Bytes};
+use core::time::Duration;
 use strum_macros::{EnumDiscriminants, FromRepr};
 
 #[cfg(feature = "serde")]
@@ -937,6 +938,14 @@ impl Properties {
         }
     }
 
+    /// The seconds held by an interval property, whether it is a `U16`
+    /// (Server Keep Alive) or a `U32` (the expiry and delay intervals).
+    fn get_u_secs(&self, id: PropertyId) -> Option<u64> {
+        self.get_u32(id)
+            .map(u64::from)
+            .or_else(|| self.get_u16(id).map(u64::from))
+    }
+
     /// Returns the value of the first property with the given `id` as a
     /// two-byte integer, or `None` if it is absent or not a `U16` property.
     pub fn get_u16(&self, id: PropertyId) -> Option<u16> {
@@ -1771,6 +1780,80 @@ flag_property_accessors! {
     SharedSubscriptionAvailable, shared_subscription_available,
         push_shared_subscription_available, get_shared_subscription_available,
         r"whether the server supports shared subscriptions \[MQTT-3.2.2.3.13\]";
+}
+
+/// Converts `d` to the whole seconds an interval property carries, rounding a
+/// fractional second up, or [`Error::ProtocolError`] if the result does not
+/// fit `T`.
+///
+/// Rounding up means an interval is never shortened: a message lives, a
+/// session lasts and a Will waits at least as long as asked, and a non-zero
+/// duration under a second becomes one second rather than zero, which for
+/// some of these properties means something else entirely (a session that
+/// ends with the connection, keep-alive switched off).
+fn ceil_seconds<T: TryFrom<u64>>(d: Duration) -> Result<T> {
+    let secs = if d.subsec_nanos() == 0 {
+        Some(d.as_secs())
+    } else {
+        d.as_secs().checked_add(1)
+    };
+    secs.and_then(|s| T::try_from(s).ok())
+        .ok_or(Error::ProtocolError)
+}
+
+/// Writes a [`Duration`] setter and getter for each property that holds a
+/// time interval in seconds.
+///
+/// The setter rounds a fractional second up, and is fallible like
+/// [`Properties::try_push`]: a duration of too many seconds for the
+/// property's integer type is refused with nothing added. The getter returns the property as a
+/// `Duration`. The integer pairs (`push_*`, `get_*`) remain for callers that
+/// hold the seconds already.
+macro_rules! duration_property_accessors {
+    ($(
+        $id:ident, $push_name:ident, $get_name:ident, $int_ty:ty, $int_push:ident,
+            $what:expr;
+    )+) => {
+        impl Properties {
+            $(
+                #[doc = concat!("Adds ", $what, ", from a [`Duration`].")]
+                ///
+                #[doc = concat!(
+                    "The property carries whole seconds, so a fractional second is rounded ",
+                    "up: 1.5 s is sent as 2, and 1 ns as 1, never 0. A duration that comes ",
+                    "to more than `", stringify!($int_ty), "::MAX` seconds is refused. ",
+                    "Otherwise this is [`try_push`]",
+                    "(Self::try_push) with [`Property::", stringify!($id), "`], and fails ",
+                    "as it does. Either way [`Error::ProtocolError`] is returned and ",
+                    "nothing is added. [`", stringify!($int_push), "`](Self::", stringify!($int_push),
+                    ") is the setter for a value already in seconds."
+                )]
+                pub fn $push_name(&mut self, val: Duration) -> Result<()> {
+                    self.try_push(Property::$id(ceil_seconds::<$int_ty>(val)?))
+                }
+
+                #[doc = concat!("Returns ", $what, " as a [`Duration`], or `None` if it is absent.")]
+                pub fn $get_name(&self) -> Option<Duration> {
+                    self.get_u_secs(PropertyId::$id).map(Duration::from_secs)
+                }
+            )+
+        }
+    };
+}
+
+duration_property_accessors! {
+    MessageExpiryInterval, try_push_message_expiry, get_message_expiry,
+        u32, push_message_expiry_interval,
+        r"how long the server may hold this message for a subscriber \[MQTT-3.3.2.3.3\]. Absent, the message does not expire";
+    SessionExpiryInterval, try_push_session_expiry, get_session_expiry,
+        u32, push_session_expiry_interval,
+        r"how long the session outlives the connection \[MQTT-3.1.2.11.2\]. Absent or zero, the session ends with the connection; `u32::MAX` seconds means it never expires";
+    WillDelayInterval, try_push_will_delay, get_will_delay,
+        u32, push_will_delay_interval,
+        r"how long the server waits before publishing the Will \[MQTT-3.1.3.2.2\]. Absent, it is published at once";
+    ServerKeepAlive, try_push_server_keep_alive, get_server_keep_alive_duration,
+        u16, push_server_keep_alive,
+        r"the keep-alive the server imposes \[MQTT-3.2.2.3.14\], in place of the client's. Zero switches keep-alive off";
 }
 
 impl From<Vec<Property>> for Properties {
@@ -4057,5 +4140,96 @@ mod tests {
         assert!(!p.contains_user("text/plain"));
         assert!(!p.contains_user("because"));
         assert_eq!(p.count(PropertyId::UserProperty), 0);
+    }
+
+    #[test]
+    fn test_duration_accessors_round_trip() {
+        let mut p = Properties::new();
+        p.try_push_message_expiry(Duration::from_secs(3600))
+            .unwrap();
+        p.try_push_session_expiry(Duration::from_secs(u64::from(u32::MAX)))
+            .unwrap();
+        p.try_push_will_delay(Duration::ZERO).unwrap();
+        p.try_push_server_keep_alive(Duration::from_secs(30))
+            .unwrap();
+
+        assert_eq!(p.get_message_expiry_interval(), Some(3600));
+        assert_eq!(p.get_message_expiry(), Some(Duration::from_secs(3600)));
+        assert_eq!(p.get_session_expiry_interval(), Some(u32::MAX));
+        assert_eq!(p.get_will_delay(), Some(Duration::ZERO));
+        assert_eq!(p.get_server_keep_alive(), Some(30));
+        assert_eq!(
+            p.get_server_keep_alive_duration(),
+            Some(Duration::from_secs(30))
+        );
+        assert!(p.is_valid());
+
+        // Set through the integer setter, read as a duration.
+        let mut q = Properties::new();
+        q.push_will_delay_interval(5);
+        assert_eq!(q.get_will_delay(), Some(Duration::from_secs(5)));
+        assert_eq!(q.get_message_expiry(), None);
+        assert_eq!(q.get_server_keep_alive_duration(), None);
+    }
+
+    #[test]
+    fn test_duration_accessors_round_fractions_up() {
+        let mut p = Properties::new();
+        p.try_push_message_expiry(Duration::from_millis(1500))
+            .unwrap();
+        p.try_push_session_expiry(Duration::from_nanos(1)).unwrap();
+        p.try_push_will_delay(Duration::from_millis(2001)).unwrap();
+        p.try_push_server_keep_alive(Duration::from_millis(999))
+            .unwrap();
+
+        assert_eq!(p.get_message_expiry_interval(), Some(2));
+        assert_eq!(p.get_session_expiry_interval(), Some(1), "never 0");
+        assert_eq!(p.get_will_delay_interval(), Some(3));
+        assert_eq!(p.get_server_keep_alive(), Some(1));
+
+        // Rounding up to exactly the maximum is in range.
+        let mut q = Properties::new();
+        let just_under = Duration::from_secs(u64::from(u16::MAX) - 1) + Duration::from_millis(1);
+        q.try_push_server_keep_alive(just_under).unwrap();
+        assert_eq!(q.get_server_keep_alive(), Some(u16::MAX));
+    }
+
+    #[test]
+    fn test_duration_accessors_refuse_what_cannot_be_carried() {
+        let mut p = Properties::new();
+
+        // Rounding up past the maximum is out of range.
+        assert_eq!(
+            p.try_push_server_keep_alive(
+                Duration::from_secs(u64::from(u16::MAX)) + Duration::from_nanos(1)
+            ),
+            Err(Error::ProtocolError)
+        );
+        // Too many seconds for the property's integer.
+        assert_eq!(
+            p.try_push_session_expiry(Duration::from_secs(u64::from(u32::MAX) + 1)),
+            Err(Error::ProtocolError)
+        );
+        assert_eq!(
+            p.try_push_server_keep_alive(Duration::from_secs(65_536)),
+            Err(Error::ProtocolError)
+        );
+        assert_eq!(
+            p.try_push_session_expiry(Duration::MAX),
+            Err(Error::ProtocolError)
+        );
+        // Nothing was added, and the collection is still valid.
+        assert!(p.is_empty());
+        assert!(p.is_valid());
+
+        // A repeat fails as try_push does, leaving the first in place.
+        p.try_push_message_expiry(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            p.try_push_message_expiry(Duration::from_secs(20)),
+            Err(Error::ProtocolError)
+        );
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.get_message_expiry(), Some(Duration::from_secs(10)));
+        assert!(p.is_valid());
     }
 }
