@@ -274,8 +274,8 @@ pub use crate::{
     properties::{Properties, PropertiesBuilder, Property, PropertyCode, PropertyId, PropertyType},
     responses::{ConnectResponse, PublishResponse, SubscribeResponse, UnsubscribeResponse},
     subscribe_options::{
-        NO_RETAIN_AS_PUBLISHED, RETAIN_AS_PUBLISHED, RetainHandling, SUBSCRIBE_LOCAL,
-        SUBSCRIBE_NO_LOCAL, SubscribeOptions, SubscribeOptionsBuilder,
+        NO_RETAIN_AS_PUBLISHED, RETAIN_AS_PUBLISHED, RetainHandling, LOCAL,
+        NO_LOCAL, SubscribeOptions, SubscribeOptionsBuilder,
     },
     tls_options::{TlsOptions, TlsOptionsBuilder, TlsVersion},
     token::{

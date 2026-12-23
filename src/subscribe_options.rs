@@ -1,6 +1,6 @@
 // subscribe_options.rs
 //
-// The set of options for responses coming back to an MQTT client.
+// The MQTT v5 options for a subscription.
 // This file is part of the Eclipse Paho MQTT Rust Client library.
 //
 
@@ -30,23 +30,31 @@ use std::{convert::TryFrom, fmt};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+/// Wrapper type for No-Local Subscriptions
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NoLocal(bool);
+
 /// Receive our own publications when subscribed to the same topics.
 /// This is the default and the same behavior as MQTT v3.x
-pub const SUBSCRIBE_LOCAL: bool = false;
+pub const LOCAL: NoLocal = NoLocal(false);
 /// Don't receive our own publications when subscribed to the same topics.
-pub const SUBSCRIBE_NO_LOCAL: bool = true;
+pub const NO_LOCAL: NoLocal = NoLocal(true);
+
+/// Wrapper type for RetainAsPublish Subscriptions
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RetainAsPublished(bool);
 
 /// Retain flag is only set on publications sent by a broker if in
 /// response to a subscribe request.
 /// This is the default and the same behavior as MQTT v3.x
-pub const NO_RETAIN_AS_PUBLISHED: bool = false;
+pub const NO_RETAIN_AS_PUBLISHED: RetainAsPublished = RetainAsPublished(false);
 /// Keep the retain flag as on the original publish message
-pub const RETAIN_AS_PUBLISHED: bool = true;
+pub const RETAIN_AS_PUBLISHED: RetainAsPublished = RetainAsPublished(true);
 
 /// The options for subscription retain handling.
-#[repr(u8)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[repr(u8)]
 pub enum RetainHandling {
     /// Send retained messages at the time of the subscribe
     /// This is the default and the same behavior as MQTT v3.x
@@ -69,10 +77,10 @@ impl fmt::Display for RetainHandling {
     }
 }
 
-impl TryFrom<i32> for RetainHandling {
+impl TryFrom<u8> for RetainHandling {
     type Error = Error;
 
-    fn try_from(val: i32) -> Result<Self> {
+    fn try_from(val: u8) -> Result<Self> {
         use RetainHandling::*;
         match val {
             0 => Ok(SendRetainedOnSubscribe),
@@ -87,17 +95,20 @@ impl TryFrom<i32> for RetainHandling {
 
 /////////////////////////////////////////////////////////////////////////////
 
-/// The MQTT v5 subscribe options.
+/// The MQTT v5 subscribe options, set for each topic filter of a
+/// subscription (§3.8.3.1).
 ///
-/// Defaults for each of these keep the original v3 behavior.
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
-#[derive(Debug, Default, Copy, Clone)]
+/// Defaults for each of these keep the original v3 behavior. They are MQTT
+/// v5 only: on a v3 connection a subscribe with any of them changed from
+/// its default fails with [`Error::WrongMqttVersion`].
 ///
 /// The type is `#[non_exhaustive]`, so that a field can be added without a
 /// breaking change: outside this crate, start from the builder or
 /// [`Default`] and set the public fields, rather than writing a struct
 /// literal.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SubscribeOptions {
     /// Whether the client should receive its own published messages.
@@ -173,29 +184,39 @@ impl SubscribeOptions {
 // retain-as-published, and a third element sets the retain handling.
 // Carried over unchanged from v1.x, so code passing them still compiles.
 
-impl From<bool> for SubscribeOptions {
-    fn from(no_local: bool) -> Self {
-        SubscribeOptions::new(no_local, false, None)
+impl From<NoLocal> for SubscribeOptions {
+    fn from(no_local: NoLocal) -> Self {
+        SubscribeOptions::new(no_local.0, false, None)
     }
 }
 
-impl From<Option<bool>> for SubscribeOptions {
-    fn from(no_local: Option<bool>) -> Self {
-        SubscribeOptions::new(no_local.unwrap_or_default(), false, None)
+impl From<Option<NoLocal>> for SubscribeOptions {
+    fn from(no_local: Option<NoLocal>) -> Self {
+        SubscribeOptions::new(no_local.unwrap_or_default().0, false, None)
     }
 }
 
-impl From<(bool, bool)> for SubscribeOptions {
-    fn from((no_local, retain_as_published): (bool, bool)) -> Self {
-        SubscribeOptions::new(no_local, retain_as_published, None)
+impl From<RetainAsPublished> for SubscribeOptions {
+    fn from(rap: RetainAsPublished) -> Self {
+        SubscribeOptions::new(false, rap.0, None)
     }
 }
 
-impl From<(bool, bool, RetainHandling)> for SubscribeOptions {
-    fn from(
-        (no_local, retain_as_published, retain_handling): (bool, bool, RetainHandling),
-    ) -> Self {
-        SubscribeOptions::new(no_local, retain_as_published, retain_handling)
+impl From<Option<RetainAsPublished>> for SubscribeOptions {
+    fn from(rap: Option<RetainAsPublished>) -> Self {
+        SubscribeOptions::new(false, rap.unwrap_or_default().0, None)
+    }
+}
+
+impl From<RetainHandling> for SubscribeOptions {
+    fn from(retain_handling: RetainHandling) -> Self {
+        SubscribeOptions::new(false, false, retain_handling)
+    }
+}
+
+impl From<Option<RetainHandling>> for SubscribeOptions {
+    fn from(retain_handling: Option<RetainHandling>) -> Self {
+        SubscribeOptions::new(false, false, retain_handling.unwrap_or_default())
     }
 }
 
@@ -204,6 +225,22 @@ impl From<(bool, bool, RetainHandling)> for SubscribeOptions {
 /////////////////////////////////////////////////////////////////////////////
 
 /// Builder for creating subscription options.
+///
+/// A chain of its setters can be passed straight to the calls that take
+/// `Into<SubscribeOptions>`, without [`finalize`](Self::finalize):
+///
+/// ```
+/// # use paho_mqtt as mqtt;
+/// # #[cfg(any(feature = "tokio", feature = "smol"))]
+/// # fn f(cli: &mqtt::AsyncClient) {
+/// cli.subscribe_with_options(
+///     "chat/group",
+///     1,
+///     mqtt::SubscribeOptionsBuilder::new().no_local(true),
+///     None,
+/// );
+/// # }
+/// ```
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SubscribeOptionsBuilder(SubscribeOptions);
 
@@ -213,23 +250,45 @@ impl SubscribeOptionsBuilder {
         SubscribeOptionsBuilder::default()
     }
 
-    /// Set so that the client doesn't receive its own messages that it
-    /// publishes on the topic.
+    /// Set so that the server doesn't send the client the messages it
+    /// publishes itself on a topic matching the filter: the v5 No Local
+    /// option.
+    ///
+    /// The default, `false`, is the v3 behavior, in which a client gets its
+    /// own messages back. It is MQTT v5 only: `true` on a v3 connection
+    /// fails the subscribe with [`Error::WrongMqttVersion`]. It must be
+    /// `false` for a shared subscription (MQTT-3.8.3-4).
     pub fn no_local(&mut self, on: bool) -> &mut Self {
         self.0.no_local = on;
         self
     }
 
-    /// Set to keep the retain flag as on the original published message.
-    /// If not set, the original MQTT behavior is where the retain flag is
-    /// only set on publications sent by a broker if in response to a
-    /// subscribe request.
+    /// Set to keep the retain flag as on the original published message:
+    /// the v5 Retain As Published option.
+    ///
+    /// If not set, the original MQTT behavior, the server sets the retain
+    /// flag only on retained messages it sends because of a new
+    /// subscription, and clears it on messages forwarded as they are
+    /// published. It is MQTT v5 only: `true` on a v3 connection fails the
+    /// subscribe with [`Error::WrongMqttVersion`].
     pub fn retain_as_published(&mut self, retain: bool) -> &mut Self {
         self.0.retain_as_published = retain;
         self
     }
 
-    /// Sets how retained messages are handled.
+    /// Sets whether the server sends the retained messages matching the
+    /// filter when the subscription is made: the v5 Retain Handling option.
+    ///
+    /// - [`SendRetainedOnSubscribe`](RetainHandling::SendRetainedOnSubscribe),
+    ///   the default and the v3 behavior: send them on every subscribe.
+    /// - [`SendRetainedOnNew`](RetainHandling::SendRetainedOnNew): send them
+    ///   only if the subscription did not already exist, so a client that
+    ///   repeats a subscribe on reconnecting gets them only once.
+    /// - [`DontSendRetained`](RetainHandling::DontSendRetained): never send
+    ///   them.
+    ///
+    /// It is MQTT v5 only: anything but the default on a v3 connection
+    /// fails the subscribe with [`Error::WrongMqttVersion`].
     pub fn retain_handling(&mut self, handling: RetainHandling) -> &mut Self {
         self.0.retain_handling = handling;
         self
@@ -238,6 +297,27 @@ impl SubscribeOptionsBuilder {
     /// Finalizes the builder to create the subscribe options.
     pub fn finalize(&self) -> SubscribeOptions {
         self.0
+    }
+}
+
+/// Takes the options a builder holds, the same as
+/// [`SubscribeOptionsBuilder::finalize`].
+impl From<SubscribeOptionsBuilder> for SubscribeOptions {
+    fn from(builder: SubscribeOptionsBuilder) -> Self {
+        builder.0
+    }
+}
+
+/// Copies out the options a builder holds, the same as
+/// [`SubscribeOptionsBuilder::finalize`].
+///
+/// The builder's setters return `&mut SubscribeOptionsBuilder`, so this is
+/// the conversion a chain of them reaches, and lets the chain stand in for
+/// the options that `subscribe_with_options` and the `Topic` subscribe
+/// helpers take.
+impl From<&mut SubscribeOptionsBuilder> for SubscribeOptions {
+    fn from(builder: &mut SubscribeOptionsBuilder) -> Self {
+        builder.0
     }
 }
 
@@ -379,5 +459,29 @@ mod tests {
         assert!(!opts.no_local());
         assert!(!opts.retain_as_published());
         assert_eq!(RetainHandling::default(), opts.retain_handling());
+    }
+
+    #[test]
+    fn test_from_builder() {
+        fn take<T: Into<SubscribeOptions>>(opts: T) -> SubscribeOptions {
+            opts.into()
+        }
+        let expected = SubscribeOptions::new(true, false, RetainHandling::SendRetainedOnNew);
+
+        // A chain of setters, by `&mut`.
+        let opts = take(
+            SubscribeOptionsBuilder::new()
+                .no_local(true)
+                .retain_handling(RetainHandling::SendRetainedOnNew),
+        );
+        assert_eq!(opts, expected);
+
+        // By value.
+        let mut b = SubscribeOptionsBuilder::new();
+        b.no_local(true)
+            .retain_handling(RetainHandling::SendRetainedOnNew);
+        assert_eq!(take(b), expected);
+        assert_eq!(b.finalize(), expected);
+        assert_ne!(take(b), SubscribeOptions::default());
     }
 }

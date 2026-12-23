@@ -60,7 +60,6 @@ fn main() -> mqtt::Result<()> {
     let client_id = format!("mqttrs_chat-{}-{}", chat_user, chat_group);
 
     const QOS: mqtt::QoS = mqtt::QOS_1;
-    const NO_LOCAL: bool = true;
 
     // The LWT is broadcast to the group if our connection is lost.
     // The connect options delay it, to give us a chance to reconnect.
@@ -129,7 +128,7 @@ fn main() -> mqtt::Result<()> {
     // server doesn't send us back the ones we publish.
 
     println!("Joining the group '{}'...", chat_group);
-    topic.subscribe_with_options(NO_LOCAL, None).wait()?;
+    topic.subscribe_with_options(mqtt::NO_LOCAL, None).wait()?;
 
     // Let everyone know that a new user joined the group
 
