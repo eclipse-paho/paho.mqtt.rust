@@ -1087,13 +1087,13 @@ impl AsyncClient {
         Q: TryInto<QoS>,
         Q::Error: Into<Error>,
         T: Into<SubscribeOptions>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         let topic = topic.into();
         check_filters([&topic], self.mqtt_version())?;
         let qos = qos.try_into().map_err(Into::into)?;
         let opts: SubscribeOptions = opts.into();
-        let props = props.into().unwrap_or_default();
+        let props = props.into();
         self.require_v5_for_sub_opts(&opts)?;
         self.require_v5_for_props(&props)?;
         check_packet_props(&props, paho_mqtt_codec::PacketType::Subscribe)?;
@@ -1137,7 +1137,7 @@ impl AsyncClient {
         Q: TryInto<QoS>,
         Q::Error: Into<Error>,
         T: Into<SubscribeOptions>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         self.try_subscribe_with_options(topic, qos, opts, props)
             .unwrap_or_else(SubscribeToken::from_err)
@@ -1263,7 +1263,7 @@ impl AsyncClient {
         T: AsRef<str>,
         Q: TryInto<QoS> + Copy,
         Q::Error: Into<Error>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         let n = topics.len();
         if n != qos.len() {
@@ -1274,7 +1274,7 @@ impl AsyncClient {
         }
         check_filters(topics, self.mqtt_version())?;
 
-        let props = props.into().unwrap_or_default();
+        let props = props.into();
         self.require_v5_for_props(&props)?;
         check_packet_props(&props, paho_mqtt_codec::PacketType::Subscribe)?;
 
@@ -1328,7 +1328,7 @@ impl AsyncClient {
         T: AsRef<str>,
         Q: TryInto<QoS> + Copy,
         Q::Error: Into<Error>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         self.try_subscribe_many_with_options(topics, qos, opts, props)
             .unwrap_or_else(SubscribeManyToken::from_err)
@@ -1390,10 +1390,10 @@ impl AsyncClient {
     pub fn try_unsubscribe_with_options<S, P>(&self, topic: S, props: P) -> Result<UnsubscribeToken>
     where
         S: Into<String>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         let topic = topic.into();
-        let props = props.into().unwrap_or_default();
+        let props = props.into();
         check_filters([&topic], self.mqtt_version())?;
         self.require_v5_for_props(&props)?;
         check_packet_props(&props, paho_mqtt_codec::PacketType::Unsubscribe)?;
@@ -1426,7 +1426,7 @@ impl AsyncClient {
     pub fn unsubscribe_with_options<S, P>(&self, topic: S, props: P) -> UnsubscribeToken
     where
         S: Into<String>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         self.try_unsubscribe_with_options(topic, props)
             .unwrap_or_else(UnsubscribeToken::from_err)
@@ -1490,9 +1490,9 @@ impl AsyncClient {
     ) -> Result<UnsubscribeManyToken>
     where
         T: AsRef<str>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
-        let props = props.into().unwrap_or_default();
+        let props = props.into();
         check_filters(topics, self.mqtt_version())?;
         self.require_v5_for_props(&props)?;
         check_packet_props(&props, paho_mqtt_codec::PacketType::Unsubscribe)?;
@@ -1530,7 +1530,7 @@ impl AsyncClient {
     ) -> UnsubscribeManyToken
     where
         T: AsRef<str>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         self.try_unsubscribe_many_with_options(topics, props)
             .unwrap_or_else(UnsubscribeManyToken::from_err)

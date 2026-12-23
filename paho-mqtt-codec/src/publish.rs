@@ -356,18 +356,20 @@ impl PubAck {
     /// [`encode`](Self::encode) — use [`new`](Self::new) for an
     /// acknowledgement that must work on either version.
     ///
-    /// `properties` accepts a [`Properties`] or `None`. An empty set is a
+    /// `properties` accepts anything that converts into [`Properties`] — a collection, `None` or `Some`, a
+    /// [`PropertiesBuilder`](crate::PropertiesBuilder), or a `Vec`, array or slice of
+    /// [`Property`](crate::Property). An empty set is a
     /// distinct wire form here rather than a different constructor: `None`
     /// gives the three-byte packet ID + reason code encoding, which is what a
     /// broker reporting a non-success outcome usually sends.
     pub fn with_properties<P>(packet_id: u16, reason_code: ReasonCode, properties: P) -> Self
     where
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         Self {
             packet_id,
             reason_code,
-            properties: properties.into().unwrap_or_default(),
+            properties: properties.into(),
         }
     }
 

@@ -76,17 +76,19 @@ impl Disconnect {
     /// silent drop — use [`new`](Self::new) for a DISCONNECT that must work on
     /// either version.
     ///
-    /// `properties` accepts a [`Properties`] or `None`. A reason code with no
+    /// `properties` accepts anything that converts into [`Properties`] — a collection, `None` or `Some`, a
+    /// [`PropertiesBuilder`](crate::PropertiesBuilder), or a `Vec`, array or slice of
+    /// [`Property`](crate::Property). A reason code with no
     /// properties is its own one-byte wire form (§3.14.2.2.1), so `None` is
     /// the usual way to build the DISCONNECT a server sends when it just
     /// wants to say why.
     pub fn with_properties<P>(reason_code: ReasonCode, properties: P) -> Self
     where
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         Self {
             reason_code,
-            properties: properties.into().unwrap_or_default(),
+            properties: properties.into(),
         }
     }
 

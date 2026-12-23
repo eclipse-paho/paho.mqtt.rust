@@ -177,18 +177,20 @@ impl UnsubAck {
     /// codes can be sent — so encoding either for v3 is an error; use
     /// [`new`](Self::new) for that.
     ///
-    /// `properties` accepts a [`Properties`] or `None`. An empty set is the
+    /// `properties` accepts anything that converts into [`Properties`] — a collection, `None` or `Some`, a
+    /// [`PropertiesBuilder`](crate::PropertiesBuilder), or a `Vec`, array or slice of
+    /// [`Property`](crate::Property). An empty set is the
     /// ordinary v5 UNSUBACK — the reason codes are what it exists to carry —
     /// so `None` is the common case here rather than a reason to reach for
     /// another constructor.
     pub fn with_properties<P>(packet_id: u16, reason_codes: Vec<ReasonCode>, properties: P) -> Self
     where
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         Self {
             packet_id,
             reason_codes,
-            properties: properties.into().unwrap_or_default(),
+            properties: properties.into(),
         }
     }
 

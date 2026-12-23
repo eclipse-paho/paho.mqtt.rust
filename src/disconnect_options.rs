@@ -131,9 +131,9 @@ impl DisconnectOptionsBuilder {
     ///   disconnect message.
     pub fn properties<P>(&mut self, props: P) -> &mut Self
     where
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
-        self.0.props = props.into().unwrap_or_default();
+        self.0.props = props.into();
         self
     }
 

@@ -413,13 +413,15 @@ impl MessageBuilder {
     /// # Arguments
     ///
     /// `props` The collection of properties to include with the message:
-    /// a [`Properties`], a [`PropertiesBuilder`](crate::PropertiesBuilder)
-    /// without `finalize()`, or `None` to clear them.
+    /// anything that converts into [`Properties`] — a collection, `None` or
+    /// `Some`, a [`PropertiesBuilder`](crate::PropertiesBuilder) without
+    /// `finalize()`, or a `Vec`, array or slice of [`Property`](crate::Property).
+    /// `None` clears them.
     pub fn properties<P>(mut self, props: P) -> Self
     where
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
-        self.0.props = props.into().unwrap_or_default();
+        self.0.props = props.into();
         self
     }
 

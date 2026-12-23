@@ -155,7 +155,7 @@ impl<'a> Topic<'a> {
     pub fn subscribe_with_options<T, P>(&self, opts: T, props: P) -> SubscribeToken
     where
         T: Into<SubscribeOptions>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         self.cli
             .subscribe_with_options(self.topic.clone(), self.qos, opts, props)
@@ -353,7 +353,7 @@ impl<'a> SyncTopic<'a> {
     pub fn subscribe_with_options<T, P>(&self, opts: T, props: P) -> Result<SubscribeResponse>
     where
         T: Into<SubscribeOptions>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         self.cli
             .subscribe_with_options(&self.topic.topic, self.topic.qos, opts, props)

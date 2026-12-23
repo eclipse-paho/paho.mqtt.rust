@@ -1559,17 +1559,22 @@ impl From<PropertiesBuilder> for Properties {
     }
 }
 
-/// Lets a builder stand in for the optional properties that the
-/// acknowledgement and AUTH constructors take, so that a caller writing
-/// `PubAck::with_properties(id, rc, Properties::builder().reason_string("no"))`
-/// need not finalize it first.
+/// Treats `None` as an empty collection, so that a parameter taking
+/// `Into<Properties>` accepts `None` and `Some(props)` as well as everything
+/// else that converts into a collection: [`Properties`] itself, a
+/// [`PropertiesBuilder`], a `Vec`, an array, or a slice of [`Property`].
 ///
-/// The standard library's `From<T> for Option<T>` covers a finished
-/// [`Properties`]; this covers the builder, which is a different type and so
-/// does not overlap it.
-impl From<PropertiesBuilder> for Option<Properties> {
-    fn from(builder: PropertiesBuilder) -> Self {
-        Some(builder.finalize())
+/// The constructors that take optional properties — `PubAck::with_properties`,
+/// `Disconnect::with_properties`, `Auth::new` and the like — take
+/// `Into<Properties>` for this reason. An `Into<Option<Properties>>` bound
+/// could not do the same: `Into` does not chain, and the orphan rule forbids
+/// this crate from implementing `From<Vec<Property>>` (or any other foreign
+/// source) for `Option<Properties>`, whereas it may implement anything for
+/// `Properties`. A bare `None` still infers, since this is the only
+/// conversion into `Properties` from an `Option`.
+impl From<Option<Properties>> for Properties {
+    fn from(props: Option<Properties>) -> Self {
+        props.unwrap_or_default()
     }
 }
 
@@ -1893,9 +1898,10 @@ impl From<&[Property]> for Properties {
 
 /// Builds a collection from an array, taking the properties as they are.
 ///
-/// This is the one for an array written in place — `[Property::new_u32(..),
-/// Property::new_string(..)].into()` — which the slice impl would reach only
-/// through a reference, and only by cloning.
+/// This is the one for an array written in place —
+/// `[Property::MessageExpiryInterval(60), Property::ContentType(..)].into()`
+/// — which the slice impl would reach only through a reference, and only by
+/// cloning.
 impl<const N: usize> From<[Property; N]> for Properties {
     fn from(props: [Property; N]) -> Self {
         let mut out = Self {
@@ -1911,8 +1917,8 @@ impl<const N: usize> From<[Property; N]> for Properties {
 ///
 /// The same as the slice impl, which an array reference cannot reach through
 /// `into`: trait resolution does not see through the unsizing coercion from
-/// `&[Property; N]` to `&[Property]`. With this, `(&arr).into()` and
-/// `arr[..].into()` both work.
+/// `&[Property; N]` to `&[Property]`. With this, `(&arr).into()` works as
+/// well as `(&arr[..]).into()`.
 impl<const N: usize> From<&[Property; N]> for Properties {
     fn from(props: &[Property; N]) -> Self {
         Self::from(&props[..])
@@ -3478,25 +3484,46 @@ mod tests {
         );
     }
 
-    /// A builder converts into the collection it built, and into the
-    /// `Option<Properties>` that the acknowledgement constructors take.
+    /// A builder converts into the collection it built.
     #[test]
     fn test_builder_into_properties() {
         let props: Properties = Properties::builder().reason_string("nope").into();
         assert_eq!(props.get_reason_string().as_deref(), Some("nope"));
-
-        let opt: Option<Properties> = Properties::builder().reason_string("nope").into();
-        assert_eq!(opt, Some(props));
-
-        // `None` and a finished collection still convert as they did.
-        let none: Option<Properties> = None;
-        assert_eq!(none, None);
-        let from_finished: Option<Properties> = Properties::new().into();
-        assert_eq!(from_finished, Some(Properties::new()));
     }
 
-    /// The constructors that take `Into<Option<Properties>>` now accept a
-    /// builder directly, without `finalize`.
+    /// Everything a parameter taking `Into<Properties>` should accept does:
+    /// a collection, `None` and `Some`, a builder, and the collections of
+    /// `Property`, owned and borrowed.
+    #[test]
+    fn test_into_properties_sources() {
+        fn take<P: Into<Properties>>(p: P) -> Properties {
+            p.into()
+        }
+        let arr = [
+            Property::MessageExpiryInterval(60),
+            Property::ContentType("a".into()),
+        ];
+        let want = Properties::from(arr.clone());
+
+        assert_eq!(take(want.clone()), want);
+        assert_eq!(take(Some(want.clone())), want);
+        assert_eq!(take(None), Properties::new());
+        assert_eq!(
+            take(
+                Properties::builder()
+                    .message_expiry_interval(60)
+                    .content_type("a")
+            ),
+            want
+        );
+        assert_eq!(take(arr.clone()), want);
+        assert_eq!(take(&arr), want);
+        assert_eq!(take(&arr[..]), want);
+        assert_eq!(take(arr.to_vec()), want);
+    }
+
+    /// The constructors that take `Into<Properties>` accept a builder
+    /// directly, without `finalize`.
     #[test]
     fn test_builder_passes_to_a_constructor_unfinalized() {
         use crate::{PubAck, ReasonCode};

@@ -82,11 +82,11 @@ impl Auth {
     /// [`encode`](Self::encode) will refuse.
     pub fn new<P>(reason_code: ReasonCode, properties: P) -> Self
     where
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         Self {
             reason_code,
-            properties: properties.into().unwrap_or_default(),
+            properties: properties.into(),
         }
     }
 

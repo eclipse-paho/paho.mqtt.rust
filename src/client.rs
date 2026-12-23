@@ -220,7 +220,7 @@ impl Client {
         Q: TryInto<QoS>,
         Q::Error: Into<Error>,
         T: Into<SubscribeOptions>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         self.cli
             .subscribe_with_options(topic, qos, opts, props)
@@ -282,7 +282,7 @@ impl Client {
         T: AsRef<str>,
         Q: TryInto<QoS> + Copy,
         Q::Error: Into<Error>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         self.cli
             .subscribe_many_with_options(topics, qos, opts, props)
@@ -312,7 +312,7 @@ impl Client {
     pub fn unsubscribe_with_options<S, P>(&self, topic: S, props: P) -> Result<()>
     where
         S: Into<String>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         self.cli
             .unsubscribe_with_options(topic, props)
@@ -346,7 +346,7 @@ impl Client {
     pub fn unsubscribe_many_with_options<T, P>(&self, topics: &[T], props: P) -> Result<()>
     where
         T: AsRef<str>,
-        P: Into<Option<Properties>>,
+        P: Into<Properties>,
     {
         self.cli
             .unsubscribe_many_with_options(topics, props)
