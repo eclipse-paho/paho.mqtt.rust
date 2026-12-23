@@ -69,15 +69,12 @@ fn main() -> mqtt::Result<()> {
         process::exit(1);
     });
 
-    match rsp.properties.get(mqtt::PropertyId::TopicAliasMaximum) {
-        None | Some(mqtt::Property::TopicAliasMaximum(0)) => {
+    match rsp.topic_alias_maximum() {
+        0 => {
             eprintln!("The server doesn't support Topic Aliases.");
             process::exit(2);
         }
-        Some(mqtt::Property::TopicAliasMaximum(n)) => {
-            println!("The server supports up to {} aliases.", n)
-        }
-        _ => {}
+        n => println!("The server supports up to {} aliases.", n),
     }
 
     // Create a topic and publish to it

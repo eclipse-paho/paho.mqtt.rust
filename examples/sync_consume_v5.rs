@@ -87,7 +87,7 @@ fn try_reconnect(cli: &mqtt::Client) -> bool {
 
 // Create a set of properties with a single Subscription ID
 fn sub_id(id: u32) -> mqtt::Properties {
-    mqtt::properties![mqtt::Property::SubscriptionIdentifier(id)]
+    mqtt::properties![SubscriptionIdentifier(id)]
 }
 
 // --------------------------------------------------------------------------
@@ -126,9 +126,7 @@ fn main() -> mqtt::Result<()> {
     // (3600sec) if the service disconnects or restarts.
     let conn_opts = mqtt::ConnectOptionsBuilder::new_v5()
         .clean_start(false)
-        .properties(mqtt::properties![mqtt::Property::SessionExpiryInterval(
-            3600
-        )])
+        .session_expiry(Duration::from_secs(3600))
         .will_message(lwt)
         .finalize();
 
@@ -173,13 +171,10 @@ fn main() -> mqtt::Result<()> {
             // In a real app you'd want to do a lot more error checking and
             // recovery, but this should give an idea about the basics.
 
-            let sub_id = match msg
+            let sub_id = msg
                 .properties()
-                .get(mqtt::PropertyId::SubscriptionIdentifier)
-            {
-                Some(mqtt::Property::SubscriptionIdentifier(n)) => *n as usize,
-                _ => panic!("No Subscription ID"),
-            };
+                .get_subscription_identifier()
+                .expect("No Subscription ID") as usize;
 
             if !handler[sub_id - 1](msg) {
                 break;

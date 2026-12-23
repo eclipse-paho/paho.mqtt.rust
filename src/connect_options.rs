@@ -26,7 +26,7 @@
 //! MQTT broker/server.
 
 use crate::{
-    Error, Message, Properties, Result, TlsOptions,
+    Error, Message, Properties, PropertyId, Result, TlsOptions,
     auth::{AuthChallenge, AuthHandler},
 };
 use paho_mqtt_codec::types::*;
@@ -875,6 +875,29 @@ impl ConnectOptionsBuilder {
         self
     }
 
+    /// Sets how long the server keeps the session after the connection
+    /// closes: the v5 Session Expiry Interval, in the connect properties.
+    ///
+    /// The property carries whole seconds, so a fractional second is rounded
+    /// up. A duration of more than `u32::MAX` seconds (about 136 years), up
+    /// to and including [`Duration::MAX`], is sent as `u32::MAX`, which the
+    /// specification defines as a session that never expires.
+    /// `Duration::ZERO`, like leaving the property out, ends the session
+    /// with the connection.
+    ///
+    /// This replaces any Session Expiry Interval already in the connect
+    /// properties. [`properties`](Self::properties) replaces the whole
+    /// collection, so call this after it. Like every connect property, it is
+    /// MQTT v5 only: on a v3 connection the connect fails with
+    /// [`Error::WrongMqttVersion`]. A v3 session is kept or not by
+    /// [`clean_session`](Self::clean_session) alone.
+    pub fn session_expiry(&mut self, expiry: Duration) -> &mut Self {
+        self.0.props.remove(PropertyId::SessionExpiryInterval);
+        // It fails only on a repeat, and the one there was just removed.
+        let _ = self.0.props.try_push_session_expiry(expiry);
+        self
+    }
+
     /// Sets the additional HTTP headers that will be sent in the
     /// WebSocket opening handshake.
     ///
@@ -1302,5 +1325,50 @@ mod tests {
         opts.max_retry_interval = Duration::from_secs(2);
         assert!(!opts.auto_reconnect);
         assert!(opts.check().is_ok());
+    }
+
+    #[test]
+    fn test_session_expiry() {
+        let secs = |opts: &ConnectOptions| opts.props.get_session_expiry_interval();
+
+        let opts = ConnectOptionsBuilder::new_v5()
+            .session_expiry(Duration::from_secs(3600))
+            .finalize();
+        assert_eq!(secs(&opts), Some(3600));
+
+        // A fractional second rounds up; never down to zero.
+        let opts = ConnectOptionsBuilder::new_v5()
+            .session_expiry(Duration::from_millis(1500))
+            .finalize();
+        assert_eq!(secs(&opts), Some(2));
+        let opts = ConnectOptionsBuilder::new_v5()
+            .session_expiry(Duration::from_nanos(1))
+            .finalize();
+        assert_eq!(secs(&opts), Some(1));
+
+        // Past the property's range, it saturates at "never expires".
+        let opts = ConnectOptionsBuilder::new_v5()
+            .session_expiry(Duration::MAX)
+            .finalize();
+        assert_eq!(secs(&opts), Some(u32::MAX));
+
+        // The last call wins, leaving one valid property; other connect
+        // properties set before it are kept.
+        let opts = ConnectOptionsBuilder::new_v5()
+            .properties(Properties::builder().receive_maximum(10))
+            .session_expiry(Duration::from_secs(60))
+            .session_expiry(Duration::ZERO)
+            .finalize();
+        assert_eq!(secs(&opts), Some(0));
+        assert_eq!(opts.props.get_receive_maximum(), Some(10));
+        assert_eq!(opts.props.len(), 2);
+        assert!(opts.props.is_valid());
+        assert!(opts.check().is_ok());
+
+        // Like any connect property, it needs v5.
+        let opts = ConnectOptionsBuilder::new_v3()
+            .session_expiry(Duration::from_secs(60))
+            .finalize();
+        assert!(matches!(opts.check(), Err(Error::WrongMqttVersion)));
     }
 }

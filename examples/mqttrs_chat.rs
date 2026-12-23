@@ -62,9 +62,9 @@ fn main() -> mqtt::Result<()> {
     const NO_LOCAL: bool = true;
 
     // The LWT is broadcast to the group if our connection is lost
-    // But wait 30sec for reconnect before broadcasting it.
+    // But wait 10sec for reconnect before broadcasting it.
 
-    let lwt_props = mqtt::properties![mqtt::Property::WillDelayInterval(10)];
+    let lwt_props = mqtt::properties![WillDelayInterval(10)];
 
     let lwt = mqtt::MessageBuilder::new()
         .topic(&chat_topic)
@@ -85,11 +85,6 @@ fn main() -> mqtt::Result<()> {
         process::exit(1);
     });
 
-    // Session will exist for a day (86,400 sec) between connections.
-    let props = mqtt::properties![mqtt::Property::SessionExpiryInterval(86400)];
-
-    // Connect with a persistent sesstion
-
     // Connect with MQTT v5 and a persistent server session (no clean start).
     // For a persistent v5 session, we must set the Session Expiry Interval
     // on the server. Here we set that requests will persist for a day
@@ -97,7 +92,7 @@ fn main() -> mqtt::Result<()> {
     let conn_opts = mqtt::ConnectOptionsBuilder::new_v5()
         .keep_alive_interval(Duration::from_secs(20))
         .clean_start(false)
-        .properties(props)
+        .session_expiry(Duration::from_secs(86400))
         .will_message(lwt)
         .finalize();
 

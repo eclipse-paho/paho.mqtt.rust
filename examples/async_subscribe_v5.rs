@@ -107,9 +107,7 @@ fn main() {
         // (3600sec) if the service disconnects or restarts.
         let conn_opts = mqtt::ConnectOptionsBuilder::with_mqtt_version(MQTT_VERSION_5)
             .clean_start(false)
-            .properties(mqtt::properties![mqtt::Property::SessionExpiryInterval(
-                3600
-            )])
+            .session_expiry(Duration::from_secs(3600))
             .will_message(lwt)
             .finalize();
 

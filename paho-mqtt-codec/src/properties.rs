@@ -1547,6 +1547,20 @@ impl PropertiesBuilder {
         self
     }
 
+    /// Sets how long the session outlives the connection \[MQTT-3.1.2.11.2\],
+    /// from a [`Duration`].
+    ///
+    /// The property carries whole seconds, so a fractional second is rounded
+    /// up, and a duration of more than `u32::MAX` seconds (about 136 years),
+    /// up to and including [`Duration::MAX`], is sent as `u32::MAX`, which
+    /// the specification defines as a session that never expires — as by
+    /// [`Properties::try_push_session_expiry`].
+    /// [`session_expiry_interval`](Self::session_expiry_interval) is the
+    /// setter for a value already in seconds.
+    pub fn session_expiry(self, val: Duration) -> Self {
+        self.session_expiry_interval(session_expiry_seconds(val))
+    }
+
     /// Finalizes the builder into the collection.
     pub fn finalize(self) -> Properties {
         self.0
@@ -1850,15 +1864,54 @@ duration_property_accessors! {
     MessageExpiryInterval, try_push_message_expiry, get_message_expiry,
         u32, push_message_expiry_interval,
         r"how long the server may hold this message for a subscriber \[MQTT-3.3.2.3.3\]. Absent, the message does not expire";
-    SessionExpiryInterval, try_push_session_expiry, get_session_expiry,
-        u32, push_session_expiry_interval,
-        r"how long the session outlives the connection \[MQTT-3.1.2.11.2\]. Absent or zero, the session ends with the connection; `u32::MAX` seconds means it never expires";
     WillDelayInterval, try_push_will_delay, get_will_delay,
         u32, push_will_delay_interval,
         r"how long the server waits before publishing the Will \[MQTT-3.1.3.2.2\]. Absent, it is published at once";
     ServerKeepAlive, try_push_server_keep_alive, get_server_keep_alive_duration,
         u16, push_server_keep_alive,
         r"the keep-alive the server imposes \[MQTT-3.2.2.3.14\], in place of the client's. Zero switches keep-alive off";
+}
+
+/// Converts `d` to the seconds of a Session Expiry Interval, rounding a
+/// fractional second up and saturating at `u32::MAX`.
+///
+/// Session Expiry is the one interval whose maximum has a meaning of its
+/// own — `u32::MAX` is a session that never expires \[MQTT-3.1.2.11.2\] —
+/// so a longer duration means the same thing and is sent as that rather than
+/// refused.
+fn session_expiry_seconds(d: Duration) -> u32 {
+    ceil_seconds::<u32>(d).unwrap_or(u32::MAX)
+}
+
+// Session Expiry is written out rather than generated with the three above
+// because it saturates instead of refusing a duration out of range.
+impl Properties {
+    /// Adds how long the session outlives the connection
+    /// \[MQTT-3.1.2.11.2\], from a [`Duration`]. Absent or zero, the session
+    /// ends with the connection.
+    ///
+    /// The property carries whole seconds, so a fractional second is rounded
+    /// up: 1.5 s is sent as 2, and 1 ns as 1, never 0. A duration of more than
+    /// `u32::MAX` seconds (about 136 years), up to and including
+    /// [`Duration::MAX`], is sent as `u32::MAX`, which the specification
+    /// defines as a session that never expires. Otherwise this is
+    /// [`try_push`](Self::try_push) with [`Property::SessionExpiryInterval`],
+    /// and fails as it does, with [`Error::ProtocolError`] and nothing added,
+    /// when the property is already present.
+    /// [`push_session_expiry_interval`](Self::push_session_expiry_interval) is
+    /// the setter for a value already in seconds.
+    pub fn try_push_session_expiry(&mut self, val: Duration) -> Result<()> {
+        self.try_push(Property::SessionExpiryInterval(session_expiry_seconds(val)))
+    }
+
+    /// Returns how long the session outlives the connection
+    /// \[MQTT-3.1.2.11.2\] as a [`Duration`], or `None` if it is absent.
+    ///
+    /// A session that never expires reads as `u32::MAX` seconds.
+    pub fn get_session_expiry(&self) -> Option<Duration> {
+        self.get_session_expiry_interval()
+            .map(|s| Duration::from_secs(u64::from(s)))
+    }
 }
 
 impl From<Vec<Property>> for Properties {
@@ -3484,6 +3537,37 @@ mod tests {
         );
     }
 
+    /// The builder's `Duration` setter rounds up and saturates rather than
+    /// failing.
+    #[test]
+    fn test_builder_session_expiry() {
+        let get = |b: PropertiesBuilder| b.finalize().get_session_expiry_interval();
+
+        assert_eq!(
+            get(Properties::builder().session_expiry(Duration::from_secs(3600))),
+            Some(3600)
+        );
+        assert_eq!(
+            get(Properties::builder().session_expiry(Duration::from_millis(1))),
+            Some(1)
+        );
+        assert_eq!(
+            get(Properties::builder().session_expiry(Duration::MAX)),
+            Some(u32::MAX)
+        );
+        assert_eq!(
+            get(Properties::builder().session_expiry(Duration::from_secs(u64::from(u32::MAX) + 1))),
+            Some(u32::MAX)
+        );
+
+        // A second call repeats the property, as with the integer setter.
+        let props = Properties::builder()
+            .session_expiry(Duration::from_secs(1))
+            .session_expiry(Duration::from_secs(2))
+            .finalize();
+        assert!(!props.is_valid());
+    }
+
     /// A builder converts into the collection it built.
     #[test]
     fn test_builder_into_properties() {
@@ -4234,15 +4318,15 @@ mod tests {
         );
         // Too many seconds for the property's integer.
         assert_eq!(
-            p.try_push_session_expiry(Duration::from_secs(u64::from(u32::MAX) + 1)),
-            Err(Error::ProtocolError)
-        );
-        assert_eq!(
             p.try_push_server_keep_alive(Duration::from_secs(65_536)),
             Err(Error::ProtocolError)
         );
         assert_eq!(
-            p.try_push_session_expiry(Duration::MAX),
+            p.try_push_message_expiry(Duration::from_secs(u64::from(u32::MAX) + 1)),
+            Err(Error::ProtocolError)
+        );
+        assert_eq!(
+            p.try_push_will_delay(Duration::MAX),
             Err(Error::ProtocolError)
         );
         // Nothing was added, and the collection is still valid.
@@ -4258,5 +4342,28 @@ mod tests {
         assert_eq!(p.len(), 1);
         assert_eq!(p.get_message_expiry(), Some(Duration::from_secs(10)));
         assert!(p.is_valid());
+    }
+
+    #[test]
+    fn test_session_expiry_duration_saturates_at_never() {
+        for d in [
+            Duration::from_secs(u64::from(u32::MAX) + 1),
+            Duration::from_secs(u64::from(u32::MAX)) + Duration::from_nanos(1),
+            Duration::MAX,
+        ] {
+            let mut p = Properties::new();
+            p.try_push_session_expiry(d).unwrap();
+            assert_eq!(p.get_session_expiry_interval(), Some(u32::MAX));
+            assert!(p.is_valid());
+        }
+
+        // A repeat still fails as try_push does.
+        let mut p = Properties::new();
+        p.try_push_session_expiry(Duration::from_secs(60)).unwrap();
+        assert_eq!(
+            p.try_push_session_expiry(Duration::MAX),
+            Err(Error::ProtocolError)
+        );
+        assert_eq!(p.get_session_expiry(), Some(Duration::from_secs(60)));
     }
 }

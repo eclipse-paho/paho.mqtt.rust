@@ -88,16 +88,13 @@ async fn main() -> mqtt::Result<()> {
     // response. The Client ID will help form a unique "reply to" topic
     // for us.
 
-    let client_id = match rsp
-        .properties
-        .get(mqtt::PropertyId::AssignedClientIdentifier)
-    {
-        Some(mqtt::Property::AssignedClientIdentifier(s)) => s.clone(),
-        _ => {
+    let client_id = rsp
+        .assigned_client_id()
+        .map(String::from)
+        .unwrap_or_else(|| {
             eprintln!("Unable to retrieve Client ID");
             process::exit(1);
-        }
-    };
+        });
 
     // We form a unique reply topic based on the Client ID,
     // and then subscribe to that topic.
@@ -108,8 +105,8 @@ async fn main() -> mqtt::Result<()> {
     let corr_id = b"1";
 
     let props = mqtt::properties![
-        mqtt::Property::ResponseTopic(reply_topic.clone()),
-        mqtt::Property::CorrelationData(corr_id.to_vec().into()),
+        ResponseTopic(reply_topic.clone()),
+        CorrelationData(corr_id.to_vec().into()),
     ];
 
     // The request topic will be of the form:
@@ -150,10 +147,7 @@ async fn main() -> mqtt::Result<()> {
     loop {
         match strm.recv().await {
             Ok(mqtt::Event::Message(msg)) => {
-                let reply_corr_id = match msg.properties().get(mqtt::PropertyId::CorrelationData) {
-                    Some(mqtt::Property::CorrelationData(b)) => b.clone(),
-                    _ => bytes::Bytes::new(),
-                };
+                let reply_corr_id = msg.properties().get_correlation_data().unwrap_or_default();
 
                 if reply_corr_id.as_ref() == corr_id.as_ref() {
                     let ms = 1000.0 * start_time.elapsed().as_secs_f64();
