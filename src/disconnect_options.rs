@@ -24,30 +24,30 @@
 //! This contains the structures to define the options for disconnecting from
 //! the MQTT broker/server.
 
-use crate::{Properties, ReasonCode};
+use crate::{Properties, PropertyId, ReasonCode};
 use std::time::Duration;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 /// The collection of options for disconnecting from the client.
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
-#[derive(Debug, Default, Clone)]
 ///
 /// The type is `#[non_exhaustive]`, so that a field can be added without a
 /// breaking change: outside this crate, start from the builder or
 /// [`Default`] and set the public fields, rather than writing a struct
 /// literal.
+#[derive(Debug, Default, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct DisconnectOptions {
     /// A delay to disconnect to allow any in-flight messages to complete.
     /// This has a resolution of milliseconds.
     pub timeout: Duration,
-    /// MQTT v5 disconnect properties
-    pub props: Properties,
     /// MQTT v5 reason code for disconnect
     pub reason_code: ReasonCode,
+    /// MQTT v5 disconnect properties
+    pub props: Properties,
 }
 
 impl DisconnectOptions {
@@ -137,9 +137,119 @@ impl DisconnectOptionsBuilder {
         self
     }
 
+    /// Sets a human-readable reason for the disconnect as v5 Reason String.
+    ///
+    /// This is used for logging and diagnostics. The server is not expected
+    /// to parse it.
+    ///
+    /// This replaces a Reason String already set, should be called after
+    /// [`properties`](Self::properties), which replaces the whole
+    /// collection, and is MQTT v5 only: on a v3 connection the disconnect
+    /// fails with [`Error::WrongMqttVersion`](crate::Error::WrongMqttVersion).
+    pub fn reason_string<S: Into<String>>(&mut self, reason: S) -> &mut Self {
+        self.0.props.remove(PropertyId::ReasonString);
+        self.0.props.push_reason_string(reason);
+        self
+    }
+
+    /// Changes how long the server keeps the session after this disconnect:
+    /// the v5 Session Expiry Interval, overriding the one sent in the
+    /// CONNECT.
+    ///
+    /// The property carries whole seconds, so a fractional second is rounded
+    /// up, and a duration of more than `u32::MAX` seconds, up to and
+    /// including [`Duration::MAX`], is sent as `u32::MAX`, a session that
+    /// never expires. `Duration::ZERO` ends the session now.
+    ///
+    /// A non-zero value is only allowed when the CONNECT asked for a
+    /// non-zero one: a session that was to end with the connection cannot
+    /// be extended here (§3.14.2.2.2). The disconnect is refused with
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) otherwise,
+    /// rather than sent for the server to reject. Like
+    /// [`reason_string`](Self::reason_string), this replaces a value already
+    /// set, should be called after [`properties`](Self::properties), and is
+    /// MQTT v5 only.
+    pub fn session_expiry(&mut self, expiry: Duration) -> &mut Self {
+        self.0.props.remove(PropertyId::SessionExpiryInterval);
+        // It fails only on a repeat, and the one there was just removed.
+        let _ = self.0.props.try_push_session_expiry(expiry);
+        self
+    }
+
+    /// Changes how long the server keeps the session after this disconnect,
+    /// in seconds: the v5 Session Expiry Interval.
+    ///
+    /// The same as [`session_expiry`](Self::session_expiry), including what
+    /// it may not do; zero ends the session now and `u32::MAX` never expires.
+    pub fn session_expiry_interval(&mut self, secs: u32) -> &mut Self {
+        self.0.props.remove(PropertyId::SessionExpiryInterval);
+        self.0.props.push_session_expiry_interval(secs);
+        self
+    }
+
+    /// Changes the session expiry to a number of minutes.
+    ///
+    /// The same as [`session_expiry_interval`](Self::session_expiry_interval)
+    /// with `minutes * 60` seconds, saturating at `u32::MAX`, a session that
+    /// never expires.
+    pub fn session_expiry_minutes(&mut self, minutes: u32) -> &mut Self {
+        self.session_expiry_interval(minutes.saturating_mul(60))
+    }
+
+    /// Changes the session expiry to a number of hours.
+    ///
+    /// The same as [`session_expiry_interval`](Self::session_expiry_interval)
+    /// with `hours * 3600` seconds, saturating at `u32::MAX`, a session that
+    /// never expires.
+    pub fn session_expiry_hours(&mut self, hours: u32) -> &mut Self {
+        self.session_expiry_interval(hours.saturating_mul(3600))
+    }
+
+    /// Changes the session expiry to a number of days.
+    ///
+    /// The same as [`session_expiry_interval`](Self::session_expiry_interval)
+    /// with `days * 86_400` seconds, saturating at `u32::MAX`, a session that
+    /// never expires.
+    pub fn session_expiry_days(&mut self, days: u32) -> &mut Self {
+        self.session_expiry_interval(days.saturating_mul(86_400))
+    }
+
     /// Finalize the builder to create the disconnect options.
     pub fn finalize(&self) -> DisconnectOptions {
         self.0.clone()
+    }
+}
+
+/// Takes the options a builder holds, the same as
+/// [`DisconnectOptionsBuilder::finalize`] but without the copy.
+impl From<DisconnectOptionsBuilder> for DisconnectOptions {
+    fn from(builder: DisconnectOptionsBuilder) -> Self {
+        builder.0
+    }
+}
+
+/// Copies out the options a builder holds, the same as
+/// [`DisconnectOptionsBuilder::finalize`].
+///
+/// The builder's setters return `&mut DisconnectOptionsBuilder`, so this is
+/// the conversion a chain of them reaches.
+impl From<&mut DisconnectOptionsBuilder> for DisconnectOptions {
+    fn from(builder: &mut DisconnectOptionsBuilder) -> Self {
+        builder.finalize()
+    }
+}
+
+/// Lets a chain of the builder's setters stand in for the optional options
+/// that [`AsyncClient::disconnect`](crate::AsyncClient::disconnect) and
+/// [`Client::disconnect`](crate::Client::disconnect) take, without
+/// `finalize()`:
+/// `cli.disconnect(DisconnectOptionsBuilder::new().reason_string("bye"))`.
+///
+/// `Into` does not chain, so the impl above does not reach
+/// `Option<DisconnectOptions>` on its own.
+impl From<&mut DisconnectOptionsBuilder> for Option<DisconnectOptions> {
+    fn from(builder: &mut DisconnectOptionsBuilder) -> Self {
+        Some(builder.finalize())
     }
 }
 
@@ -227,5 +337,105 @@ mod tests {
             ReasonCode::NormalDisconnection,
             DisconnectOptions::new().reason_code()
         );
+    }
+
+    #[test]
+    fn test_reason_string() {
+        let opts = DisconnectOptionsBuilder::new()
+            .reason_string("going away")
+            .reason_string("shutting down")
+            .finalize();
+        assert_eq!(
+            opts.props.get_reason_string().as_deref(),
+            Some("shutting down")
+        );
+        assert_eq!(opts.props.len(), 1);
+        assert!(opts.props.is_valid());
+    }
+
+    #[test]
+    fn test_session_expiry() {
+        let secs =
+            |b: &mut DisconnectOptionsBuilder| b.finalize().props.get_session_expiry_interval();
+
+        assert_eq!(
+            secs(DisconnectOptionsBuilder::new().session_expiry(Duration::from_millis(1500))),
+            Some(2)
+        );
+        assert_eq!(
+            secs(DisconnectOptionsBuilder::new().session_expiry(Duration::ZERO)),
+            Some(0)
+        );
+        assert_eq!(
+            secs(DisconnectOptionsBuilder::new().session_expiry(Duration::MAX)),
+            Some(u32::MAX)
+        );
+        assert_eq!(
+            secs(DisconnectOptionsBuilder::new().session_expiry_interval(90)),
+            Some(90)
+        );
+        assert_eq!(
+            secs(DisconnectOptionsBuilder::new().session_expiry_minutes(5)),
+            Some(300)
+        );
+        assert_eq!(
+            secs(DisconnectOptionsBuilder::new().session_expiry_hours(1)),
+            Some(3600)
+        );
+        assert_eq!(
+            secs(DisconnectOptionsBuilder::new().session_expiry_days(1)),
+            Some(86_400)
+        );
+        assert_eq!(
+            secs(DisconnectOptionsBuilder::new().session_expiry_days(50_000)),
+            Some(u32::MAX)
+        );
+
+        // They replace one another, and keep the other properties.
+        let opts = DisconnectOptionsBuilder::new()
+            .reason_string("bye")
+            .session_expiry_days(1)
+            .session_expiry(Duration::from_secs(30))
+            .session_expiry_minutes(2)
+            .finalize();
+        assert_eq!(opts.props.get_session_expiry_interval(), Some(120));
+        assert_eq!(opts.props.get_reason_string().as_deref(), Some("bye"));
+        assert_eq!(opts.props.len(), 2);
+        assert!(opts.props.is_valid());
+    }
+
+    #[test]
+    fn test_from_builder() {
+        let mut bld = DisconnectOptionsBuilder::new();
+        bld.timeout(Duration::from_secs(3))
+            .reason_code(ReasonCode::DisconnectWithWillMessage)
+            .reason_string("bye");
+        let opts: DisconnectOptions = bld.into();
+        assert_eq!(opts.timeout, Duration::from_secs(3));
+        assert_eq!(opts.reason_code, ReasonCode::DisconnectWithWillMessage);
+        assert_eq!(opts.props.get_reason_string().as_deref(), Some("bye"));
+    }
+
+    #[test]
+    fn test_from_builder_chain() {
+        fn take<T: Into<Option<DisconnectOptions>>>(opts: T) -> Option<DisconnectOptions> {
+            opts.into()
+        }
+
+        let opts: DisconnectOptions = DisconnectOptionsBuilder::new().reason_string("bye").into();
+        assert_eq!(opts.props.get_reason_string().as_deref(), Some("bye"));
+
+        let opts = take(
+            DisconnectOptionsBuilder::new()
+                .reason_code(ReasonCode::DisconnectWithWillMessage)
+                .session_expiry_minutes(1),
+        )
+        .expect("Some");
+        assert_eq!(opts.reason_code, ReasonCode::DisconnectWithWillMessage);
+        assert_eq!(opts.props.get_session_expiry_interval(), Some(60));
+
+        // The forms that worked before still do.
+        assert!(take(None).is_none());
+        assert!(take(DisconnectOptions::new()).is_some());
     }
 }

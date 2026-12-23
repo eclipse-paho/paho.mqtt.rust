@@ -1025,6 +1025,38 @@ impl ConnectOptionsBuilder {
     }
 }
 
+/// Takes the options a builder holds, the same as
+/// [`ConnectOptionsBuilder::finalize`] but without the copy.
+impl From<ConnectOptionsBuilder> for ConnectOptions {
+    fn from(builder: ConnectOptionsBuilder) -> Self {
+        builder.0
+    }
+}
+
+/// Copies out the options a builder holds, the same as
+/// [`ConnectOptionsBuilder::finalize`].
+///
+/// The builder's setters return `&mut ConnectOptionsBuilder`, so this is the
+/// conversion a chain of them reaches.
+impl From<&mut ConnectOptionsBuilder> for ConnectOptions {
+    fn from(builder: &mut ConnectOptionsBuilder) -> Self {
+        builder.finalize()
+    }
+}
+
+/// Lets a chain of the builder's setters stand in for the optional options
+/// that `connect()` takes, on the async and the blocking client, without
+/// `finalize()`:
+/// `cli.connect(ConnectOptionsBuilder::new_v5().session_expiry_hours(1))`.
+///
+/// `Into` does not chain, so the impl above does not reach
+/// `Option<ConnectOptions>` on its own.
+impl From<&mut ConnectOptionsBuilder> for Option<ConnectOptions> {
+    fn from(builder: &mut ConnectOptionsBuilder) -> Self {
+        Some(builder.finalize())
+    }
+}
+
 /////////////////////////////////////////////////////////////////////////////
 //                              Unit Tests
 /////////////////////////////////////////////////////////////////////////////
@@ -1487,5 +1519,34 @@ mod tests {
             .will_message(None)
             .finalize();
         assert!(opts.will.is_none());
+    }
+
+    #[test]
+    fn test_from_builder() {
+        fn take<T: Into<Option<ConnectOptions>>>(opts: T) -> Option<ConnectOptions> {
+            opts.into()
+        }
+
+        // By value, moving the options out.
+        let mut bld = ConnectOptionsBuilder::new_v5();
+        bld.session_expiry_hours(1);
+        let opts: ConnectOptions = bld.into();
+        assert_eq!(opts.props.get_session_expiry_interval(), Some(3600));
+
+        // From a chain of setters, as is and as an optional value.
+        let opts: ConnectOptions = ConnectOptionsBuilder::new_v5().clean_start(false).into();
+        assert!(!opts.clean_start());
+        let opts = take(
+            ConnectOptionsBuilder::new_v5()
+                .keep_alive_interval(Duration::from_secs(5))
+                .session_expiry_minutes(2),
+        )
+        .expect("Some");
+        assert_eq!(opts.keep_alive_interval, Duration::from_secs(5));
+        assert_eq!(opts.props.get_session_expiry_interval(), Some(120));
+
+        // The forms that worked before still do.
+        assert!(take(None).is_none());
+        assert!(take(ConnectOptions::new_v5()).is_some());
     }
 }
