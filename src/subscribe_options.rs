@@ -30,25 +30,62 @@ use std::{convert::TryFrom, fmt};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-/// Wrapper type for No-Local Subscriptions
+/// The v5 No Local subscribe option, as a value that converts into
+/// [`SubscribeOptions`].
+///
+/// Use one of its constants, [`NO_LOCAL`] or [`LOCAL`], where a call takes
+/// `Into<SubscribeOptions>`, to set this option alone and leave the others
+/// at their defaults:
+///
+/// ```
+/// # use paho_mqtt as mqtt;
+/// # #[cfg(any(feature = "tokio", feature = "smol"))]
+/// # fn f(cli: &mqtt::AsyncClient) {
+/// // Don't send us back the messages we publish to the group.
+/// cli.subscribe_with_options("chat/group", 1, mqtt::NO_LOCAL, None);
+/// # }
+/// ```
+///
+/// With No Local set, the server doesn't send the client the messages it
+/// publishes itself on a topic matching the filter. It is MQTT v5 only,
+/// and must not be set for a shared subscription; see
+/// [`SubscribeOptionsBuilder::no_local`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NoLocal(bool);
 
 /// Receive our own publications when subscribed to the same topics.
-/// This is the default and the same behavior as MQTT v3.x
+/// This is the default and the same behavior as MQTT v3.x.
 pub const LOCAL: NoLocal = NoLocal(false);
 /// Don't receive our own publications when subscribed to the same topics.
 pub const NO_LOCAL: NoLocal = NoLocal(true);
 
-/// Wrapper type for RetainAsPublish Subscriptions
+/// The v5 Retain As Published subscribe option, as a value that converts
+/// into [`SubscribeOptions`].
+///
+/// Use one of its constants, [`RETAIN_AS_PUBLISHED`] or
+/// [`NO_RETAIN_AS_PUBLISHED`], where a call takes `Into<SubscribeOptions>`,
+/// to set this option alone and leave the others at their defaults:
+///
+/// ```
+/// # use paho_mqtt as mqtt;
+/// # #[cfg(any(feature = "tokio", feature = "smol"))]
+/// # fn f(cli: &mqtt::AsyncClient) {
+/// // Show which forwarded messages were published as retained.
+/// cli.subscribe_with_options("status/#", 1, mqtt::RETAIN_AS_PUBLISHED, None);
+/// # }
+/// ```
+///
+/// With it set, the server keeps the retain flag on forwarded messages as
+/// the publisher set it, rather than clearing it. It is MQTT v5 only; see
+/// [`SubscribeOptionsBuilder::retain_as_published`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RetainAsPublished(bool);
 
 /// Retain flag is only set on publications sent by a broker if in
 /// response to a subscribe request.
-/// This is the default and the same behavior as MQTT v3.x
+/// This is the default and the same behavior as MQTT v3.x.
 pub const NO_RETAIN_AS_PUBLISHED: RetainAsPublished = RetainAsPublished(false);
-/// Keep the retain flag as on the original publish message
+/// Keep the retain flag as on the original publish message.
 pub const RETAIN_AS_PUBLISHED: RetainAsPublished = RetainAsPublished(true);
 
 /// The options for subscription retain handling.
@@ -178,21 +215,15 @@ impl SubscribeOptions {
     }
 }
 
-// Shorthands for the options, in field order, for the calls that take
-// `T: Into<SubscribeOptions>` (`subscribe_with_options` and the `Topic`
-// subscribe helpers): `true` asks for no-local, `(true, true)` adds
-// retain-as-published, and a third element sets the retain handling.
-// Carried over unchanged from v1.x, so code passing them still compiles.
+// Shorthands for the calls that take `T: Into<SubscribeOptions>`
+// (`subscribe_with_options` and the `Topic` subscribe helpers): each sets
+// one option, named by its type (`NO_LOCAL`, `RETAIN_AS_PUBLISHED`, or a
+// `RetainHandling`), and leaves the others at their defaults. For more than
+// one, use `SubscribeOptions::new` or the builder.
 
 impl From<NoLocal> for SubscribeOptions {
     fn from(no_local: NoLocal) -> Self {
         SubscribeOptions::new(no_local.0, false, None)
-    }
-}
-
-impl From<Option<NoLocal>> for SubscribeOptions {
-    fn from(no_local: Option<NoLocal>) -> Self {
-        SubscribeOptions::new(no_local.unwrap_or_default().0, false, None)
     }
 }
 
@@ -202,21 +233,17 @@ impl From<RetainAsPublished> for SubscribeOptions {
     }
 }
 
-impl From<Option<RetainAsPublished>> for SubscribeOptions {
-    fn from(rap: Option<RetainAsPublished>) -> Self {
-        SubscribeOptions::new(false, rap.unwrap_or_default().0, None)
-    }
-}
-
 impl From<RetainHandling> for SubscribeOptions {
     fn from(retain_handling: RetainHandling) -> Self {
         SubscribeOptions::new(false, false, retain_handling)
     }
 }
 
-impl From<Option<RetainHandling>> for SubscribeOptions {
-    fn from(retain_handling: Option<RetainHandling>) -> Self {
-        SubscribeOptions::new(false, false, retain_handling.unwrap_or_default())
+/// `None` is the default options, so that the calls taking
+/// `Into<SubscribeOptions>` accept `None` for "no options".
+impl From<Option<SubscribeOptions>> for SubscribeOptions {
+    fn from(opts: Option<SubscribeOptions>) -> Self {
+        opts.unwrap_or_default()
     }
 }
 
@@ -363,30 +390,77 @@ mod tests {
     }
 
     #[test]
-    fn test_from_tuple_one() {
-        let opts = SubscribeOptions::from(true);
+    fn test_constants() {
+        assert_eq!(LOCAL, NoLocal::default());
+        assert_eq!(NO_LOCAL, NoLocal(true));
+        assert_eq!(NO_RETAIN_AS_PUBLISHED, RetainAsPublished::default());
+        assert_eq!(RETAIN_AS_PUBLISHED, RetainAsPublished(true));
+    }
 
+    #[test]
+    fn test_from_no_local() {
+        let opts = SubscribeOptions::from(NO_LOCAL);
+        assert_eq!(opts, SubscribeOptions::with_no_local());
+
+        assert_eq!(SubscribeOptions::from(LOCAL), SubscribeOptions::default());
+    }
+
+    #[test]
+    fn test_from_retain_as_published() {
+        let opts = SubscribeOptions::from(RETAIN_AS_PUBLISHED);
+        assert_eq!(opts, SubscribeOptions::with_retain_as_published());
+
+        assert_eq!(
+            SubscribeOptions::from(NO_RETAIN_AS_PUBLISHED),
+            SubscribeOptions::default()
+        );
+    }
+
+    #[test]
+    fn test_from_retain_handling() {
+        use RetainHandling::*;
+
+        for rh in [SendRetainedOnSubscribe, SendRetainedOnNew, DontSendRetained] {
+            let expected = SubscribeOptions::with_retain_handling(rh);
+            assert_eq!(SubscribeOptions::from(rh), expected);
+        }
+    }
+
+    /// `None` is the default options, and is not ambiguous where
+    /// `Into<SubscribeOptions>` is taken.
+    #[test]
+    fn test_from_option() {
+        fn take<T: Into<SubscribeOptions>>(opts: T) -> SubscribeOptions {
+            opts.into()
+        }
+        assert_eq!(take(None), SubscribeOptions::default());
+
+        let opts = SubscribeOptions::new(true, true, RetainHandling::DontSendRetained);
+        assert_eq!(take(Some(opts)), opts);
+    }
+
+    /// Each conversion sets its own option and leaves the others at their
+    /// defaults, through the `Into` that the subscribe calls take.
+    #[test]
+    fn test_into_sets_one_option() {
+        fn take<T: Into<SubscribeOptions>>(opts: T) -> SubscribeOptions {
+            opts.into()
+        }
+
+        let opts = take(NO_LOCAL);
         assert!(opts.no_local);
         assert!(!opts.retain_as_published);
         assert_eq!(opts.retain_handling, RetainHandling::default());
-    }
 
-    #[test]
-    fn test_from_tuple_two() {
-        let opts = SubscribeOptions::from((true, true));
-
-        assert!(opts.no_local);
+        let opts = take(RETAIN_AS_PUBLISHED);
+        assert!(!opts.no_local);
         assert!(opts.retain_as_published);
         assert_eq!(opts.retain_handling, RetainHandling::default());
-    }
 
-    #[test]
-    fn test_from_tuple_three() {
-        let opts = SubscribeOptions::from((true, true, RetainHandling::SendRetainedOnNew));
-
-        assert!(opts.no_local);
-        assert!(opts.retain_as_published);
-        assert_eq!(opts.retain_handling, RetainHandling::SendRetainedOnNew);
+        let opts = take(RetainHandling::DontSendRetained);
+        assert!(!opts.no_local);
+        assert!(!opts.retain_as_published);
+        assert_eq!(opts.retain_handling, RetainHandling::DontSendRetained);
     }
 
     #[test]
