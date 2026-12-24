@@ -56,7 +56,9 @@ use serde::{Deserialize, Serialize};
 
 /////////////////////////////////////////////////////////////////////////////
 
-///////////////////////////////////////////////////////////////////
+// `PropertyId` is the strum discriminant of the `Property` enum, below.
+// As you might expect, it is the identifier for the property values in
+// MQTT v5.
 
 impl PropertyId {
     /// Returns the wire encoding type for the value of this property.
@@ -96,11 +98,11 @@ impl PropertyId {
         }
     }
 
-    /// Returns `true` if this property may appear more than once in some
-    /// packet.
+    /// Returns `true` if this property is allowed to appear more than once
+    /// in a packet.
     ///
-    /// Only `UserProperty` and `SubscriptionIdentifier` ever repeat; the
-    /// specification makes a second occurrence of any other property a
+    /// Only `UserProperty` and `SubscriptionIdentifier` can ever repeat.
+    /// The specification makes a second occurrence of any other property a
     /// Protocol Error. `SubscriptionIdentifier` repeats only in PUBLISH —
     /// see [`is_repeatable_in`](Self::is_repeatable_in) for the
     /// context-aware form.
@@ -120,137 +122,6 @@ impl PropertyId {
                 ctx.into() == PropertyContext::Packet(PacketType::Publish)
             }
             _ => false,
-        }
-    }
-}
-
-/// Where a property appears: in a packet of a given type, or in the Will
-/// section of a CONNECT, which has its own allowed set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PropertyContext {
-    /// The properties of a packet of this type.
-    Packet(PacketType),
-    /// The Will properties inside a CONNECT.
-    Will,
-}
-
-impl From<PacketType> for PropertyContext {
-    fn from(ty: PacketType) -> Self {
-        Self::Packet(ty)
-    }
-}
-
-/// Bitmask of property identifiers (bit `n` = identifier `n`).
-const fn ids(list: &[PropertyId]) -> u64 {
-    let mut mask = 0u64;
-    let mut i = 0;
-    while i < list.len() {
-        mask |= 1 << (list[i] as u8);
-        i += 1;
-    }
-    mask
-}
-
-impl PropertyContext {
-    /// The set of property identifiers the specification allows here
-    /// (MQTT v5 §2.2.2.2, Table 2-4), as a bitmask over identifier values.
-    fn allowed_ids(self) -> u64 {
-        use PacketType as T;
-        use PropertyId::*;
-        match self {
-            Self::Packet(T::Connect) => {
-                const {
-                    ids(&[
-                        SessionExpiryInterval,
-                        AuthenticationMethod,
-                        AuthenticationData,
-                        RequestProblemInformation,
-                        RequestResponseInformation,
-                        ReceiveMaximum,
-                        TopicAliasMaximum,
-                        UserProperty,
-                        MaximumPacketSize,
-                    ])
-                }
-            }
-            Self::Packet(T::ConnAck) => {
-                const {
-                    ids(&[
-                        SessionExpiryInterval,
-                        AssignedClientIdentifier,
-                        ServerKeepAlive,
-                        AuthenticationMethod,
-                        AuthenticationData,
-                        ResponseInformation,
-                        ServerReference,
-                        ReasonString,
-                        ReceiveMaximum,
-                        TopicAliasMaximum,
-                        MaximumQoS,
-                        RetainAvailable,
-                        UserProperty,
-                        MaximumPacketSize,
-                        WildcardSubscriptionAvailable,
-                        SubscriptionIdentifierAvailable,
-                        SharedSubscriptionAvailable,
-                    ])
-                }
-            }
-            Self::Packet(T::Publish) => {
-                const {
-                    ids(&[
-                        PayloadFormatIndicator,
-                        MessageExpiryInterval,
-                        ContentType,
-                        ResponseTopic,
-                        CorrelationData,
-                        SubscriptionIdentifier,
-                        TopicAlias,
-                        UserProperty,
-                    ])
-                }
-            }
-            Self::Will => {
-                const {
-                    ids(&[
-                        PayloadFormatIndicator,
-                        MessageExpiryInterval,
-                        ContentType,
-                        ResponseTopic,
-                        CorrelationData,
-                        WillDelayInterval,
-                        UserProperty,
-                    ])
-                }
-            }
-            Self::Packet(T::PubAck | T::PubRec | T::PubRel | T::PubComp) => {
-                const { ids(&[ReasonString, UserProperty]) }
-            }
-            Self::Packet(T::Subscribe) => const { ids(&[SubscriptionIdentifier, UserProperty]) },
-            Self::Packet(T::SubAck) => const { ids(&[ReasonString, UserProperty]) },
-            Self::Packet(T::Unsubscribe) => const { ids(&[UserProperty]) },
-            Self::Packet(T::UnsubAck) => const { ids(&[ReasonString, UserProperty]) },
-            Self::Packet(T::Disconnect) => {
-                const {
-                    ids(&[
-                        SessionExpiryInterval,
-                        ServerReference,
-                        ReasonString,
-                        UserProperty,
-                    ])
-                }
-            }
-            Self::Packet(T::Auth) => {
-                const {
-                    ids(&[
-                        AuthenticationMethod,
-                        AuthenticationData,
-                        ReasonString,
-                        UserProperty,
-                    ])
-                }
-            }
-            Self::Packet(T::PingReq | T::PingResp) => 0,
         }
     }
 }
@@ -287,6 +158,9 @@ impl TryFrom<u8> for PropertyId {
 
 /////////////////////////////////////////////////////////////////////////////
 
+// `PropertyType` is the strum discriminant of the `PropertyValue` enum,
+// below.
+
 /// The typed value of an MQTT v5 property, independent of which property
 /// carries it.
 ///
@@ -322,6 +196,8 @@ pub(crate) enum PropertyValue {
     StringPair(String, String),
 }
 
+/////////////////////////////////////////////////////////////////////////////
+//                              Property
 /////////////////////////////////////////////////////////////////////////////
 
 /// An MQTT v5 property: its identifier and the value that identifier's wire
@@ -734,6 +610,10 @@ impl SeenIds {
         self.0 & Self::INVALID != 0
     }
 }
+
+/////////////////////////////////////////////////////////////////////////////
+//                              Properties
+/////////////////////////////////////////////////////////////////////////////
 
 /// MQTT v5 properties: an ordered list of [`Property`] pairs.
 ///
@@ -1560,6 +1440,143 @@ impl From<Option<Properties>> for Properties {
     fn from(props: Option<Properties>) -> Self {
         props.unwrap_or_default()
     }
+}
+
+/// The different places in the protocol where a property might appear.
+/// This includes the different packets, and inside the Will section of a
+/// CONNECT. Each has its own allowed set of properties. We use the context
+/// to test if the property set is valid for the context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PropertyContext {
+    /// The properties of a packet of this type.
+    Packet(PacketType),
+    /// The Will properties inside a CONNECT.
+    Will,
+}
+
+/////////////////////////////////////////////////////////////////////////////
+//                          PropertyContext
+/////////////////////////////////////////////////////////////////////////////
+
+impl PropertyContext {
+    /// The set of property identifiers the specification allows here
+    /// (MQTT v5 §2.2.2.2, Table 2-4), as a bitmask over identifier values.
+    fn allowed_ids(self) -> u64 {
+        use PacketType as T;
+        use PropertyId::*;
+        match self {
+            Self::Packet(T::Connect) => {
+                const {
+                    ids(&[
+                        SessionExpiryInterval,
+                        AuthenticationMethod,
+                        AuthenticationData,
+                        RequestProblemInformation,
+                        RequestResponseInformation,
+                        ReceiveMaximum,
+                        TopicAliasMaximum,
+                        UserProperty,
+                        MaximumPacketSize,
+                    ])
+                }
+            }
+            Self::Packet(T::ConnAck) => {
+                const {
+                    ids(&[
+                        SessionExpiryInterval,
+                        AssignedClientIdentifier,
+                        ServerKeepAlive,
+                        AuthenticationMethod,
+                        AuthenticationData,
+                        ResponseInformation,
+                        ServerReference,
+                        ReasonString,
+                        ReceiveMaximum,
+                        TopicAliasMaximum,
+                        MaximumQoS,
+                        RetainAvailable,
+                        UserProperty,
+                        MaximumPacketSize,
+                        WildcardSubscriptionAvailable,
+                        SubscriptionIdentifierAvailable,
+                        SharedSubscriptionAvailable,
+                    ])
+                }
+            }
+            Self::Packet(T::Publish) => {
+                const {
+                    ids(&[
+                        PayloadFormatIndicator,
+                        MessageExpiryInterval,
+                        ContentType,
+                        ResponseTopic,
+                        CorrelationData,
+                        SubscriptionIdentifier,
+                        TopicAlias,
+                        UserProperty,
+                    ])
+                }
+            }
+            Self::Will => {
+                const {
+                    ids(&[
+                        PayloadFormatIndicator,
+                        MessageExpiryInterval,
+                        ContentType,
+                        ResponseTopic,
+                        CorrelationData,
+                        WillDelayInterval,
+                        UserProperty,
+                    ])
+                }
+            }
+            Self::Packet(T::PubAck | T::PubRec | T::PubRel | T::PubComp) => {
+                const { ids(&[ReasonString, UserProperty]) }
+            }
+            Self::Packet(T::Subscribe) => const { ids(&[SubscriptionIdentifier, UserProperty]) },
+            Self::Packet(T::SubAck) => const { ids(&[ReasonString, UserProperty]) },
+            Self::Packet(T::Unsubscribe) => const { ids(&[UserProperty]) },
+            Self::Packet(T::UnsubAck) => const { ids(&[ReasonString, UserProperty]) },
+            Self::Packet(T::Disconnect) => {
+                const {
+                    ids(&[
+                        SessionExpiryInterval,
+                        ServerReference,
+                        ReasonString,
+                        UserProperty,
+                    ])
+                }
+            }
+            Self::Packet(T::Auth) => {
+                const {
+                    ids(&[
+                        AuthenticationMethod,
+                        AuthenticationData,
+                        ReasonString,
+                        UserProperty,
+                    ])
+                }
+            }
+            Self::Packet(T::PingReq | T::PingResp) => 0,
+        }
+    }
+}
+
+impl From<PacketType> for PropertyContext {
+    fn from(ty: PacketType) -> Self {
+        Self::Packet(ty)
+    }
+}
+
+/// Bitmask of property identifiers (bit `n` = identifier `n`).
+const fn ids(list: &[PropertyId]) -> u64 {
+    let mut mask = 0u64;
+    let mut i = 0;
+    while i < list.len() {
+        mask |= 1 << (list[i] as u8);
+        i += 1;
+    }
+    mask
 }
 
 /////////////////////////////////////////////////////////////////////////////

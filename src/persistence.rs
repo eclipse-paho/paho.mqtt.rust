@@ -42,12 +42,6 @@ mod log;
 
 pub use log::LogPersistence;
 
-/// Return value for a successful persistence operation
-pub const PERSISTENCE_SUCCESS: i32 = 0;
-
-/// Return value for a failed persistence operation
-pub const PERSISTENCE_ERROR: i32 = -2;
-
 /// A boxed Client Persistence
 pub type ClientPersistenceBox = Box<dyn ClientPersistence>;
 

@@ -34,12 +34,6 @@ use thiserror::Error;
 #[allow(missing_docs)]
 #[non_exhaustive]
 pub enum Error {
-    /// A generic error code indicating the failure of an MQTT client operation.
-    ///
-    /// Kept from v1.x so that code naming it still compiles; this library
-    /// does not return it.
-    #[error("General failure")]
-    Failure,
     /// The client is disconnected.
     #[error("Client disconnected")]
     Disconnected,
@@ -169,19 +163,6 @@ pub enum Error {
     /// Missing TLS options.
     #[error("Missing TLS options")]
     MissingTlsOptions,
-    /// Bad property, typically from an improper value type for the code.
-    ///
-    /// Kept from v1.x so that code naming it still compiles; this library
-    /// does not return it. A property value the specification does not
-    /// allow is reported by `Properties::try_push`, or by the encode.
-    #[error("Bad v5 property")]
-    BadProperty,
-    /// Conversion error between types.
-    ///
-    /// Kept from v1.x so that code naming it still compiles; this library
-    /// does not return it.
-    #[error("Conversion Error")]
-    Conversion,
     /// A timeout, particularly from a synchronous operation.
     #[error("Timeout")]
     Timeout,
@@ -339,7 +320,6 @@ impl Clone for Error {
     fn clone(&self) -> Self {
         use Error::*;
         match self {
-            Failure => Failure,
             Disconnected => Disconnected,
             AlreadyConnected => AlreadyConnected,
             ConnectInProgress => ConnectInProgress,
@@ -360,8 +340,6 @@ impl Clone for Error {
             Io(e) => Io(io::Error::new(e.kind(), e.to_string())),
             Utf8(e) => Utf8(*e),
             MissingTlsOptions => MissingTlsOptions,
-            BadProperty => BadProperty,
-            Conversion => Conversion,
             Timeout => Timeout,
             General(s) => General(s),
             GeneralString(s) => GeneralString(s.clone()),
