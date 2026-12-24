@@ -272,18 +272,35 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y mosquitto
+          # The package starts a system broker on port 1883, which the test
+          # broker needs for itself.
+          sudo systemctl stop mosquitto
+          # AppArmor 5 (Ubuntu 26.04) confines /usr/sbin/mosquitto to reading
+          # its configuration from /etc/mosquitto, so it can't open the test
+          # config or certificates in the checkout, or make its Unix socket in
+          # /tmp. Unload that profile for this job.
+          for profile in $(sudo grep -ls '/usr/sbin/mosquitto' /etc/apparmor.d/* 2>/dev/null); do
+            echo "Unloading AppArmor profile $profile"
+            sudo apparmor_parser -R "$profile" || true
+          done
 
       - name: Start Mosquitto
         run: |
           tests/broker/make_certs.sh
           mosquitto -c tests/broker/mosquitto.conf -v > mosquitto.log 2>&1 &
-          for i in $(seq 1 20); do
+          for _ in $(seq 1 20); do
             if grep -q "mosquitto version .* running" mosquitto.log; then
               break
             fi
             sleep 0.5
           done
           cat mosquitto.log
+          # Fail here, rather than as a scatter of refused connections in the
+          # tests, if the broker didn't come up.
+          if ! grep -q "mosquitto version .* running" mosquitto.log; then
+            echo "Mosquitto did not start"
+            exit 1
+          fi
 
       - name: Integration tests
         run: cargo test --test integration --no-default-features --features ${{ matrix.features }} --no-fail-fast
