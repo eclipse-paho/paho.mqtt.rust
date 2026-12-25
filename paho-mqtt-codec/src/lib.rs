@@ -136,3 +136,10 @@ pub use reason_code::ReasonCode;
 pub use subscribe::{RetainHandling, SubAck, Subscribe, Subscription};
 pub use types::{MqttVersion, QOS_0, QOS_1, QOS_2, QoS};
 pub use unsubscribe::{UnsubAck, Unsubscribe};
+
+// The guides in `doc/`, compiled only by `cargo test --doc` so that their
+// code samples are tested as the crate's own examples are, and cannot drift
+// from the API they describe.
+#[cfg(doctest)]
+#[doc = include_str!("../doc/properties.md")]
+pub struct PropertiesGuide;
