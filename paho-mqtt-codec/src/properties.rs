@@ -48,6 +48,7 @@ use crate::{
     wire::{get_binary, get_utf8, put_binary, put_utf8},
 };
 use bytes::{Buf, BufMut, Bytes};
+use core::any::TypeId;
 use core::time::Duration;
 use strum_macros::{EnumDiscriminants, FromRepr};
 
@@ -194,6 +195,21 @@ pub(crate) enum PropertyValue {
     String(String),
     /// Two UTF-8 strings (key then value), each length-prefixed.
     StringPair(String, String),
+}
+
+impl PropertyType {
+    /// Gets the any::TypeId that corresponds to the property type.
+    pub fn type_of(&self) -> TypeId {
+        match *self {
+            Self::Byte => TypeId::of::<u8>(),
+            Self::U16 => TypeId::of::<u16>(),
+            Self::U32 => TypeId::of::<u32>(),
+            Self::VarInt => TypeId::of::<u32>(),
+            Self::Binary => TypeId::of::<Bytes>(),
+            Self::String => TypeId::of::<String>(),
+            Self::StringPair => TypeId::of::<(String, String)>(),
+        }
+    }
 }
 
 /////////////////////////////////////////////////////////////////////////////
