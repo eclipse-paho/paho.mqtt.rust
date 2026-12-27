@@ -16,6 +16,7 @@ This document describes every Cargo feature of the Paho MQTT Rust client (`paho-
 - [Combinations That Do Not Build](#combinations-that-do-not-build)
 - [Transports a Build Does Not Include](#transports-a-build-does-not-include)
 - [What Needs No Feature](#what-needs-no-feature)
+- [Static Builds With musl](#static-builds-with-musl)
 - [The Codec Crate's Features](#the-codec-crates-features)
 - [Examples and Tests](#examples-and-tests)
 - [Differences From v1.x](#differences-from-v1x)
@@ -118,7 +119,7 @@ rustls cannot decrypt a password-protected private key, so `TlsOptions::private_
 
 ### `openssl` and `openssl-vendored`
 
-TLS through OpenSSL, for tokio only. `openssl` links the system's OpenSSL, which needs its development headers to build. `openssl-vendored` builds OpenSSL from source instead, which needs a C compiler and Perl, and suits targets without a system OpenSSL, such as Windows and macOS.
+TLS through OpenSSL, for tokio only. `openssl` links the system's OpenSSL, which needs its development headers to build. `openssl-vendored` builds OpenSSL from source instead, which needs a C compiler and Perl, and suits targets without a system OpenSSL, such as Windows, macOS, and the static musl builds [described below](#static-builds-with-musl).
 
 OpenSSL is the choice for password-protected private keys, for an organisation-supplied TLS stack, or for OpenSSL 3's own FIPS provider. That provider is configured in OpenSSL, not in this crate.
 
@@ -238,6 +239,82 @@ A server URI whose transport the build does not include is refused before anythi
 - **HTTP proxies**: the `http_proxy` and `https_proxy` connect options, for every transport but `unix://`.
 - **Persistence**: `LogPersistence`, `FilePersistence`, `MemPersistence`, and user-defined stores.
 - **MQTT v3.1, v3.1.1, and v5**, including v5 enhanced authentication.
+
+## Static Builds With musl
+
+Rust's `*-linux-musl` targets link the C library statically by default, so an application built for one is a single executable with no shared-library dependencies. It runs on any Linux of that architecture, whatever its C library version, and in a container built `FROM scratch` or from a distroless image.
+
+Both runtimes and every transport build this way. The C code under the TLS features — the rustls crypto provider, or OpenSSL itself — is compiled for musl too, so the build needs a C compiler that targets musl.
+
+### Setting Up
+
+Add the target, and a musl C compiler. On Debian and Ubuntu, `musl-tools` provides `musl-gcc`, which the `cc` crate finds for the musl targets:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+sudo apt install musl-tools
+cargo build --release --target x86_64-unknown-linux-musl --features tls
+```
+
+On Alpine, which uses musl itself, the ordinary toolchain (`build-base`) builds for musl natively. For other architectures, or for a complete cross toolchain from any host, [cross](https://github.com/cross-rs/cross) and [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) provide one.
+
+To confirm that a binary is static, `file` reports it as `static-pie linked` (or `statically linked`), and `ldd` reports `statically linked`.
+
+### What Builds
+
+Built on Ubuntu with `musl-tools`, for `x86_64-unknown-linux-musl`. The sizes are for the stripped release build of a small example, to compare the stacks; an application's own code adds to them.
+
+| Features | Builds | Size |
+|---|---|---|
+| `tokio` or `smol`, no TLS | as is | 2.7–2.8 MiB |
+| `tls,ring` / `smol-tls,ring` (defaults off) | as is | 4.3–4.4 MiB |
+| `tls` / `smol-tls,aws-lc` | as is | 6.3–6.5 MiB |
+| `websocket,tls` | as is | 6.9 MiB |
+| `tls,fips` | with the kernel headers added; see below | 6.9 MiB |
+| `openssl-vendored` | as is; builds OpenSSL, which needs Perl and `make` | 8.5 MiB |
+| `openssl` | no; see below | — |
+
+### rustls
+
+- **ring** is the simplest: it needs only the C compiler, and gives the smallest TLS build.
+- **aws-lc-rs**, the default provider, builds as it is, and adds about 2 MiB over ring.
+- **fips** also needs CMake and Go, as it does on any target. Ubuntu's `musl-gcc` leaves out the Linux kernel headers, which the FIPS module includes, so the build stops at `fatal error: linux/random.h: No such file or directory`. Adding only the kernel headers to the include path is enough; a full musl cross toolchain, such as the ones cross and cargo-zigbuild use, has them already:
+
+  ```bash
+  mkdir -p ~/musl-kernel-headers
+  ln -s /usr/include/linux /usr/include/asm-generic ~/musl-kernel-headers/
+  ln -s /usr/include/x86_64-linux-gnu/asm ~/musl-kernel-headers/asm
+  CFLAGS_x86_64_unknown_linux_musl="-idirafter $HOME/musl-kernel-headers" \
+      cargo build --release --target x86_64-unknown-linux-musl --features tls,fips
+  ```
+
+  The static FIPS module runs its power-on self-tests at startup as the dynamic one does.
+
+### OpenSSL
+
+- **`openssl`** does not build for musl as it is. The system's OpenSSL is built for glibc, so `openssl-sys` finds none for the musl target and stops. A musl-built OpenSSL can be named with `OPENSSL_DIR` and `OPENSSL_STATIC=1`, but `openssl-vendored` does that work itself.
+- **`openssl-vendored`** compiles OpenSSL from source with the musl compiler and links it statically. It is the largest build and the slowest, since OpenSSL is compiled with it.
+
+### Running a Static Binary
+
+- **CA certificates.** Neither TLS stack is built into a static binary with a list of trusted CAs. Both read the system's, first from the files named by `SSL_CERT_FILE` and `SSL_CERT_DIR`, then from the places Linux distributions usually keep them, such as `/etc/ssl/certs`, so a static binary finds them as a dynamically linked one does. A `FROM scratch` container has none, though: copy a CA bundle into the image and, if it is not in one of the usual places, set `SSL_CERT_FILE` to it. A client that trusts only its own CA, given with `TlsOptionsBuilder::trust_store` and `disable_default_trust_store(true)`, needs no system certificates at all.
+- **Memory allocation.** musl's allocator is much slower than glibc's under load from several threads. An application that sends or receives at a high rate should consider a different global allocator, such as [mimalloc](https://docs.rs/mimalloc); that is the application's choice, not the library's.
+- **Name resolution.** musl's DNS resolver is simpler than glibc's: it ignores some `resolv.conf` options, and before musl 1.2.4 it had no TCP fallback for a response too large for UDP. This rarely matters for a broker's hostname, but can in an environment that relies on those options.
+
+### Which to Choose
+
+For a static build, rustls is the natural fit: it needs nothing beyond a C compiler, finds the system's certificates, and gives the smaller binary. Use ring for the smallest and simplest build, the default aws-lc-rs for post-quantum key exchange, and `fips` where FIPS is required. Use `openssl-vendored` when OpenSSL itself is needed, for example for password-protected private keys.
+
+### Windows and macOS
+
+Neither system allows a binary that is static in the musl sense: every program links some of the operating system's libraries dynamically. Both can still have a single executable to ship, since the rustls crypto provider and a vendored OpenSSL are compiled into the binary on every platform, in a default build as in any other. What differs is the C runtime and the system libraries.
+
+- **Windows.** On the MSVC targets Rust links Microsoft's C runtime dynamically by default, so the executable needs the Visual C++ Redistributable installed. Building with `RUSTFLAGS="-C target-feature=+crt-static"` links the C runtime in, leaving only system DLLs that every Windows installation has, such as `kernel32`, `ws2_32`, and `crypt32`. The `cc` crate compiles the crypto provider's C code to match. ring builds with MSVC alone; aws-lc-rs may need further tools on Windows, which its [build requirements](https://aws.github.io/aws-lc-rs/requirements/windows.html) list.
+- **macOS.** Apple does not support linking `libSystem` statically, so `crt-static` does not apply to the Apple targets, and every binary links `libSystem.dylib` and, with rustls, the `Security` and `CoreFoundation` frameworks. These are present on every Mac, so a rustls build is already a single file to ship. `MACOSX_DEPLOYMENT_TARGET` sets the oldest macOS it runs on.
+- **CA certificates.** The rustls backend reads the operating system's store on both: the Windows certificate store, and the macOS Keychain. OpenSSL reads neither, and the places it searches for certificates are those of Linux and the BSDs. With `openssl-vendored` on Windows, then, a client trusts no public CA unless `SSL_CERT_FILE` names a bundle or `TlsOptionsBuilder::trust_store` gives one.
+- **OpenSSL.** On macOS, `openssl` links the `libssl` dynamic library of Homebrew or MacPorts, which another Mac may not have, so use `openssl-vendored` for a binary to ship. On Windows, `openssl-vendored` needs Perl, and NASM for OpenSSL's assembly code.
+
+As on Linux, rustls is the better fit on both: it finds the system's certificates and needs the least to build.
 
 ## The Codec Crate's Features
 

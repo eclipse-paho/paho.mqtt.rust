@@ -159,6 +159,25 @@ paho-mqtt = { version = "2.0", default-features = false, features = ["tokio", "t
 
 A rustls feature with no provider is a compile error, as is `fips` with `ring`, and `fips` without `tls` or `smol-tls`.
 
+### Fully Static Builds with _musl_
+
+Rust's `*-linux-musl` targets link everything statically, giving a single executable with no shared-library dependencies, which runs on any Linux of that architecture and in a `FROM scratch` container. Use rustls for TLS in such a build: it needs only a C compiler that targets musl, and it finds the system's CA certificates as a dynamically linked build does. On Debian and Ubuntu, `musl-tools` provides the compiler:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+sudo apt install musl-tools
+
+# rustls with aws-lc-rs, the default provider
+cargo build --release --target x86_64-unknown-linux-musl --features tls
+
+# rustls with ring, for the smallest binary
+cargo build --release --target x86_64-unknown-linux-musl --no-default-features --features tokio,tls,ring
+```
+
+A container built `FROM scratch` has no CA certificates of its own, so copy a bundle into the image, or trust only your own CA with `TlsOptionsBuilder::trust_store` and `disable_default_trust_store(true)`.
+
+For static builds with `fips` or OpenSSL (`openssl-vendored`), and for other architectures, see [Static Builds With musl](doc/build_features.md#static-builds-with-musl) in `doc/build_features.md`.
+
 ## Runtimes
 
 The library runs the MQTT protocol on an internal async task, and `CreateOptions::runtime_mode` decides where that task lives:
