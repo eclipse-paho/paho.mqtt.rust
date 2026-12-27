@@ -14,6 +14,7 @@ env:
 # (`tls`, `smol-tls`) names a crypto provider (`aws-lc`, `ring`, or `fips`),
 # since the default features, which carry `aws-lc`, are off. The `fips` sets
 # run on Linux only, in their own job: the FIPS module needs CMake and Go.
+# The `musl` job builds each TLS stack as a fully static binary.
 
 jobs:
   fmt:
@@ -252,6 +253,72 @@ jobs:
 
       - name: Doc tests
         run: cargo test --workspace --doc --no-default-features --features ${{ matrix.features }} --no-fail-fast
+
+  musl:
+    name: Static musl Build and Unit Tests
+    runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each TLS stack and rustls provider, as doc/build_features.md
+        # describes them for static builds. Plain `openssl` is left out: it
+        # links the system's OpenSSL, which is built for glibc.
+        features:
+          - tokio,tls,websocket,aws-lc
+          - tokio,tls,websocket,ring
+          - smol,smol-tls,smol-websocket,ring
+          - openssl-vendored,websocket
+          - tokio,tls,websocket,fips
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install the musl C compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      # musl-gcc leaves out the Linux kernel headers, which the FIPS module
+      # includes. Add only those, as doc/build_features.md shows.
+      - name: Add the kernel headers for the FIPS module
+        if: contains(matrix.features, 'fips')
+        run: |
+          headers="$RUNNER_TEMP/musl-kernel-headers"
+          mkdir -p "$headers"
+          ln -s /usr/include/linux /usr/include/asm-generic "$headers/"
+          ln -s /usr/include/x86_64-linux-gnu/asm "$headers/asm"
+          echo "CFLAGS_x86_64_unknown_linux_musl=-idirafter $headers" >> "$GITHUB_ENV"
+
+      - name: Build the examples
+        run: cargo build --target "$TARGET" --no-default-features --features ${{ matrix.features }} --examples
+
+      # The point of a musl build: no shared libraries at all.
+      - name: Examples are statically linked
+        run: |
+          count=0
+          for bin in target/"$TARGET"/debug/examples/*; do
+            [[ -f "$bin" && -x "$bin" ]] || continue
+            if ! file -b "$bin" | grep -qE 'static(-pie|ally) linked'; then
+              echo "not statically linked: $bin"
+              file "$bin"
+              exit 1
+            fi
+            count=$((count + 1))
+          done
+          if [[ $count == 0 ]]; then
+            echo "no example binaries found"
+            exit 1
+          fi
+          echo "$count example binaries, all statically linked"
+
+      # The test binary is a static musl executable too, so this runs the
+      # library as linked in such a build, OpenSSL's trust store included.
+      - name: Unit tests
+        run: cargo test --lib --target "$TARGET" --no-default-features --features ${{ matrix.features }} --no-fail-fast
 
   integration:
     name: Integration Tests

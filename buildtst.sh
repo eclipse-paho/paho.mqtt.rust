@@ -8,6 +8,7 @@
 #   --no-msrv        Skip the MSRV toolchain (stable only)
 #   --no-fips        Skip the `fips` feature sets (they need CMake and Go, and
 #                    the FIPS module is slow to build)
+#   --no-musl        Skip the static builds for x86_64-unknown-linux-musl
 #   --integration    Also run tests/integration.rs (needs a Mosquitto broker:
 #                    mosquitto -c tests/broker/mosquitto.conf)
 #   --fuzz           Also run each fuzz target briefly (needs nightly + cargo-fuzz)
@@ -24,6 +25,7 @@ set -u
 
 NO_MSRV=0
 NO_FIPS=0
+NO_MUSL=0
 INTEGRATION=0
 FUZZ=0
 BENCH=0
@@ -34,7 +36,8 @@ for arg in "$@"; do
         --integration) INTEGRATION=1 ;;
         --fuzz)        FUZZ=1 ;;
         --bench)       BENCH=1 ;;
-        -h|--help)     sed -n '2,21p' "$0"; exit 0 ;;
+        --no-musl)     NO_MUSL=1 ;;
+        -h|--help)     sed -n '2,22p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -57,6 +60,19 @@ FEATURE_SETS=(
 FIPS_FEATURE_SETS=(
     "tokio,tls,websocket,fips"
     "smol,smol-tls,smol-websocket,fips"
+)
+
+# Fully static builds, one per TLS stack and rustls provider. Plain `openssl`
+# is left out: it links the system's OpenSSL, which is built for glibc.
+MUSL_TARGET="x86_64-unknown-linux-musl"
+MUSL_FEATURE_SETS=(
+    "tokio,tls,websocket,aws-lc"
+    "tokio,tls,websocket,ring"
+    "smol,smol-tls,smol-websocket,ring"
+    "openssl-vendored,websocket"
+)
+MUSL_FIPS_FEATURE_SETS=(
+    "tokio,tls,websocket,fips"
 )
 
 # A bare-metal target with no std at all, to prove the codec's no_std claim.
@@ -179,6 +195,45 @@ done
 step "Command-line tools (utils)"
 run cargo check --no-default-features --features utils --all-targets
 run cargo clippy --no-deps --all-targets --no-default-features --features utils -- -D warnings
+
+# ---- Static builds with musl -----------------------------------------------
+
+# Each example must come out with no shared libraries at all, and the unit
+# tests run as a static musl binary too, OpenSSL's trust store included.
+if [[ ${NO_MUSL} == 0 ]]; then
+    if ! rustup target list --installed | grep -q "^${MUSL_TARGET}$"; then
+        step "Static musl builds"
+        skip "target not installed (rustup target add ${MUSL_TARGET})"
+    elif ! command -v musl-gcc >/dev/null; then
+        step "Static musl builds"
+        skip "no musl C compiler (on Debian or Ubuntu: apt install musl-tools)"
+    else
+        SETS=("${MUSL_FEATURE_SETS[@]}")
+        # musl-gcc leaves out the kernel headers, which the FIPS module
+        # includes; add only those, as doc/build_features.md shows.
+        if [[ ${NO_FIPS} == 0 ]] && command -v cmake >/dev/null && command -v go >/dev/null; then
+            SETS+=("${MUSL_FIPS_FEATURE_SETS[@]}")
+            MUSL_HEADERS=$(mktemp -d)
+            trap 'rm -rf "${MUSL_HEADERS}"' EXIT
+            ln -s /usr/include/linux /usr/include/asm-generic "${MUSL_HEADERS}/"
+            ln -s /usr/include/x86_64-linux-gnu/asm "${MUSL_HEADERS}/asm"
+            export CFLAGS_x86_64_unknown_linux_musl="-idirafter ${MUSL_HEADERS}"
+        fi
+        for FEATURES in "${SETS[@]}"; do
+            step "Static musl build and unit tests [${FEATURES}]"
+            run cargo build --target "${MUSL_TARGET}" --no-default-features --features "${FEATURES}" --examples
+            for BIN in target/"${MUSL_TARGET}"/debug/examples/*; do
+                [[ -f "${BIN}" && -x "${BIN}" ]] || continue
+                if ! file -b "${BIN}" | grep -qE 'static(-pie|ally) linked'; then
+                    printf "\n*** FAILED: not statically linked: %s\n" "${BIN}"
+                    exit 1
+                fi
+            done
+            echo "    (every example is statically linked)"
+            run cargo test --lib --target "${MUSL_TARGET}" --no-default-features --features "${FEATURES}" --no-fail-fast
+        done
+    fi
+fi
 
 # ---- Codec: no_std ---------------------------------------------------------
 
