@@ -158,6 +158,7 @@ Version 2.0 is a rewrite of the library in pure Rust. It no longer depends on th
 - New `LogPersistence`: the store behind `PersistenceType::File`; see Performance. It can also be built by hand, with `with_durability`, `with_initial_size` and `with_max_size`, and given to the client with `PersistenceType::User`.
 - New `utils` feature, which builds `paho_dump_store`: a command-line tool that prints what a client's persistence log holds, with each entry's MQTT packet, and with `--all` every record written and where reading the log stopped.
 - New `CreateOptionsBuilder::persist_timeout`: how long to wait for the store before giving up on the connection. Defaults to 30 seconds; zero means forever.
+- `TopicFilter` implements `FromStr`, so `"a/+/c".parse::<TopicFilter>()` works alongside `TopicFilter::new` and the existing `TryFrom<&str>` and `TryFrom<String>`, and refuses an invalid filter as they do.
 
 - `ConnectOptions::check` rejects a property set the specification does not allow — an out-of-range value, or a repeat of an identifier that may not repeat — instead of letting the connect token fail when the CONNECT is encoded. A configuration mistake is reported where the rest of them are.
 

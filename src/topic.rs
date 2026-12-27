@@ -28,7 +28,7 @@ use crate::{
     SubscribeOptions, SubscribeResponse, token::SubscribeToken,
 };
 use crate::{Error, Result};
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 /////////////////////////////////////////////////////////////////////////////
 //                              Topic
@@ -583,6 +583,16 @@ impl TryFrom<String> for TopicFilter {
     }
 }
 
+/// Parses a topic filter, so that `"a/+/c".parse::<TopicFilter>()` works as
+/// [`TopicFilter::new`] does, failing on a filter that is not valid.
+impl FromStr for TopicFilter {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::new(s)
+    }
+}
+
 impl fmt::Display for TopicFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -599,6 +609,22 @@ impl fmt::Display for TopicFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_topic_filter_from_str() {
+        let filter: TopicFilter = "some/+/topic".parse().unwrap();
+        assert!(filter.has_wildcards());
+        assert!(filter.is_match("some/random/topic"));
+        assert_eq!(filter.to_string(), "some/+/topic");
+
+        // The same filter as the other conversions give.
+        let filter = TopicFilter::try_from("some/+/topic").unwrap();
+        assert_eq!(filter.to_string(), "some/+/topic");
+
+        // An invalid filter is refused, as by `TopicFilter::new`.
+        assert!("some/#/topic".parse::<TopicFilter>().is_err());
+        assert!("some+/topic".parse::<TopicFilter>().is_err());
+    }
 
     #[test]
     fn test_nonwild_topic_filter() {
