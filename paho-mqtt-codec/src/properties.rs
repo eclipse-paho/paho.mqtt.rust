@@ -198,7 +198,11 @@ pub(crate) enum PropertyValue {
 }
 
 impl PropertyType {
-    /// Gets the any::TypeId that corresponds to the property type.
+    /// Gets the [`TypeId`] of the Rust type that holds a value of this wire
+    /// type.
+    ///
+    /// `U32` and `VarInt` both give the [`TypeId`] of `u32`, since both are
+    /// read as one.
     pub fn type_of(&self) -> TypeId {
         match *self {
             Self::Byte => TypeId::of::<u8>(),
@@ -3246,6 +3250,28 @@ mod tests {
         let mut set = alloc::collections::BTreeSet::new();
         assert!(set.insert(PropertyType::U32));
         assert!(!set.insert(PropertyType::U32));
+    }
+
+    /// Each wire type names the Rust type its values are held in. The two
+    /// 32-bit forms share `u32`, and every other type is distinct.
+    #[test]
+    fn test_property_type_type_of() {
+        use PropertyType as T;
+
+        assert_eq!(T::Byte.type_of(), TypeId::of::<u8>());
+        assert_eq!(T::U16.type_of(), TypeId::of::<u16>());
+        assert_eq!(T::U32.type_of(), TypeId::of::<u32>());
+        assert_eq!(T::VarInt.type_of(), TypeId::of::<u32>());
+        assert_eq!(T::Binary.type_of(), TypeId::of::<Bytes>());
+        assert_eq!(T::String.type_of(), TypeId::of::<String>());
+        assert_eq!(T::StringPair.type_of(), TypeId::of::<(String, String)>());
+
+        let distinct = [T::Byte, T::U16, T::U32, T::Binary, T::String, T::StringPair];
+        for (i, a) in distinct.iter().enumerate() {
+            for b in &distinct[i + 1..] {
+                assert_ne!(a.type_of(), b.type_of(), "{a:?} and {b:?}");
+            }
+        }
     }
 
     // ---- per-property typed accessors ----
