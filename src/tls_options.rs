@@ -439,6 +439,15 @@ impl TlsOptionsBuilder {
     /// Use this when the broker's certificate comes from a private CA given
     /// with [`trust_store`](Self::trust_store) or [`ca_path`](Self::ca_path),
     /// so that a certificate from any public CA is not accepted as well.
+    ///
+    /// The default certificates are the system's. On Linux and the BSDs,
+    /// both TLS backends look first at the files named by the
+    /// `SSL_CERT_FILE` and `SSL_CERT_DIR` environment variables and then in
+    /// the places those systems usually keep them, such as `/etc/ssl/certs`,
+    /// so a static binary finds them as a dynamically linked one does; a
+    /// container with no CA certificates installed has none to find. On
+    /// macOS and Windows, the rustls backend reads the operating system's
+    /// certificate store.
     pub fn disable_default_trust_store(&mut self, disable: bool) -> &mut Self {
         self.0.disable_default_trust_store = disable;
         self

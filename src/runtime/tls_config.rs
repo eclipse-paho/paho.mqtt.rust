@@ -33,6 +33,8 @@
 use openssl::ssl::{
     SslConnector, SslFiletype, SslMethod, SslRef, SslVerifyMode, SslVersion as OpenSslProtoVersion,
 };
+#[cfg(all(feature = "openssl", not(feature = "tls")))]
+use openssl::x509::store::X509StoreBuilder;
 #[cfg(any(feature = "tls", feature = "smol-tls"))]
 use std::sync::Arc as StdArc;
 
@@ -472,9 +474,26 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
         SslVerifyMode::NONE
     });
 
-    // System CA certificates
-    if !tls.disable_default_trust_store {
-        builder.set_default_verify_paths().map_err(config_err)?;
+    // System CA certificates. `SslConnector::builder` has already loaded
+    // OpenSSL's defaults, so turning them off means replacing the store with
+    // an empty one, before the explicit trust store below is added to it.
+    //
+    // Those defaults are the directory OpenSSL was built with (or
+    // `SSL_CERT_FILE` / `SSL_CERT_DIR`), which for a vendored, static build
+    // is `/usr/local/ssl` and holds nothing on most systems. So also load
+    // what `openssl-probe` finds in the usual places, as the rustls backend
+    // does through `rustls-native-certs`. A certificate loaded twice is
+    // harmless, and the probed paths exist, so a failure to load one is
+    // ignored: the handshake reports a missing root plainly enough.
+    if tls.disable_default_trust_store {
+        let empty = X509StoreBuilder::new().map_err(config_err)?.build();
+        builder.set_cert_store(empty);
+    } else {
+        let probe = openssl_probe::probe();
+        if probe.cert_file.is_some() || probe.cert_dir.is_some() {
+            let _ = builder
+                .load_verify_locations(probe.cert_file.as_deref(), probe.cert_dir.as_deref());
+        }
     }
 
     // Explicit CA certificate file
@@ -660,5 +679,65 @@ mod tests {
             kind_of(io::ErrorKind::ConnectionReset.into()),
             HandshakeFailed
         );
+    }
+}
+
+#[cfg(all(test, feature = "openssl", not(feature = "tls")))]
+mod openssl_tests {
+    use super::*;
+    use std::io::Write;
+
+    // The number of objects in the connector's certificate store. Roots from
+    // a file are loaded into the store at once; a directory is only searched
+    // during a handshake, so it adds nothing here.
+    #[allow(deprecated)] // `all_certificates` needs OpenSSL 3; nothing mutates the store
+    fn cert_store_len(connector: &SslConnector) -> usize {
+        connector.context().cert_store().objects().len()
+    }
+
+    // Wherever the system keeps a CA bundle, the default trust store holds
+    // its roots, whatever directory OpenSSL was built to look in. A vendored
+    // OpenSSL looks only in `/usr/local/ssl`, which most systems lack, so
+    // without the probe this would be empty there. (Under `cargo test` it
+    // passes either way: Cargo exports `SSL_CERT_FILE` and `SSL_CERT_DIR` to
+    // the tests it runs, and OpenSSL's defaults honour them.)
+    #[test]
+    fn test_default_trust_store_finds_the_system_bundle() {
+        if openssl_probe::probe().cert_file.is_none() {
+            return; // no system bundle to find
+        }
+        let connector = make_openssl_config(&crate::TlsOptions::default()).unwrap();
+        assert!(cert_store_len(&connector) > 0);
+    }
+
+    // With the default trust store disabled, nothing is loaded, though
+    // `SslConnector::builder` loads OpenSSL's defaults on its own and the
+    // environment under `cargo test` points them at the system bundle.
+    #[test]
+    fn test_disabled_default_trust_store_is_empty() {
+        let tls = crate::TlsOptionsBuilder::new()
+            .disable_default_trust_store(true)
+            .finalize();
+        let connector = make_openssl_config(&tls).unwrap();
+        assert_eq!(cert_store_len(&connector), 0);
+    }
+
+    // With the defaults disabled, an explicit trust store is all there is.
+    #[test]
+    fn test_disabled_default_trust_store_keeps_the_trust_store() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let ca = rcgen::CertificateParams::new(vec!["test-ca".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(ca.pem().as_bytes()).unwrap();
+
+        let tls = crate::TlsOptionsBuilder::new()
+            .disable_default_trust_store(true)
+            .trust_store(file.path())
+            .finalize();
+        let connector = make_openssl_config(&tls).unwrap();
+        assert_eq!(cert_store_len(&connector), 1);
     }
 }

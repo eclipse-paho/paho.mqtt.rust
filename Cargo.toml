@@ -29,7 +29,7 @@ smol = ["dep:smol", "_runtime"]
 smol-tls = ["smol", "dep:futures-rustls", "dep:rustls", "dep:rustls-pemfile", "dep:rustls-native-certs"]
 smol-websocket = ["smol", "dep:async-tungstenite"]
 tls = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pemfile", "dep:rustls-native-certs", "tokio"]
-openssl = ["dep:openssl", "dep:tokio-openssl", "tokio"]
+openssl = ["dep:openssl", "dep:openssl-probe", "dep:tokio-openssl", "tokio"]
 openssl-vendored = ["openssl", "openssl/vendored"]
 websocket = ["dep:tokio-tungstenite", "tokio"]
 serde = ["dep:serde", "paho-mqtt-codec/serde", "bytes/serde"]
@@ -75,6 +75,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "loggi
 rustls-pemfile = { version = "2", optional = true }
 rustls-native-certs = { version = "0.7", optional = true }
 openssl = { version = "0.10", optional = true }
+openssl-probe = { version = "0.1", optional = true }
 tokio-openssl = { version = "0.6", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 
