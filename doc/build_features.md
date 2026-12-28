@@ -165,6 +165,11 @@ paho-mqtt = { version = "2.0", default-features = false, features = ["tokio", "t
 
 The two offer the same TLS 1.2 and 1.3 cipher suites under the same names, which is what `TlsOptions::enabled_cipher_suites` takes. aws-lc-rs also offers the post-quantum hybrid key exchange X25519MLKEM768, and prefers it; ring has no post-quantum key exchange. For that reason rustls 0.23.48 deprecated `rustls::crypto::ring::default_provider()`, naming no replacement. The provider still works and the client still offers it, but choose `aws-lc` where a recorded TLS session must stay confidential against a future quantum computer.
 
+The two differ in other ways that can matter:
+
+- **P-521.** ring has no P-521 (secp521r1), so with it a server certificate signed with a P-521 key is refused, and a P-521 client key can't be used. aws-lc-rs has both. P-256 and P-384, the usual curves, work with either.
+- **The first packet.** With aws-lc-rs, the client's first handshake message (the ClientHello) carries a post-quantum key share and is about 1.5 KB, against about 300 bytes with ring. It no longer fits in one TCP segment on an ordinary network, which some old firewalls and middleboxes handle badly, stalling or dropping the handshake. ring avoids it.
+
 ### `fips`
 
 `fips` builds aws-lc-rs with `aws-lc-fips-sys`, its FIPS-validated cryptographic module, through rustls's own `fips` feature, and the client uses `rustls::crypto::default_fips_provider()`. That provider offers only FIPS-approved algorithms:

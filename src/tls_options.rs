@@ -382,6 +382,11 @@ impl TlsOptionsBuilder {
     /// `openssl req -x509` makes by default, which is accepted only because
     /// it is here, or in [`ca_path`](Self::ca_path). Its name and dates are
     /// still checked.
+    ///
+    /// rustls refuses an X.509 version 1 certificate, one with no
+    /// extensions, as some old brokers still have; OpenSSL accepts one as
+    /// the server's certificate. Such a certificate has to be reissued to
+    /// work with rustls.
     pub fn trust_store<P>(&mut self, trust_store: P) -> &mut Self
     where
         P: AsRef<Path>,
@@ -507,6 +512,12 @@ impl TlsOptionsBuilder {
     ///
     /// See [`TlsOptions::verify`]; defaults to `true`, and turning it off
     /// keeps chain verification but drops the identity check.
+    ///
+    /// The name is looked for in the certificate's Subject Alternative
+    /// Names. rustls ignores the Common Name, so a certificate that names
+    /// the host only there, as some older brokers' do, is refused, as
+    /// RFC 6125 §6.4.4 advises; OpenSSL falls back to the Common Name.
+    /// Turning this off accepts such a certificate with either backend.
     pub fn verify(&mut self, on: bool) -> &mut Self {
         self.0.verify = on;
         self

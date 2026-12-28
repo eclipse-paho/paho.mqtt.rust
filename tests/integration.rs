@@ -2920,6 +2920,26 @@ mod tls_verify {
         assert!(e.message().contains("CA:FALSE"), "{e}");
     }
 
+    /// A host name may end in a dot, as a fully qualified name does
+    /// (RFC 1034 §3.1), and is matched against the certificate without it,
+    /// with either backend. OpenSSL used to refuse it as a mismatch.
+    #[test]
+    fn test_tls_host_name_with_a_trailing_dot() {
+        let certs = common::TestCerts::new("localhost");
+        // `localhost.` resolves to ::1.
+        let broker = common::spawn_tls_broker_on("[::1]:0", &certs, accepting);
+        let port = broker.uri.rsplit(':').next().unwrap();
+        connect_with(
+            &certs,
+            &format!("ssl://localhost.:{port}"),
+            true,
+            true,
+            true,
+        )
+        .expect("localhost. should match a certificate for localhost");
+        broker.join();
+    }
+
     /// With `verify(false)` the chain is still checked but the name is not,
     /// so the same connection succeeds.
     #[test]

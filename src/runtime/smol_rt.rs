@@ -226,7 +226,6 @@ impl Sleep for SmolSleep {
     }
 }
 
-/// Bytes read from the transport per `read_buf` call.
 /// The read half of a connection, with the buffer its reads land in.
 ///
 /// `futures::io::AsyncRead` reads into an initialized `&mut [u8]`, so this
@@ -365,8 +364,8 @@ impl Backend for SmolBackend {
     }
 
     /// `futures::io::AsyncRead` only reads into an initialised slice, so
-    /// read into a stack buffer and append; `buf` is untouched until the read
-    /// completes, which keeps this cancel-safe.
+    /// read into the connection's own buffer and append; `buf` is untouched
+    /// until the read completes, which keeps this cancel-safe.
     async fn read_buf(reader: &mut Self::Reader, buf: &mut BytesMut) -> io::Result<usize> {
         let SmolReader { half, scratch } = reader;
         let n = half.read(scratch).await?;

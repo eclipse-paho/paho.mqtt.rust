@@ -1011,6 +1011,15 @@ pub(crate) fn openssl_ssl_for(
     if host.contains('\0') {
         return Err(invalid(&"it holds a NUL character"));
     }
+    // A fully qualified name may end in a dot (RFC 1034 §3.1), which
+    // neither SNI (RFC 6066 §3) nor a certificate carries. OpenSSL would
+    // send it and match the certificate against it, and so refuse every
+    // certificate; rustls drops it, and so does this.
+    let host = match host.strip_suffix('.') {
+        Some("") => return Err(invalid(&"it is empty")),
+        Some(name) => name,
+        None => host,
+    };
     let mut config = connector.configure().map_err(config_err)?;
     config.set_verify_hostname(tls.enable_server_cert_auth && tls.verify);
     config.into_ssl(host).map_err(|e| invalid(&e))

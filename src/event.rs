@@ -66,6 +66,12 @@ pub enum DisconnectCause {
     /// server closing the socket without a DISCONNECT, a keep-alive timeout,
     /// or a protocol violation by either side. The error says which.
     ///
+    /// A server that closes the socket is [`Error::Disconnected`]. Over
+    /// TLS with rustls, that holds only if it closed the TLS session first
+    /// (a `close_notify`, RFC 8446 §6.1); one that just closes the socket
+    /// is an [`Error::Io`] of kind `UnexpectedEof`, which says so. OpenSSL
+    /// reports both as [`Error::Disconnected`].
+    ///
     /// Shared behind an [`Arc`] since [`Error`] is not `Clone`, and every
     /// consumer receives the cause.
     Error(Arc<Error>),
