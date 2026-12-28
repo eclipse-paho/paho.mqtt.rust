@@ -141,8 +141,12 @@ pub struct ScriptedBroker {
     pub uri: String,
     received: Arc<Mutex<Vec<Packet>>>,
     ending: Arc<Mutex<Option<Ending>>>,
+    negotiated: Arc<Mutex<Option<Negotiated>>>,
     handle: Option<JoinHandle<()>>,
 }
+
+/// The TLS version and cipher suite a TLS test broker negotiated.
+pub type Negotiated = (rustls::ProtocolVersion, rustls::CipherSuite);
 
 /// What the broker read after a client's DISCONNECT, which tells how the
 /// client closed the connection.
@@ -191,6 +195,12 @@ impl ScriptedBroker {
         }
     }
 
+    /// The TLS version and cipher suite negotiated with the client, once a
+    /// TLS broker's handshake has finished.
+    pub fn negotiated(&self) -> Option<Negotiated> {
+        *self.negotiated.lock().unwrap()
+    }
+
     /// Waits for the broker thread to finish, and returns what it read
     /// after the client's DISCONNECT on the last connection that sent one.
     pub fn join_ending(self) -> Option<Ending> {
@@ -231,6 +241,7 @@ where
     let recorded = Arc::clone(&received);
     let ending = Arc::new(Mutex::new(None));
     let ended = Arc::clone(&ending);
+    let negotiated = Arc::default();
 
     let handle = std::thread::spawn(move || {
         for conn in 0..max_conns {
@@ -247,6 +258,7 @@ where
         uri,
         received,
         ending,
+        negotiated,
         handle: Some(handle),
     }
 }
@@ -329,6 +341,9 @@ fn serve_connection<S, F>(
 pub struct TestCerts {
     /// PEM file holding the CA certificate, for `TlsOptions::trust_store`.
     pub ca_file: tempfile::TempPath,
+    /// PEM file holding the intermediate CA certificate, which the CA
+    /// signed.
+    pub intermediate_file: tempfile::TempPath,
     /// PEM file holding a client certificate signed by the same CA, for
     /// `TlsOptions::key_store`.
     pub client_cert_file: tempfile::TempPath,
@@ -370,6 +385,13 @@ impl TestCerts {
         })
     }
 
+    /// As [`new`](Self::new), with the server certificate signed by the
+    /// intermediate CA rather than by the CA itself. The broker sends it
+    /// alone, without the intermediate.
+    pub fn from_intermediate(server_name: &str) -> Self {
+        Self::build(server_name, true, |_| {})
+    }
+
     /// As [`new`](Self::new), with a server certificate that is not valid yet.
     pub fn not_yet_valid(server_name: &str) -> Self {
         Self::with_server_params(server_name, |params| {
@@ -379,6 +401,16 @@ impl TestCerts {
 
     fn with_server_params(
         server_name: &str,
+        adjust: impl FnOnce(&mut rcgen::CertificateParams),
+    ) -> Self {
+        Self::build(server_name, false, adjust)
+    }
+
+    /// The certificates; with `from_intermediate`, the server's is signed by
+    /// the intermediate CA rather than by the CA itself.
+    fn build(
+        server_name: &str,
+        from_intermediate: bool,
         adjust: impl FnOnce(&mut rcgen::CertificateParams),
     ) -> Self {
         use rcgen::{
@@ -400,13 +432,29 @@ impl TestCerts {
         let ca_cert = ca_params.clone().self_signed(&ca_key).unwrap();
         let issuer = Issuer::new(ca_params, ca_key);
 
+        // An intermediate CA, which the CA signed.
+        let mut int_params = CertificateParams::new(Vec::new()).unwrap();
+        int_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        int_params
+            .distinguished_name
+            .push(DnType::CommonName, "paho-rust-v2 test intermediate CA");
+        int_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let int_key = KeyPair::generate().unwrap();
+        let int_cert = int_params.clone().signed_by(&int_key, &issuer).unwrap();
+        let int_issuer = Issuer::new(int_params, int_key);
+
         let mut params = CertificateParams::new(vec![server_name.to_string()]).unwrap();
         params
             .distinguished_name
             .push(DnType::CommonName, server_name);
         adjust(&mut params);
         let key = KeyPair::generate().unwrap();
-        let cert = params.signed_by(&key, &issuer).unwrap();
+        let server_issuer = if from_intermediate {
+            &int_issuer
+        } else {
+            &issuer
+        };
+        let cert = params.signed_by(&key, server_issuer).unwrap();
 
         // A client certificate from the same CA, for mutual TLS.
         let mut client_params = CertificateParams::new(Vec::new()).unwrap();
@@ -419,16 +467,7 @@ impl TestCerts {
             .signed_by(&client_key, &issuer)
             .unwrap();
 
-        // An intermediate CA, and a client certificate it signed.
-        let mut int_params = CertificateParams::new(Vec::new()).unwrap();
-        int_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        int_params
-            .distinguished_name
-            .push(DnType::CommonName, "paho-rust-v2 test intermediate CA");
-        int_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let int_key = KeyPair::generate().unwrap();
-        let int_cert = int_params.clone().signed_by(&int_key, &issuer).unwrap();
-        let int_issuer = Issuer::new(int_params, int_key);
+        // A client certificate the intermediate signed.
         let chain_key = KeyPair::generate().unwrap();
         let chain_cert = client_params.signed_by(&chain_key, &int_issuer).unwrap();
 
@@ -441,6 +480,7 @@ impl TestCerts {
 
         Self {
             ca_file: write(ca_cert.pem()),
+            intermediate_file: write(int_cert.pem()),
             client_cert_file: write(client_cert.pem()),
             client_key_file: write(client_key.serialize_pem()),
             client_chain_file: write(chain_cert.pem() + &int_cert.pem()),
@@ -525,6 +565,19 @@ where
     )
 }
 
+/// As [`spawn_tls_broker`], speaking only the TLS `versions` given.
+#[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
+pub fn spawn_tls_broker_versions<F>(
+    certs: &TestCerts,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    handler: F,
+) -> ScriptedBroker
+where
+    F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
+{
+    spawn_tls_broker_with("127.0.0.1:0", certs, versions, None, handler)
+}
+
 /// As [`spawn_tls_broker`], listening on `bind`; `"[::1]:0"` gives a URI
 /// with an IPv6 literal, `tls://[::1]:port`.
 #[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
@@ -556,6 +609,8 @@ where
     let recorded = Arc::clone(&received);
     let ending = Arc::new(Mutex::new(None));
     let ended = Arc::clone(&ending);
+    let negotiated = Arc::new(Mutex::new(None));
+    let recorded_tls = Arc::clone(&negotiated);
 
     let builder = rustls::ServerConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(versions)
@@ -580,7 +635,18 @@ where
         let Ok(conn) = rustls::ServerConnection::new(cfg) else {
             return;
         };
-        let tls = rustls::StreamOwned::new(conn, sock);
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        // The handshake is finished first, so that what it negotiated can be
+        // recorded. A refusal still sends its alert.
+        while tls.conn.is_handshaking() {
+            if tls.conn.complete_io(&mut tls.sock).is_err() {
+                return;
+            }
+        }
+        *recorded_tls.lock().unwrap() = tls
+            .conn
+            .protocol_version()
+            .zip(tls.conn.negotiated_cipher_suite().map(|s| s.suite()));
         let mut h = move |p: &Packet, _: usize| Reply::from(handler(p));
         serve_connection(tls, 0, &recorded, &ended, &mut h);
     });
@@ -589,6 +655,7 @@ where
         uri,
         received,
         ending,
+        negotiated,
         handle: Some(handle),
     }
 }
@@ -814,6 +881,7 @@ where
             uri: uri.clone(),
             received,
             ending,
+            negotiated: Arc::default(),
             handle: Some(handle),
         },
         uri,

@@ -33,7 +33,7 @@
 use openssl::{
     pkey::{PKey, Private},
     ssl::{SslConnector, SslMethod, SslRef, SslVerifyMode, SslVersion as OpenSslProtoVersion},
-    x509::{X509, store::X509StoreBuilder},
+    x509::{X509, store::X509StoreBuilder, verify::X509VerifyFlags},
 };
 #[cfg(all(feature = "openssl", not(feature = "tls")))]
 use std::path::Path;
@@ -386,7 +386,7 @@ fn filter_cipher_suites(
 /// * `private_key_password` — **not supported** by rustls; returns an error
 ///   if set.
 /// * `enable_server_cert_auth` — when `false`, installs [`NoCertVerifier`].
-/// * `version` — selects allowed TLS protocol versions; TLS 1.0 and 1.1
+/// * `version` — the lowest allowed TLS protocol version; TLS 1.0 and 1.1
 ///   are not supported by rustls and fall back to TLS 1.2 with a warning.
 /// * `enabled_cipher_suites` — colon/comma list of rustls suite names;
 ///   empty string keeps all defaults.
@@ -462,6 +462,7 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
             );
             &[&rustls::version::TLS12, &rustls::version::TLS13]
         }
+        TlsVersion::Tls1_3 => &[&rustls::version::TLS13],
     };
 
     // ---- Config builder ----
@@ -540,7 +541,8 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
 ///   with none set is refused rather than prompted for.
 /// * `enable_server_cert_auth` — when `false`, disables peer verification.
 /// * `version` — minimum TLS protocol version.
-/// * `enabled_cipher_suites` — OpenSSL cipher list string (TLS 1.2 and below).
+/// * `enabled_cipher_suites` — TLS 1.3 suite names and an OpenSSL cipher
+///   list, in one string; see [`split_cipher_suites`].
 /// * `protos` — ALPN protocol list.
 /// * `disable_default_trust_store` — when `true`, skips loading system CA.
 ///
@@ -611,25 +613,52 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
         }
     }
 
-    // Cipher suite list (OpenSSL format, applies to TLS 1.2 and below).
+    // Minimum TLS protocol version
+    let mut min_ver = match tls.version {
+        crate::TlsVersion::Tls1_0 => OpenSslProtoVersion::TLS1,
+        crate::TlsVersion::Tls1_1 => OpenSslProtoVersion::TLS1_1,
+        crate::TlsVersion::Tls1_3 => OpenSslProtoVersion::TLS1_3,
+        crate::TlsVersion::Default | crate::TlsVersion::Tls1_2 => OpenSslProtoVersion::TLS1_2,
+    };
+
+    // Cipher suites. OpenSSL takes those of TLS 1.3 and those of earlier
+    // versions in two separate lists, so one string is split between them:
+    // the TLS 1.3 suites by name, the rest as an OpenSSL cipher list.
     // `TlsOptions::check` refuses a NUL at connect; the `openssl` crate
     // would panic on one, so it is refused here too.
     if !tls.enabled_cipher_suites.is_empty() {
         if tls.enabled_cipher_suites.contains('\0') {
             return Err(config_err("the cipher suite list holds a NUL character"));
         }
-        builder
-            .set_cipher_list(&tls.enabled_cipher_suites)
-            .map_err(config_err)?;
+        let (tls13, older) = split_cipher_suites(&tls.enabled_cipher_suites);
+        if !tls13.is_empty() {
+            builder
+                .set_ciphersuites(&tls13.join(":"))
+                .map_err(config_err)?;
+        }
+        if !older.is_empty() {
+            builder
+                .set_cipher_list(&older.join(":"))
+                .map_err(config_err)?;
+        } else if !tls13.is_empty() {
+            // Only TLS 1.3 suites were named, which nothing older can use.
+            min_ver = OpenSslProtoVersion::TLS1_3;
+        }
+        // With no TLS 1.3 suite named, TLS 1.3 keeps its default suites.
+        // Turning it off instead would quietly take every caller with a
+        // list such as "HIGH:!aNULL" down to TLS 1.2.
     }
+    builder
+        .set_min_proto_version(Some(min_ver))
+        .map_err(config_err)?;
 
-    // Minimum TLS protocol version
-    let min_ver = match tls.version {
-        crate::TlsVersion::Default | crate::TlsVersion::Tls1_2 => Some(OpenSslProtoVersion::TLS1_2),
-        crate::TlsVersion::Tls1_0 => Some(OpenSslProtoVersion::TLS1),
-        crate::TlsVersion::Tls1_1 => Some(OpenSslProtoVersion::TLS1_1),
-    };
-    builder.set_min_proto_version(min_ver).map_err(config_err)?;
+    // Any certificate in the trust store is a trust anchor, not only a
+    // self-signed root, as with rustls: trusting an intermediate CA alone
+    // accepts the certificates it issued.
+    builder
+        .verify_param_mut()
+        .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
+        .map_err(config_err)?;
 
     // Client certificate and private key. Both are read by us rather than
     // by OpenSSL from a path: OpenSSL's own loader sends only the first
@@ -683,6 +712,38 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
     }
 
     Ok(builder.build())
+}
+
+/// The names of the TLS 1.3 cipher suites (RFC 8446 §B.4), which OpenSSL
+/// takes apart from those of earlier versions.
+#[cfg(all(feature = "openssl", not(feature = "tls")))]
+const TLS13_SUITES: [&str; 5] = [
+    "TLS_AES_128_GCM_SHA256",
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_CHACHA20_POLY1305_SHA256",
+    "TLS_AES_128_CCM_SHA256",
+    "TLS_AES_128_CCM_8_SHA256",
+];
+
+/// Splits a cipher suite list, separated by `:`, `,`, or spaces, into the
+/// TLS 1.3 suites, named in any case, and everything else, which is left to
+/// OpenSSL's cipher list syntax.
+///
+/// The TLS 1.3 names are recognised here rather than by OpenSSL, which
+/// ignores a name it doesn't know as long as another is good. A name that
+/// isn't one of them goes to the cipher list, where OpenSSL treats it the
+/// same way.
+#[cfg(all(feature = "openssl", not(feature = "tls")))]
+fn split_cipher_suites(spec: &str) -> (Vec<&'static str>, Vec<&str>) {
+    let mut tls13 = Vec::new();
+    let mut older = Vec::new();
+    for name in spec.split([':', ',', ' ', '\t']).filter(|s| !s.is_empty()) {
+        match TLS13_SUITES.iter().find(|s| s.eq_ignore_ascii_case(name)) {
+            Some(s) => tls13.push(*s),
+            None => older.push(name),
+        }
+    }
+    (tls13, older)
 }
 
 /// Reads every certificate in a PEM file.
@@ -1110,6 +1171,44 @@ mod openssl_tests {
             .finalize();
         let connector = make_openssl_config(&tls).unwrap();
         assert_eq!(cert_store_len(&connector), 1);
+    }
+
+    // One list is split between OpenSSL's two: TLS 1.3 suites, in any case
+    // and with any of the separators, and the rest, kept as written.
+    #[test]
+    fn test_split_cipher_suites() {
+        let (tls13, older) =
+            split_cipher_suites("tls_aes_256_gcm_sha384:HIGH, !aNULL TLS_CHACHA20_POLY1305_SHA256");
+        assert_eq!(
+            tls13,
+            ["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"]
+        );
+        assert_eq!(older, ["HIGH", "!aNULL"]);
+
+        // A name that only looks like a TLS 1.3 suite is the cipher list's.
+        let (tls13, older) = split_cipher_suites("TLS_AES_999_SHA:");
+        assert!(tls13.is_empty());
+        assert_eq!(older, ["TLS_AES_999_SHA"]);
+    }
+
+    // A list where nothing matches is refused, whether or not its names
+    // look like TLS 1.3 suites; one of each builds.
+    #[test]
+    fn test_cipher_suites_must_match_something() {
+        let opts = |suites: &str| {
+            crate::TlsOptionsBuilder::new()
+                .enabled_cipher_suites(suites)
+                .finalize()
+        };
+        for bad in [
+            "TLS_AES_999_SHA",
+            "NO-SUCH-CIPHER",
+            "TLS_AES_999_SHA:NO-SUCH",
+        ] {
+            config_msg(make_openssl_config(&opts(bad)));
+        }
+        make_openssl_config(&opts("TLS_AES_128_GCM_SHA256")).unwrap();
+        make_openssl_config(&opts("ECDHE-ECDSA-AES128-GCM-SHA256")).unwrap();
     }
 
     // A NUL in the host name, which goes out as the server name, is an

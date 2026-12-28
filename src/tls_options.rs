@@ -32,11 +32,18 @@ use crate::{AsyncClient, TlsError, TlsErrorCallback};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-/// The TLS versions that can be requested.
+/// The lowest TLS version a connection may use.
+///
+/// The newest version both ends support is negotiated, so this sets a floor,
+/// not the version.
+///
+/// The enum is `#[non_exhaustive]`, so that a later TLS version can be added
+/// without a breaking change: a `match` on it needs a wildcard arm.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TlsVersion {
-    /// The default library TLS version
+    /// The library's default, TLS 1.2.
     #[default]
     Default,
     /// TLS version 1.0
@@ -45,6 +52,8 @@ pub enum TlsVersion {
     Tls1_1,
     /// TLS version 1.2
     Tls1_2,
+    /// TLS version 1.3: a server that offers only TLS 1.2 is refused.
+    Tls1_3,
 }
 
 // The v1.x spellings of the version variants.
@@ -109,7 +118,7 @@ pub struct TlsOptions {
     /// *any* issuer, which also makes [`verify`](Self::verify) irrelevant;
     /// it exists for test rigs, not for production.
     pub enable_server_cert_auth: bool,
-    /// The TLS version to use.
+    /// The lowest TLS version to use; see [`TlsVersion`].
     pub version: TlsVersion,
     /// Whether the broker's certificate must name the host connected to.
     ///
@@ -421,13 +430,13 @@ impl TlsOptionsBuilder {
         self
     }
 
-    /// The TLS version to use.
+    /// The lowest TLS version to use; see [`TlsVersion`].
     pub fn version(&mut self, ver: TlsVersion) -> &mut Self {
         self.0.version = ver;
         self
     }
 
-    /// The TLS version to use.
+    /// The lowest TLS version to use.
     ///
     /// The v1.x name of [`version()`](Self::version).
     #[deprecated(since = "2.0.0", note = "renamed to `version`")]

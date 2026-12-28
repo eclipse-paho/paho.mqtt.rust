@@ -2717,6 +2717,161 @@ mod tls_verify {
         assert_eq!(broker.join_ending(), Some(common::Ending::Eof));
     }
 
+    /// Connects with `tls` to `broker`, trusting the test CA and waiving the
+    /// name check, and gives the result with what the broker negotiated.
+    fn connect_negotiated(
+        certs: &common::TestCerts,
+        broker: common::ScriptedBroker,
+        tls: &mut mqtt::TlsOptionsBuilder,
+    ) -> (
+        mqtt::Result<mqtt::ConnectResponse>,
+        Option<common::Negotiated>,
+    ) {
+        let tls = tls
+            .trust_store(certs.ca_path())
+            .verify(false) // the certificate names broker.invalid, we dial 127.0.0.1
+            .finalize();
+        let opts = mqtt::ConnectOptionsBuilder::new()
+            .tls_options(tls)
+            .connect_timeout(Duration::from_secs(5))
+            .finalize();
+        let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+        let res = cli.connect(opts).wait_for(TIMEOUT);
+        let negotiated = broker.negotiated();
+        if res.is_ok() {
+            cli.disconnect(None).wait().ok();
+            broker.join();
+        }
+        (res, negotiated)
+    }
+
+    /// `TlsVersion` is the lowest version allowed: TLS 1.3 can be required,
+    /// and a server offering only TLS 1.2 is then refused, while asking for
+    /// 1.2 still gets 1.3 from a server that has it.
+    #[test]
+    fn test_tls_version_is_a_floor() {
+        use mqtt::TlsVersion;
+        use rustls::ProtocolVersion::{TLSv1_2, TLSv1_3};
+        let tls12_only: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+
+        let certs = common::TestCerts::new("broker.invalid");
+        for (version, broker_versions, want) in [
+            (TlsVersion::Tls1_3, rustls::DEFAULT_VERSIONS, Some(TLSv1_3)),
+            (TlsVersion::Tls1_2, rustls::DEFAULT_VERSIONS, Some(TLSv1_3)),
+            (TlsVersion::Default, tls12_only, Some(TLSv1_2)),
+            (TlsVersion::Tls1_3, tls12_only, None),
+        ] {
+            let broker = common::spawn_tls_broker_versions(&certs, broker_versions, accepting);
+            let mut tls = mqtt::TlsOptionsBuilder::new();
+            tls.version(version);
+            let (res, negotiated) = connect_negotiated(&certs, broker, &mut tls);
+            match want {
+                Some(v) => {
+                    res.unwrap_or_else(|e| panic!("{version:?}: {e}"));
+                    assert_eq!(negotiated.map(|n| n.0), Some(v), "{version:?}");
+                }
+                None => assert!(tls_kind(&res).is_some(), "{version:?}: {res:?}"),
+            }
+        }
+    }
+
+    /// Cipher suites for TLS 1.3 and for TLS 1.2 can be named together, in
+    /// the backend's own names. Naming only TLS 1.3 suites requires TLS 1.3.
+    #[test]
+    fn test_tls_cipher_suites_for_both_versions() {
+        use rustls::CipherSuite::*;
+        use rustls::ProtocolVersion::{TLSv1_2, TLSv1_3};
+        let tls12_only: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+
+        // (TLS 1.3 suite, TLS 1.2 suite) in the backend's names.
+        #[cfg(all(feature = "openssl", not(feature = "tls")))]
+        let (aes256, chacha, ecdsa) = (
+            "TLS_AES_256_GCM_SHA384",
+            "TLS_CHACHA20_POLY1305_SHA256",
+            "ECDHE-ECDSA-AES128-GCM-SHA256",
+        );
+        #[cfg(any(feature = "tls", feature = "smol-tls"))]
+        let (aes256, chacha, ecdsa) = (
+            "TLS13_AES_256_GCM_SHA384",
+            "TLS13_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        );
+        let mixed = format!("{ecdsa}:{chacha}");
+
+        let certs = common::TestCerts::new("broker.invalid");
+        for (suites, broker_versions, want) in [
+            (
+                aes256,
+                rustls::DEFAULT_VERSIONS,
+                Some((TLSv1_3, TLS13_AES_256_GCM_SHA384)),
+            ),
+            (aes256, tls12_only, None),
+            (
+                mixed.as_str(),
+                rustls::DEFAULT_VERSIONS,
+                Some((TLSv1_3, TLS13_CHACHA20_POLY1305_SHA256)),
+            ),
+            (
+                mixed.as_str(),
+                tls12_only,
+                Some((TLSv1_2, TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)),
+            ),
+        ] {
+            let broker = common::spawn_tls_broker_versions(&certs, broker_versions, accepting);
+            let mut tls = mqtt::TlsOptionsBuilder::new();
+            tls.enabled_cipher_suites(suites);
+            let (res, negotiated) = connect_negotiated(&certs, broker, &mut tls);
+            match want {
+                Some(n) => {
+                    res.unwrap_or_else(|e| panic!("{suites}: {e}"));
+                    assert_eq!(negotiated, Some(n), "{suites}");
+                }
+                None => assert!(tls_kind(&res).is_some(), "{suites}: {res:?}"),
+            }
+        }
+    }
+
+    /// With OpenSSL, a list naming no TLS 1.3 suite leaves TLS 1.3 on with
+    /// its default suites, rather than turning it off.
+    #[cfg(all(feature = "openssl", not(feature = "tls")))]
+    #[test]
+    fn test_tls_openssl_cipher_list_keeps_tls13() {
+        let certs = common::TestCerts::new("broker.invalid");
+        let broker = common::spawn_tls_broker(&certs, accepting);
+        let mut tls = mqtt::TlsOptionsBuilder::new();
+        tls.enabled_cipher_suites("ECDHE-ECDSA-AES128-GCM-SHA256");
+        let (res, negotiated) = connect_negotiated(&certs, broker, &mut tls);
+        res.unwrap();
+        assert_eq!(
+            negotiated.map(|n| n.0),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+    }
+
+    /// An intermediate CA alone can be the trust anchor: the broker's
+    /// certificate, which it issued, is accepted, though the chain does not
+    /// reach a self-signed root.
+    #[test]
+    fn test_tls_intermediate_as_trust_anchor() {
+        let certs = common::TestCerts::from_intermediate("broker.invalid");
+        let broker = common::spawn_tls_broker(&certs, accepting);
+        let tls = mqtt::TlsOptionsBuilder::new()
+            .trust_store(&certs.intermediate_file)
+            .disable_default_trust_store(true)
+            .verify(false) // the certificate names broker.invalid, we dial 127.0.0.1
+            .finalize();
+        let opts = mqtt::ConnectOptionsBuilder::new()
+            .tls_options(tls)
+            .connect_timeout(Duration::from_secs(5))
+            .finalize();
+        let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+        cli.connect(opts)
+            .wait_for(TIMEOUT)
+            .expect("the intermediate should be trusted as an anchor");
+        cli.disconnect(None).wait().ok();
+        broker.join();
+    }
+
     /// Turning off certificate authentication altogether accepts anything,
     /// name and chain alike.
     #[test]

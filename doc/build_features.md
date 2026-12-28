@@ -119,7 +119,7 @@ rustls cannot decrypt a password-protected private key, so `TlsOptions::private_
 
 ### `openssl` and `openssl-vendored`
 
-TLS through OpenSSL, for tokio only. `openssl` links the system's OpenSSL, which needs its development headers to build. `openssl-vendored` builds OpenSSL from source instead, which needs a C compiler and Perl, and suits targets without a system OpenSSL, such as Windows, macOS, and the static musl builds [described below](#static-builds-with-musl).
+TLS through OpenSSL, for tokio only. Both need OpenSSL 1.1.1 or later, the first release with TLS 1.3; an older one doesn't build. `openssl` links the system's OpenSSL, which needs its development headers to build. `openssl-vendored` builds OpenSSL from source instead, which needs a C compiler and Perl, and suits targets without a system OpenSSL, such as Windows, macOS, and the static musl builds [described below](#static-builds-with-musl).
 
 OpenSSL is the choice for password-protected private keys, for an organisation-supplied TLS stack, or for OpenSSL 3's own FIPS provider. That provider is configured in OpenSSL, not in this crate.
 
