@@ -540,6 +540,14 @@ impl TlsOptionsBuilder {
     /// container with no CA certificates installed has none to find. On
     /// macOS and Windows, the rustls backend reads the operating system's
     /// certificate store.
+    ///
+    /// They are loaded only when the server's certificate is checked
+    /// ([`enable_server_cert_auth`](Self::enable_server_cert_auth)). Any
+    /// that can't be loaded are logged as warnings and passed over, so they
+    /// fail no connect with a [`trust_store`](Self::trust_store) of its own.
+    /// With rustls, a connect that checks the certificate and is left with
+    /// no CA certificate at all fails with an [`Error::Tls`](crate::Error)
+    /// of kind `Config`, "no trusted CA certificates", saying why.
     pub fn disable_default_trust_store(&mut self, disable: bool) -> &mut Self {
         self.0.disable_default_trust_store = disable;
         self

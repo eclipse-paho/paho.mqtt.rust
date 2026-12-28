@@ -2533,6 +2533,83 @@ mod tls_verify {
         broker.join();
     }
 
+    /// A system CA file that can't be loaded (`SSL_CERT_FILE` naming one
+    /// that doesn't exist) fails no connect that doesn't need it: one with
+    /// its own trust store, or one that checks no certificate. With rustls,
+    /// one with nothing else to trust fails as `Config`, naming the file,
+    /// where it used to fail every connect with `Error::Io`.
+    ///
+    /// The environment belongs to the whole process, so this test runs
+    /// again in a child process with `SSL_CERT_FILE` set, and does its work
+    /// there.
+    #[test]
+    fn test_tls_bad_system_cert_file() {
+        const CHILD: &str = "PAHO_TEST_BAD_SYSTEM_CERT_FILE";
+        const MISSING: &str = "/nonexistent/paho-test-ca.pem";
+
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tls_verify::test_tls_bad_system_cert_file",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("SSL_CERT_FILE", MISSING)
+                .env_remove("SSL_CERT_DIR")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "the child failed:\n{stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        let certs = common::TestCerts::new("broker.invalid");
+        let connect = |uri: &str, tls| {
+            let opts = mqtt::ConnectOptionsBuilder::new()
+                .tls_options(tls)
+                .connect_timeout(Duration::from_secs(5))
+                .finalize();
+            mqtt::AsyncClient::new(uri.to_string())
+                .unwrap()
+                .connect(opts)
+                .wait_for(Duration::from_secs(10))
+        };
+
+        let broker = common::spawn_tls_broker(&certs, accepting);
+        let tls = mqtt::TlsOptionsBuilder::new()
+            .trust_store(certs.ca_path())
+            .verify(false) // the certificate names broker.invalid, we dial 127.0.0.1
+            .finalize();
+        connect(&broker.uri, tls).expect("the trust store should be enough");
+        broker.join();
+
+        let broker = common::spawn_tls_broker(&certs, accepting);
+        let tls = mqtt::TlsOptionsBuilder::new()
+            .enable_server_cert_auth(false)
+            .finalize();
+        connect(&broker.uri, tls).expect("no certificate is checked");
+        broker.join();
+
+        #[cfg(any(feature = "tls", feature = "smol-tls"))]
+        {
+            let res = connect(
+                "ssl://127.0.0.1:1",
+                mqtt::TlsOptionsBuilder::new().finalize(),
+            );
+            let Err(mqtt::Error::Tls(e)) = &res else {
+                panic!("expected a TLS error, got {res:?}");
+            };
+            assert_eq!(e.kind(), mqtt::TlsErrorKind::Config, "{e}");
+            assert!(e.message().starts_with("no trusted CA certificates"), "{e}");
+            assert!(e.message().contains(MISSING), "{e}");
+        }
+    }
+
     /// A password set for a private key that isn't encrypted is ignored,
     /// with either backend, so the same options work with both.
     #[test]

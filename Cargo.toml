@@ -72,9 +72,9 @@ futures-rustls = { version = "0.26", default-features = false, features = ["logg
 async-tungstenite = { version = "0.27", optional = true }
 tokio-tungstenite = { version = "0.24", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"], optional = true }
-rustls-native-certs = { version = "0.7", optional = true }
+rustls-native-certs = { version = "0.8.5", optional = true }
 openssl = { version = "0.10", optional = true }
-openssl-probe = { version = "0.1", optional = true }
+openssl-probe = { version = "0.2", optional = true }
 tokio-openssl = { version = "0.6", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 

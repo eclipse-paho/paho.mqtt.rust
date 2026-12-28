@@ -416,11 +416,19 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
     // ---- Root certificate store ----
     let mut root_store = RootCertStore::empty();
 
-    if !tls.disable_default_trust_store {
-        let native_certs = rustls_native_certs::load_native_certs().map_err(Error::Io)?;
-        for cert in native_certs {
-            let _ = root_store.add(cert);
+    // The system's CA certificates, which only a verifying connect needs.
+    // What can't be loaded is logged and passed over: it would otherwise
+    // fail connects that never use it, such as one with its own trust
+    // store. A verifying connect left with no CA at all fails below,
+    // giving these errors.
+    let mut native_errors = Vec::new();
+    if tls.enable_server_cert_auth && !tls.disable_default_trust_store {
+        let native = rustls_native_certs::load_native_certs();
+        for e in &native.errors {
+            log::warn!("system CA certificates: {e}");
         }
+        root_store.add_parsable_certificates(native.certs);
+        native_errors = native.errors;
     }
 
     if !tls.trust_store.as_os_str().is_empty() {
@@ -463,6 +471,18 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
                 log::debug!("ca_path: passing over {}: no certificate", path.display());
             }
         }
+    }
+
+    if tls.enable_server_cert_auth && root_store.is_empty() {
+        let why = if tls.disable_default_trust_store {
+            "the system's are turned off (disable_default_trust_store)".to_string()
+        } else if native_errors.is_empty() {
+            "the system has none".to_string()
+        } else {
+            let errors: Vec<_> = native_errors.iter().map(|e| e.to_string()).collect();
+            format!("the system's could not be loaded: {}", errors.join("; "))
+        };
+        return Err(config_err(format!("no trusted CA certificates: {why}")));
     }
 
     // ---- Crypto provider (cipher suites) ----
@@ -638,10 +658,12 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
         // can come from `SSL_CERT_FILE` / `SSL_CERT_DIR`, so such a path is
         // passed over.
         let probe = openssl_probe::probe();
-        let utf8 = |p: Option<std::path::PathBuf>| p.filter(|p| p.to_str().is_some());
-        let (file, dir) = (utf8(probe.cert_file), utf8(probe.cert_dir));
-        if file.is_some() || dir.is_some() {
-            let _ = builder.load_verify_locations(file.as_deref(), dir.as_deref());
+        let utf8 = |p: &std::path::PathBuf| p.to_str().is_some();
+        if let Some(file) = probe.cert_file.filter(utf8) {
+            let _ = builder.load_verify_locations(Some(&file), None);
+        }
+        for dir in probe.cert_dir.iter().filter(|p| utf8(p)) {
+            let _ = builder.load_verify_locations(None, Some(dir));
         }
     }
 
@@ -1137,10 +1159,26 @@ mod tests {
         }
         // And with no key or certificate at all.
         let tls = crate::TlsOptionsBuilder::new()
-            .disable_default_trust_store(true)
+            .enable_server_cert_auth(false)
             .private_key_password("secret")
             .finalize();
         make_tls_config(&tls).unwrap();
+    }
+
+    // A verifying connect with no CA to trust is a configuration error
+    // saying so, rather than a server that seems untrusted at the handshake.
+    // With verification off, no CA is needed.
+    #[test]
+    fn test_no_trusted_ca_certificates() {
+        let mut opts = crate::TlsOptionsBuilder::new();
+        opts.disable_default_trust_store(true);
+        for verify in [true, false] {
+            let (kind, msg) = tls_err(&opts.verify(verify).finalize());
+            assert_eq!(kind, TlsErrorKind::Config, "{msg}");
+            assert!(msg.starts_with("no trusted CA certificates: "), "{msg}");
+            assert!(msg.contains("disable_default_trust_store"), "{msg}");
+        }
+        make_tls_config(&opts.enable_server_cert_auth(false).finalize()).unwrap();
     }
 
     // A file that doesn't exist is an `Error::Io`.
