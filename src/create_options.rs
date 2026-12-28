@@ -64,6 +64,9 @@ use std::{cmp, time::Duration};
 ///
 /// Either way, each client also spawns one lightweight OS thread for
 /// dispatching received messages and connection-state callbacks to user code.
+/// Each TLS connection attempt also runs a short-lived thread of its own
+/// while it reads the certificates and keys, so that a slow file read does
+/// not hold up the runtime.
 ///
 /// [`Auto`]: RuntimeMode::Auto
 /// [`Shared`]: RuntimeMode::Shared

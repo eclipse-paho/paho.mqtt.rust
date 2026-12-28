@@ -44,9 +44,13 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 
 #[cfg(all(feature = "openssl", not(feature = "tls")))]
-use super::tls_config::{config_err, make_openssl_config, openssl_handshake_err, openssl_ssl_for};
+use super::tls_config::{
+    build_off_loop, config_err, make_openssl_config, openssl_handshake_err, openssl_ssl_for,
+};
 #[cfg(feature = "tls")]
-use super::tls_config::{invalid_server_name, make_tls_config, rustls_handshake_err};
+use super::tls_config::{
+    build_off_loop, invalid_server_name, make_tls_config, rustls_handshake_err,
+};
 #[cfg(all(feature = "openssl", not(feature = "tls")))]
 use super::tokio_conn::OpenSslConnection;
 #[cfg(feature = "tls")]
@@ -351,7 +355,7 @@ impl Backend for TokioBackend {
             #[cfg(feature = "tls")]
             ServerAddr::Tls { host, port } => {
                 let tls = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
-                let config = make_tls_config(tls)?;
+                let config = build_off_loop(tls, make_tls_config).await?;
                 let connector = TlsConnector::from(config);
                 let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
                     .map_err(|_| invalid_server_name(host))?
@@ -366,7 +370,7 @@ impl Backend for TokioBackend {
             #[cfg(all(not(feature = "tls"), feature = "openssl"))]
             ServerAddr::Tls { host, port } => {
                 let tls_opts = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
-                let connector = make_openssl_config(tls_opts)?;
+                let connector = build_off_loop(tls_opts, make_openssl_config).await?;
                 let ssl = openssl_ssl_for(&connector, tls_opts, host.as_str())?;
                 let tcp = tcp_maybe_proxied(&p.https_proxy, host.as_str(), *port).await?;
                 let mut stream = tokio_openssl::SslStream::new(ssl, tcp).map_err(config_err)?;
@@ -391,7 +395,7 @@ impl Backend for TokioBackend {
             #[cfg(all(feature = "websocket", feature = "tls"))]
             ServerAddr::Wss { host, port, path } => {
                 let tls = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
-                let config = make_tls_config(tls)?;
+                let config = build_off_loop(tls, make_tls_config).await?;
                 let connector = TlsConnector::from(config);
                 let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
                     .map_err(|_| invalid_server_name(host))?
@@ -411,7 +415,7 @@ impl Backend for TokioBackend {
             #[cfg(all(feature = "websocket", not(feature = "tls"), feature = "openssl"))]
             ServerAddr::Wss { host, port, path } => {
                 let tls_opts = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
-                let connector = make_openssl_config(tls_opts)?;
+                let connector = build_off_loop(tls_opts, make_openssl_config).await?;
                 let ssl = openssl_ssl_for(&connector, tls_opts, host.as_str())?;
                 let tcp = tcp_maybe_proxied(&p.https_proxy, host.as_str(), *port).await?;
                 let mut stream = tokio_openssl::SslStream::new(ssl, tcp).map_err(config_err)?;

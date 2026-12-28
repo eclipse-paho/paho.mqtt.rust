@@ -2644,6 +2644,111 @@ mod tls_verify {
             .expect("with cert auth off nothing is checked");
         broker.join();
     }
+
+    /// The TLS configuration is built off the event loop: a trust store that
+    /// never finishes reading (a FIFO nobody writes to, standing in for a
+    /// file on a hung network mount) fails the connect at `connect_timeout`,
+    /// and another client on the same runtime carries on meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn test_tls_config_is_built_off_the_event_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("ca.pem");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed");
+
+        let broker = common::spawn_broker(acking_handler);
+        let other = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+        other.connect(None).wait_for(TIMEOUT).unwrap();
+
+        let tls = mqtt::TlsOptionsBuilder::new().trust_store(&fifo).finalize();
+        let opts = mqtt::ConnectOptionsBuilder::new()
+            .tls_options(tls)
+            .connect_timeout(Duration::from_secs(1))
+            .finalize();
+        // No broker: the attempt never gets past reading the trust store.
+        let cli = mqtt::AsyncClient::new("ssl://127.0.0.1:1").unwrap();
+
+        // Lets the blocked read through when the test ends, even by a failed
+        // assertion, before the clients are dropped. A blocked runtime
+        // thread would otherwise hold up their drop, and the test with it.
+        struct Release(std::path::PathBuf);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let fifo = self.0.clone();
+                std::thread::spawn(move || {
+                    let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+                    let _ = tx.send(());
+                });
+                let _ = rx.recv_timeout(Duration::from_secs(1));
+            }
+        }
+        let _release = Release(fifo.clone());
+
+        let start = std::time::Instant::now();
+        let tok = cli.connect(opts);
+
+        let msg = mqtt::Message::new("off/loop", "still here", mqtt::QoS::QoS1);
+        other
+            .publish(msg)
+            .wait_for(Duration::from_secs(2))
+            .expect("another client must not wait on the TLS configuration");
+
+        let res = tok.wait_for(Duration::from_secs(10));
+        let elapsed = start.elapsed();
+        assert!(matches!(res, Err(mqtt::Error::Timeout)), "{res:?}");
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+
+        other.disconnect(None).wait().ok();
+        broker.join();
+    }
+
+    /// The configuration is built again for each attempt, so a client that
+    /// stays up picks up certificate files renewed in the meantime.
+    #[test]
+    fn test_tls_config_is_rebuilt_for_each_attempt() {
+        use std::io::Write as _;
+
+        let certs = common::TestCerts::new("broker.invalid");
+        let other = common::TestCerts::new("broker.invalid");
+        let mut trust = tempfile::NamedTempFile::new().unwrap();
+        trust
+            .write_all(&std::fs::read(other.ca_path()).unwrap())
+            .unwrap();
+        trust.flush().unwrap();
+
+        let tls = mqtt::TlsOptionsBuilder::new()
+            .trust_store(trust.path())
+            .verify(false) // the certificate names broker.invalid, we dial 127.0.0.1
+            .finalize();
+        let mut opts = mqtt::ConnectOptionsBuilder::new()
+            .tls_options(tls)
+            .connect_timeout(Duration::from_secs(5))
+            .finalize();
+
+        // Trusting the wrong CA, the first attempt is refused. Both test CAs
+        // have the same name, so the backends report a bad signature rather
+        // than an unknown issuer.
+        let first = common::spawn_tls_broker(&certs, accepting);
+        let cli = mqtt::AsyncClient::new(first.uri.clone()).unwrap();
+        let res = cli.connect(opts.clone()).wait_for(TIMEOUT);
+        assert!(tls_kind(&res).is_some(), "{res:?}");
+        first.join();
+
+        // The same client and options, with the trust store renewed.
+        std::fs::write(trust.path(), std::fs::read(certs.ca_path()).unwrap()).unwrap();
+        let second = common::spawn_tls_broker(&certs, accepting);
+        opts.server_uris = vec![second.uri.clone()];
+        cli.connect(opts)
+            .wait_for(TIMEOUT)
+            .expect("the renewed trust store should be used");
+        cli.disconnect(None).wait().ok();
+        second.join();
+    }
 }
 
 /////////////////////////////////////////////////////////////////////////////

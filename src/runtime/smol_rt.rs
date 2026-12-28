@@ -51,7 +51,9 @@ use super::smol_conn::UnixConnection;
 #[cfg(feature = "smol-websocket")]
 use super::smol_conn::WsConnection;
 #[cfg(feature = "smol-tls")]
-use super::tls_config::{invalid_server_name, make_tls_config, rustls_handshake_err};
+use super::tls_config::{
+    build_off_loop, invalid_server_name, make_tls_config, rustls_handshake_err,
+};
 #[cfg(feature = "smol-websocket")]
 use super::ws_util::build_ws_request;
 use super::{
@@ -308,7 +310,7 @@ impl Backend for SmolBackend {
             #[cfg(feature = "smol-tls")]
             ServerAddr::Tls { host, port } => {
                 let tls = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
-                let config = make_tls_config(tls)?;
+                let config = build_off_loop(tls, make_tls_config).await?;
                 let connector = futures_rustls::TlsConnector::from(config);
                 let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
                     .map_err(|_| invalid_server_name(host))?
@@ -335,7 +337,7 @@ impl Backend for SmolBackend {
             #[cfg(all(feature = "smol-websocket", feature = "smol-tls"))]
             ServerAddr::Wss { host, port, path } => {
                 let tls = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
-                let config = make_tls_config(tls)?;
+                let config = build_off_loop(tls, make_tls_config).await?;
                 let connector = futures_rustls::TlsConnector::from(config);
                 let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
                     .map_err(|_| invalid_server_name(host))?

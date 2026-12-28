@@ -50,6 +50,38 @@ pub(crate) fn config_err(msg: impl ToString) -> Error {
     TlsError::new(TlsErrorKind::Config, msg.to_string()).into()
 }
 
+/// Builds a TLS configuration from `tls` on a thread of its own, and awaits
+/// the result.
+///
+/// Building one reads files and parses the system's CA certificates, which
+/// takes some tens of milliseconds, or as long as a file on a hung network
+/// mount takes to read. On the event loop that would stall every client on
+/// the runtime, and `connect_timeout` couldn't fire meanwhile. It is built
+/// again for each attempt, rather than once, so that a client that
+/// reconnects for months picks up renewed certificates.
+///
+/// The thread is detached rather than taken from the runtime's blocking
+/// pool: a runtime waits for its blocking tasks when it shuts down, so a
+/// read that never returns would also hang dropping the last client. Left
+/// alone, the thread ends whenever the read does. A panic in `build` fails
+/// this connect attempt instead of ending the event loop.
+#[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
+pub(crate) async fn build_off_loop<T: Send + 'static>(
+    tls: &crate::TlsOptions,
+    build: fn(&crate::TlsOptions) -> Result<T>,
+) -> Result<T> {
+    let tls = tls.clone();
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::Builder::new()
+        .name("paho-tls-config".into())
+        .spawn(move || {
+            let _ = tx.send(build(&tls));
+        })
+        .map_err(Error::Io)?;
+    rx.await
+        .map_err(|_| config_err("building the TLS configuration panicked"))?
+}
+
 /// An error for a host that rustls will not take as a server name.
 #[cfg(any(feature = "tls", feature = "smol-tls"))]
 pub(crate) fn invalid_server_name(host: &str) -> Error {
