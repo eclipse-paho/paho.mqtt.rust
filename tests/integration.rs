@@ -3167,27 +3167,21 @@ mod tls_verify {
         }
     }
 
-    /// Cipher suites for TLS 1.3 and for TLS 1.2 can be named together, in
-    /// the backend's own names. Naming only TLS 1.3 suites requires TLS 1.3.
+    /// Cipher suites for TLS 1.3 and for TLS 1.2 can be named together.
+    /// The TLS 1.3 suites have the same names (RFC 8446 §B.4) with both
+    /// backends, the TLS 1.2 ones each backend's own. Naming only TLS 1.3
+    /// suites requires TLS 1.3.
     #[test]
     fn test_tls_cipher_suites_for_both_versions() {
         use rustls::CipherSuite::*;
         use rustls::ProtocolVersion::{TLSv1_2, TLSv1_3};
         let tls12_only: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
 
-        // (TLS 1.3 suite, TLS 1.2 suite) in the backend's names.
+        let (aes256, chacha) = ("TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256");
         #[cfg(all(feature = "openssl", not(feature = "tls")))]
-        let (aes256, chacha, ecdsa) = (
-            "TLS_AES_256_GCM_SHA384",
-            "TLS_CHACHA20_POLY1305_SHA256",
-            "ECDHE-ECDSA-AES128-GCM-SHA256",
-        );
+        let ecdsa = "ECDHE-ECDSA-AES128-GCM-SHA256";
         #[cfg(any(feature = "tls", feature = "smol-tls"))]
-        let (aes256, chacha, ecdsa) = (
-            "TLS13_AES_256_GCM_SHA384",
-            "TLS13_CHACHA20_POLY1305_SHA256",
-            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
-        );
+        let ecdsa = "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256";
         let mixed = format!("{ecdsa}:{chacha}");
 
         let certs = common::TestCerts::new("broker.invalid");

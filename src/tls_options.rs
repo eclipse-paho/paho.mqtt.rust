@@ -448,25 +448,31 @@ impl TlsOptionsBuilder {
     /// `fips`); with OpenSSL, its default list, which the system's OpenSSL
     /// configuration may narrow. Neither offers a suite without encryption.
     ///
-    /// The names are each backend's own, so a list written for one doesn't
-    /// work with the other:
+    /// The names are separated by `:`, `,`, or spaces, in any case. Both
+    /// backends take the TLS 1.3 suites by their names in RFC 8446:
+    /// `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and
+    /// `TLS_CHACHA20_POLY1305_SHA256`; OpenSSL also has
+    /// `TLS_AES_128_CCM_SHA256` and `TLS_AES_128_CCM_8_SHA256`, which rustls
+    /// doesn't. The TLS 1.2 names are each backend's own, so a list naming
+    /// them works with only one:
     ///
-    /// - **rustls**: suite names as rustls spells them, separated by `:` or
-    ///   `,`, in any case: `TLS13_AES_256_GCM_SHA384`,
-    ///   `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`. A list with no TLS 1.3
+    /// - **rustls**: its names, such as
+    ///   `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, and for TLS 1.3 also its
+    ///   own, such as `TLS13_AES_256_GCM_SHA384`. A list with no TLS 1.3
     ///   suite turns TLS 1.3 off, and one with only TLS 1.3 suites, TLS 1.2.
-    /// - **OpenSSL**: the TLS 1.3 suite names (`TLS_AES_128_GCM_SHA256`,
-    ///   `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`,
-    ///   `TLS_AES_128_CCM_SHA256`, `TLS_AES_128_CCM_8_SHA256`), and an
-    ///   OpenSSL cipher list for TLS 1.2 and earlier (`ECDHE-ECDSA-AES128-GCM-SHA256`,
-    ///   `HIGH:!aNULL`), mixed in one string, separated by `:`, `,`, or
-    ///   spaces. A list with only TLS 1.3 suites requires TLS 1.3. A list
-    ///   with none leaves TLS 1.3 on with its default suites.
+    ///   The suites are offered in the crypto provider's order of
+    ///   preference, whatever the order of the list.
+    /// - **OpenSSL**: an OpenSSL cipher list for TLS 1.2 and earlier, such as
+    ///   `ECDHE-ECDSA-AES128-GCM-SHA256` or `HIGH:!aNULL`, mixed with the TLS
+    ///   1.3 names in one string. A list with only TLS 1.3 suites requires
+    ///   TLS 1.3. A list with none leaves TLS 1.3 on with its default
+    ///   suites.
     ///
     /// With either, a name the backend doesn't know is passed over if
-    /// another one is good; a list where none is fails the connect with an
-    /// [`Error::Tls`](crate::Error) of kind `Config`. A NUL character fails
-    /// it with [`Error::InvalidArgument`](crate::Error).
+    /// another one is good, and rustls logs a warning naming it; a list
+    /// where none is fails the connect with an [`Error::Tls`](crate::Error)
+    /// of kind `Config`. A NUL character fails it with
+    /// [`Error::InvalidArgument`](crate::Error).
     pub fn enabled_cipher_suites<S>(&mut self, enabled_cipher_suites: S) -> &mut Self
     where
         S: Into<String>,

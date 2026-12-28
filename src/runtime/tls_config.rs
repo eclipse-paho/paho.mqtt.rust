@@ -433,36 +433,54 @@ fn crypto_provider() -> rustls::crypto::CryptoProvider {
     unreachable!()
 }
 
-/// Filters a provider's cipher suites to those named in `spec`.
+/// Filters a provider's cipher suites to those named in `spec`, keeping
+/// the provider's order of preference.
 ///
-/// `spec` is a colon- or comma-separated list of rustls suite names, e.g.
-/// `"TLS13_AES_256_GCM_SHA384:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"`.
-/// Matching is case-insensitive.  Returns an error if no names in `spec` match
-/// any suite in `suites`, which are the ones the build's provider offers.
+/// `spec` is a list of suite names separated by `:`, `,`, or spaces, in any
+/// case: rustls's names, such as `TLS13_AES_256_GCM_SHA384` and
+/// `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, and for TLS 1.3 also the names
+/// in RFC 8446 §B.4, such as `TLS_AES_256_GCM_SHA384`, which OpenSSL takes,
+/// so that one list of TLS 1.3 suites works with both backends. A name that
+/// matches none of `suites`, the ones the build's provider offers, is
+/// logged as a warning and passed over. Returns an error if no name matches.
 #[cfg(any(feature = "tls", feature = "smol-tls"))]
 fn filter_cipher_suites(
     suites: &[rustls::SupportedCipherSuite],
     spec: &str,
 ) -> Result<Vec<rustls::SupportedCipherSuite>> {
-    let requested: std::collections::HashSet<String> = spec
-        .split([':', ','])
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let name_of = |cs: &rustls::SupportedCipherSuite| format!("{:?}", cs.suite());
+
+    let mut requested = std::collections::HashSet::new();
+    for name in spec.split([':', ',', ' ', '\t']).filter(|s| !s.is_empty()) {
+        let upper = name.to_ascii_uppercase();
+        // The RFC 8446 names of the TLS 1.3 suites. No TLS 1.2 suite in
+        // rustls is named this way: theirs all name a key exchange first.
+        let rustls_name = match upper.strip_prefix("TLS_") {
+            Some(rest) if rest.starts_with("AES_") || rest.starts_with("CHACHA20_") => {
+                format!("TLS13_{rest}")
+            }
+            _ => upper,
+        };
+        if suites.iter().any(|cs| name_of(cs) == rustls_name) {
+            requested.insert(rustls_name);
+        } else {
+            log::warn!(
+                "enabled_cipher_suites: passing over {name:?}, \
+                 which the rustls crypto provider in this build doesn't offer"
+            );
+        }
+    }
 
     let filtered: Vec<rustls::SupportedCipherSuite> = suites
         .iter()
-        .filter(|cs| {
-            let name = format!("{:?}", cs.suite()).to_ascii_uppercase();
-            requested.contains(&name)
-        })
+        .filter(|cs| requested.contains(&name_of(cs)))
         .copied()
         .collect();
 
     if filtered.is_empty() {
         return Err(config_err(format!(
-            "no recognized cipher suites in '{spec}'; \
-            use rustls names such as TLS13_AES_256_GCM_SHA384"
+            "no recognized cipher suites in '{spec}'; use names such as \
+             TLS_AES_256_GCM_SHA384 or TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
         )));
     }
     Ok(filtered)
@@ -1024,18 +1042,68 @@ mod tests {
     }
 
     /// Only suites the provider offers can be chosen, under their rustls
-    /// names, in any case.
+    /// names, in any case. An unknown name beside a good one is passed over;
+    /// a list of only unknown names is an error.
     #[test]
     fn test_filter_cipher_suites_uses_the_providers_suites() {
+        use rustls::CipherSuite::*;
+
         let suites = crypto_provider().cipher_suites;
         let got = filter_cipher_suites(&suites, "tls13_aes_128_gcm_sha256, NO_SUCH_SUITE").unwrap();
         assert_eq!(got.len(), 1);
-        assert_eq!(
-            got[0].suite(),
-            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
-        );
+        assert_eq!(got[0].suite(), TLS13_AES_128_GCM_SHA256);
 
-        assert!(filter_cipher_suites(&suites, "NO_SUCH_SUITE").is_err());
+        for spec in [
+            "NO_SUCH_SUITE",
+            "NO_SUCH_SUITE TLS_AES_128_CCM_SHA256",
+            " , : ",
+        ] {
+            let Err(Error::Tls(e)) = filter_cipher_suites(&suites, spec) else {
+                panic!("{spec:?} should match nothing");
+            };
+            assert_eq!(e.kind(), TlsErrorKind::Config, "{spec:?}");
+        }
+    }
+
+    /// The TLS 1.3 suites can be named as in RFC 8446, as OpenSSL names
+    /// them, and the names separated by spaces, also as with OpenSSL. The
+    /// provider's order of preference is kept.
+    #[test]
+    fn test_filter_cipher_suites_takes_the_standard_names() {
+        use rustls::CipherSuite::*;
+
+        let suites = crypto_provider().cipher_suites;
+        let chosen = |spec| -> Vec<_> {
+            filter_cipher_suites(&suites, spec)
+                .unwrap()
+                .iter()
+                .map(|cs| cs.suite())
+                .collect()
+        };
+
+        assert_eq!(
+            chosen("TLS_AES_256_GCM_SHA384"),
+            chosen("TLS13_AES_256_GCM_SHA384")
+        );
+        assert_eq!(chosen("tls_aes_256_gcm_sha384"), [TLS13_AES_256_GCM_SHA384]);
+
+        // Mixed separators and spellings, and a TLS 1.2 suite, whose name
+        // also begins `TLS_` but is left alone.
+        let got = chosen(
+            "TLS_CHACHA20_POLY1305_SHA256 TLS13_AES_128_GCM_SHA256,\
+             TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:  TLS_AES_256_GCM_SHA384",
+        );
+        let mut want = vec![
+            TLS13_AES_128_GCM_SHA256,
+            TLS13_AES_256_GCM_SHA384,
+            TLS13_CHACHA20_POLY1305_SHA256,
+            TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        ];
+        // Under `fips` the provider offers no ChaCha20.
+        want.retain(|cs| suites.iter().any(|s| s.suite() == *cs));
+        let order = |cs: &rustls::CipherSuite| suites.iter().position(|s| s.suite() == *cs);
+        want.sort_by_key(order);
+        assert_eq!(got, want);
     }
 
     fn kind_of(err: io::Error) -> TlsErrorKind {

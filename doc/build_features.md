@@ -169,7 +169,7 @@ The two offer the same TLS 1.2 and 1.3 cipher suites under the same names, which
 
 `fips` builds aws-lc-rs with `aws-lc-fips-sys`, its FIPS-validated cryptographic module, through rustls's own `fips` feature, and the client uses `rustls::crypto::default_fips_provider()`. That provider offers only FIPS-approved algorithms:
 
-- TLS 1.3: `TLS13_AES_256_GCM_SHA384` and `TLS13_AES_128_GCM_SHA256`.
+- TLS 1.3: `TLS_AES_256_GCM_SHA384` and `TLS_AES_128_GCM_SHA256`, which rustls also calls `TLS13_AES_256_GCM_SHA384` and `TLS13_AES_128_GCM_SHA256`.
 - TLS 1.2: `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`, and `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`.
 - Key exchange: X25519MLKEM768, secp384r1, and secp256r1.
 
