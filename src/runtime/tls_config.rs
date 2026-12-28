@@ -167,6 +167,12 @@ pub(crate) fn rustls_handshake_err(err: std::io::Error) -> Error {
     let kind = match cause {
         Some(rustls::Error::InvalidCertificate(cert_err)) => match cert_err {
             UnknownIssuer => TlsErrorKind::UntrustedCertificate,
+            // rustls shows an `Other` error by its `Debug`, which would
+            // leave out what to do about it.
+            Other(e) if e.0.is::<CaAsServerCert>() => {
+                let msg = format!("invalid peer certificate: {}", e.0);
+                return TlsError::new(TlsErrorKind::UntrustedCertificate, msg).into();
+            }
             NotValidForName | NotValidForNameContext { .. } => TlsErrorKind::HostnameMismatch,
             Expired | ExpiredContext { .. } => TlsErrorKind::CertificateExpired,
             NotValidYet | NotValidYetContext { .. } => TlsErrorKind::CertificateNotYetValid,
@@ -277,43 +283,97 @@ impl rustls::client::danger::ServerCertVerifier for NoCertVerifier {
     }
 }
 
-/// A verifier that checks the certificate chain in full but tolerates a
-/// name that does not match the host connected to.
+/// The verifier for a connect that checks the server's certificate:
+/// webpki's, with two exceptions.
 ///
-/// Used when `TlsOptions::verify` is `false` while
-/// `enable_server_cert_auth` is `true`: the certificate must still be issued
-/// by a trusted CA, be in date, and be valid for its purpose — only the
-/// identity check is waived. That is the case for a broker reached by an
-/// address its certificate does not name: an IP address, a tunnel, a test
-/// rig whose certificate says `localhost`.
+/// * With `TlsOptions::verify` off, a certificate that doesn't name the
+///   host is accepted. The certificate must still be issued by a trusted
+///   CA, be in date, and be valid for its purpose. That is the case for a
+///   broker reached by an address its certificate does not name: an IP
+///   address, a tunnel, a test rig whose certificate says `localhost`. It
+///   is a real weakening, since any host holding *any* certificate from a
+///   trusted CA is accepted, and should be a deliberate choice.
 ///
-/// It is a real weakening — any host holding *any* certificate from a
-/// trusted CA is accepted — so it is worth less than it looks and should be
-/// a deliberate choice.
+/// * A server certificate marked as a CA (`CA:TRUE`), which webpki refuses
+///   (RFC 5280 §4.2.1.9 keeps CA certificates for signing others), is
+///   accepted if it is, byte for byte, one of those the user named in
+///   `trust_store` or `ca_path`: the usual self-signed certificate of a
+///   small or test installation, which `openssl req -x509` marks as a CA by
+///   default. The name is still checked, unless `verify` is off, and the
+///   handshake's signature still proves the server holds the key. The dates
+///   are checked by webpki before the CA flag, so an expired certificate is
+///   refused as expired and never gets this far. The system's CA
+///   certificates are not held for this.
 #[cfg(any(feature = "tls", feature = "smol-tls"))]
 #[derive(Debug)]
-struct NoHostnameVerifier(StdArc<rustls::client::WebPkiServerVerifier>);
+struct TrustStoreVerifier {
+    inner: StdArc<rustls::client::WebPkiServerVerifier>,
+    /// The certificates from `trust_store` and `ca_path`.
+    named: Vec<CertificateDer<'static>>,
+    /// Whether the certificate must name the host (`TlsOptions::verify`).
+    verify_name: bool,
+}
+
+/// Why a server certificate marked as a CA was refused, with what to do
+/// about it.
+#[cfg(any(feature = "tls", feature = "smol-tls"))]
+#[derive(Debug)]
+struct CaAsServerCert;
 
 #[cfg(any(feature = "tls", feature = "smol-tls"))]
-impl rustls::client::danger::ServerCertVerifier for NoHostnameVerifier {
+impl std::fmt::Display for CaAsServerCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the server's certificate is a CA certificate (CA:TRUE); to trust it, \
+             add it to the trust store, or reissue it with CA:FALSE",
+        )
+    }
+}
+
+#[cfg(any(feature = "tls", feature = "smol-tls"))]
+impl std::error::Error for CaAsServerCert {}
+
+#[cfg(any(feature = "tls", feature = "smol-tls"))]
+impl rustls::client::danger::ServerCertVerifier for TrustStoreVerifier {
     fn verify_server_cert(
         &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
         server_name: &rustls::pki_types::ServerName<'_>,
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> TlsResult<rustls::client::danger::ServerCertVerified> {
-        use rustls::CertificateError::{NotValidForName, NotValidForNameContext};
+        use rustls::CertificateError::{NotValidForName, NotValidForNameContext, Other};
         use rustls::Error::InvalidCertificate;
+        use rustls::client::danger::ServerCertVerified;
 
-        match self
-            .0
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
-        {
-            // The one failure this verifier exists to tolerate.
-            Err(InvalidCertificate(NotValidForName | NotValidForNameContext { .. })) => {
-                Ok(rustls::client::danger::ServerCertVerified::assertion())
+        let res = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        );
+        match res {
+            Err(InvalidCertificate(NotValidForName | NotValidForNameContext { .. }))
+                if !self.verify_name =>
+            {
+                Ok(ServerCertVerified::assertion())
+            }
+            // webpki reports a CA used as a server certificate only by its
+            // name, which its `Display` gives. Should that change, such a
+            // certificate is refused, as webpki refused it.
+            Err(InvalidCertificate(Other(e))) if e.to_string() == "CaUsedAsEndEntity" => {
+                if !self.named.iter().any(|c| c.as_ref() == end_entity.as_ref()) {
+                    let why = rustls::OtherError(StdArc::new(CaAsServerCert));
+                    return Err(InvalidCertificate(Other(why)));
+                }
+                // Parsing refuses an X.509 v1 certificate, as webpki does.
+                let cert = rustls::server::ParsedCertificate::try_from(end_entity)?;
+                if self.verify_name {
+                    rustls::client::verify_server_name(&cert, server_name)?;
+                }
+                Ok(ServerCertVerified::assertion())
             }
             other => other,
         }
@@ -322,23 +382,23 @@ impl rustls::client::danger::ServerCertVerifier for NoHostnameVerifier {
     fn verify_tls12_signature(
         &self,
         message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
+        cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> TlsResult<rustls::client::danger::HandshakeSignatureValid> {
-        self.0.verify_tls12_signature(message, cert, dss)
+        self.inner.verify_tls12_signature(message, cert, dss)
     }
 
     fn verify_tls13_signature(
         &self,
         message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
+        cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> TlsResult<rustls::client::danger::HandshakeSignatureValid> {
-        self.0.verify_tls13_signature(message, cert, dss)
+        self.inner.verify_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.supported_verify_schemes()
+        self.inner.supported_verify_schemes()
     }
 }
 
@@ -447,11 +507,15 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
         native_errors = native.errors;
     }
 
+    // The certificates the user named, in `trust_store` and `ca_path`.
+    let mut named = Vec::new();
+
     if !tls.trust_store.as_os_str().is_empty() {
         for cert in read_pem_certs(&tls.trust_store)? {
             root_store
-                .add(cert)
+                .add(cert.clone())
                 .map_err(|e| bad_file_err(&tls.trust_store, e))?;
+            named.push(cert);
         }
     }
 
@@ -473,11 +537,14 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
             };
             let mut found = false;
             for cert in CertificateDer::pem_slice_iter(&pem) {
-                match cert
-                    .map_err(|e| e.to_string())
-                    .and_then(|cert| root_store.add(cert).map_err(|e| e.to_string()))
-                {
-                    Ok(()) => found = true,
+                match cert.map_err(|e| e.to_string()).and_then(|cert| {
+                    root_store.add(cert.clone()).map_err(|e| e.to_string())?;
+                    Ok(cert)
+                }) {
+                    Ok(cert) => {
+                        named.push(cert);
+                        found = true;
+                    }
                     Err(e) => {
                         log::debug!("ca_path: passing over an entry in {}: {e}", path.display())
                     }
@@ -539,17 +606,21 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
         (false, _) => builder
             .dangerous()
             .with_custom_certificate_verifier(StdArc::new(NoCertVerifier)),
-        (true, true) => builder.with_root_certificates(root_store),
-        (true, false) => {
+        (true, verify_name) => {
             let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
                 StdArc::new(root_store),
                 provider_arc.clone(),
             )
             .build()
             .map_err(config_err)?;
+            let verifier = TrustStoreVerifier {
+                inner,
+                named,
+                verify_name,
+            };
             builder
                 .dangerous()
-                .with_custom_certificate_verifier(StdArc::new(NoHostnameVerifier(inner)))
+                .with_custom_certificate_verifier(StdArc::new(verifier))
         }
     };
 
@@ -1018,6 +1089,17 @@ mod tests {
         ];
         for (err, kind) in cases {
             assert_eq!(kind_of(cert_err(err)), kind);
+        }
+
+        // A CA certificate presented by the server, which the verifier
+        // refused, says what to do about it.
+        let other = rustls::OtherError(StdArc::new(CaAsServerCert));
+        match rustls_handshake_err(cert_err(CertificateError::Other(other))) {
+            Error::Tls(e) => {
+                assert_eq!(e.kind(), UntrustedCertificate);
+                assert!(e.message().contains("add it to the trust store"), "{e}");
+            }
+            other => panic!("expected a TLS error, got {other:?}"),
         }
 
         // A rustls error that is not about the certificate, and a transport

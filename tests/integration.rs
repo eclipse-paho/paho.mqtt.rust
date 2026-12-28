@@ -2691,6 +2691,87 @@ mod tls_verify {
         );
     }
 
+    /// A self-signed server certificate marked as a CA (`CA:TRUE`, as
+    /// `openssl req -x509` makes by default) is trusted when it is itself in
+    /// the trust store, with either backend. Its name is still checked,
+    /// unless `verify` is off, and so are its dates. rustls used to refuse it
+    /// whatever the options, leaving only `enable_server_cert_auth(false)`,
+    /// which checks nothing.
+    #[test]
+    fn test_tls_self_signed_ca_certificate_in_trust_store() {
+        // The right certificate and name.
+        let certs = common::TestCerts::self_signed_ca("127.0.0.1", |_| {});
+        let broker = common::spawn_tls_broker(&certs, accepting);
+        connect_with(&certs, &broker.uri, true, true, true)
+            .expect("the certificate in the trust store should be trusted");
+        broker.join();
+
+        // The same, from a CA directory.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(certs.ca_path(), dir.path().join("server.pem")).unwrap();
+        let broker = common::spawn_tls_broker(&certs, accepting);
+        let tls = mqtt::TlsOptionsBuilder::new()
+            .ca_path(dir.path())
+            .disable_default_trust_store(true)
+            .finalize();
+        let opts = mqtt::ConnectOptionsBuilder::new()
+            .tls_options(tls)
+            .connect_timeout(Duration::from_secs(5))
+            .finalize();
+        mqtt::AsyncClient::new(broker.uri.clone())
+            .unwrap()
+            .connect(opts)
+            .wait_for(TIMEOUT)
+            .expect("the certificate in the CA directory should be trusted");
+        broker.join();
+
+        // The wrong name, refused, then accepted with `verify` off.
+        let certs = common::TestCerts::self_signed_ca("broker.invalid", |_| {});
+        let broker = common::spawn_tls_broker(&certs, accepting);
+        let res = connect_with(&certs, &broker.uri, true, true, true);
+        assert_eq!(
+            tls_kind(&res),
+            Some(mqtt::TlsErrorKind::HostnameMismatch),
+            "{res:?}"
+        );
+        let broker = common::spawn_tls_broker(&certs, accepting);
+        connect_with(&certs, &broker.uri, true, true, false)
+            .expect("with verify off, the name is not checked");
+        broker.join();
+
+        // Expired, refused as such, with `verify` on or off.
+        let certs = common::TestCerts::self_signed_ca("127.0.0.1", |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        });
+        for verify in [true, false] {
+            let broker = common::spawn_tls_broker(&certs, accepting);
+            let res = connect_with(&certs, &broker.uri, true, true, verify);
+            assert_eq!(
+                tls_kind(&res),
+                Some(mqtt::TlsErrorKind::CertificateExpired),
+                "verify {verify}: {res:?}"
+            );
+        }
+    }
+
+    /// A self-signed CA certificate that isn't in the trust store is
+    /// refused, even beside another with the same subject that is, and with
+    /// rustls the refusal says what to do.
+    #[test]
+    fn test_tls_self_signed_ca_certificate_not_in_trust_store() {
+        let trusted = common::TestCerts::self_signed_ca("127.0.0.1", |_| {});
+        let presented = common::TestCerts::self_signed_ca("127.0.0.1", |_| {});
+        let broker = common::spawn_tls_broker(&presented, accepting);
+        let res = connect_with(&trusted, &broker.uri, true, true, false);
+        let Err(mqtt::Error::Tls(e)) = &res else {
+            panic!("expected a TLS error, got {res:?}");
+        };
+        assert_eq!(e.kind(), mqtt::TlsErrorKind::UntrustedCertificate, "{e}");
+        #[cfg(any(feature = "tls", feature = "smol-tls"))]
+        assert!(e.message().contains("CA:FALSE"), "{e}");
+    }
+
     /// With `verify(false)` the chain is still checked but the name is not,
     /// so the same connection succeeds.
     #[test]

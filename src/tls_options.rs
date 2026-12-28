@@ -375,6 +375,13 @@ impl TlsOptionsBuilder {
 
     /// Set the name of the file in PEM format containing the public
     /// digital certificates trusted by the client.
+    ///
+    /// Any certificate in it is trusted as an anchor: a root CA, an
+    /// intermediate CA alone, or the server's own certificate. That includes
+    /// a self-signed server certificate marked as a CA (`CA:TRUE`), as
+    /// `openssl req -x509` makes by default, which is accepted only because
+    /// it is here, or in [`ca_path`](Self::ca_path). Its name and dates are
+    /// still checked.
     pub fn trust_store<P>(&mut self, trust_store: P) -> &mut Self
     where
         P: AsRef<Path>,

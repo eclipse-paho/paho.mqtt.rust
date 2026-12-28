@@ -492,6 +492,39 @@ impl TestCerts {
         }
     }
 
+    /// As [`new`](Self::new), with the server presenting a self-signed
+    /// certificate marked as a CA (`CA:TRUE`), as `openssl req -x509` makes
+    /// by default, in place of one the CA signed. `ca_file` holds that
+    /// certificate, so trusting it trusts the server directly. Two sets made
+    /// with the same name have certificates with the same subject.
+    pub fn self_signed_ca(
+        server_name: &str,
+        adjust: impl FnOnce(&mut rcgen::CertificateParams),
+    ) -> Self {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+        use std::io::Write as _;
+
+        let mut params = CertificateParams::new(vec![server_name.to_string()]).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(DnType::CommonName, server_name);
+        adjust(&mut params);
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+
+        let mut ca_file = tempfile::NamedTempFile::new().unwrap();
+        ca_file.write_all(cert.pem().as_bytes()).unwrap();
+        ca_file.flush().unwrap();
+
+        Self {
+            ca_file: ca_file.into_temp_path(),
+            cert_der: cert.der().to_vec(),
+            key_der: key.serialize_der(),
+            ..Self::new(server_name)
+        }
+    }
+
     /// The CA file path, for `TlsOptionsBuilder::trust_store`.
     pub fn ca_path(&self) -> &std::path::Path {
         &self.ca_file
