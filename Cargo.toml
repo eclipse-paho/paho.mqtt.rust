@@ -69,8 +69,8 @@ tokio = { version = "1.49", features = ["full"], optional = true }
 smol = { version = "2.0", optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"], optional = true }
 futures-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"], optional = true }
-async-tungstenite = { version = "0.27", optional = true }
-tokio-tungstenite = { version = "0.24", optional = true }
+async-tungstenite = { version = "0.35", optional = true }
+tokio-tungstenite = { version = "0.30", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"], optional = true }
 rustls-native-certs = { version = "0.8.5", optional = true }
 openssl = { version = "0.10", optional = true }
@@ -85,7 +85,7 @@ rcgen = "0.14"
 # The test brokers are rustls servers, built on `ring` whatever provider the
 # client under test uses.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
-tungstenite = "0.24"
+tungstenite = "0.30"
 toml = "0.9"
 serde = "1.0"
 serde_json = "1.0"

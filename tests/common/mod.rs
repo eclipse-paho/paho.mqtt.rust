@@ -797,6 +797,16 @@ pub fn spawn_proxy(status: &'static str, target: Option<String>) -> TestProxy {
     TestProxy { uri, requests }
 }
 
+/// Starts a `ws://` broker: a WebSocket upgrade, then MQTT in binary
+/// frames.
+#[cfg(any(feature = "websocket", feature = "smol-websocket"))]
+pub fn spawn_ws_broker<F>(handler: F) -> (ScriptedBroker, String)
+where
+    F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
+{
+    spawn_ws_broker_over("ws", handler, Ok)
+}
+
 /// Starts a `wss://` broker: TLS, then a WebSocket upgrade, then MQTT in
 /// binary frames — the whole stack a `wss://` URI implies.
 #[cfg(any(
@@ -804,20 +814,11 @@ pub fn spawn_proxy(status: &'static str, target: Option<String>) -> TestProxy {
     all(feature = "openssl", feature = "websocket"),
     all(feature = "smol-tls", feature = "smol-websocket")
 ))]
-pub fn spawn_wss_broker<F>(certs: &TestCerts, mut handler: F) -> (ScriptedBroker, String)
+pub fn spawn_wss_broker<F>(certs: &TestCerts, handler: F) -> (ScriptedBroker, String)
 where
     F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
 {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-    use tungstenite::Message as WsMessage;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let uri = format!("wss://{addr}");
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&received);
-    let ending = Arc::new(Mutex::new(None));
-    let ended = Arc::clone(&ending);
 
     let cfg = Arc::new(
         rustls::ServerConfig::builder_with_provider(ring_provider())
@@ -830,6 +831,30 @@ where
             )
             .unwrap(),
     );
+    spawn_ws_broker_over("wss", handler, move |sock| {
+        let conn = rustls::ServerConnection::new(cfg).map_err(|_| ())?;
+        Ok(rustls::StreamOwned::new(conn, sock))
+    })
+}
+
+/// Starts a WebSocket broker under `scheme`, on the stream `wrap` makes of
+/// the accepted socket (TLS, or the socket itself).
+#[cfg(any(feature = "websocket", feature = "smol-websocket"))]
+fn spawn_ws_broker_over<F, S, W>(scheme: &str, mut handler: F, wrap: W) -> (ScriptedBroker, String)
+where
+    F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
+    S: Read + Write,
+    W: FnOnce(std::net::TcpStream) -> Result<S, ()> + Send + 'static,
+{
+    use tungstenite::Message as WsMessage;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let uri = format!("{scheme}://{addr}");
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&received);
+    let ending = Arc::new(Mutex::new(None));
+    let ended = Arc::clone(&ending);
 
     let handle = std::thread::spawn(move || {
         let Ok((sock, _)) = listener.accept() else {
@@ -837,10 +862,9 @@ where
         };
         sock.set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
-        let Ok(conn) = rustls::ServerConnection::new(cfg) else {
+        let Ok(stream) = wrap(sock) else {
             return;
         };
-        let tls = rustls::StreamOwned::new(conn, sock);
 
         // MQTT over WebSocket negotiates the `mqtt` subprotocol, and the
         // client checks that the server agreed to it, so echo it back.
@@ -860,7 +884,7 @@ where
             Ok(resp)
         }
 
-        let Ok(mut ws) = tungstenite::accept_hdr(tls, add_subprotocol) else {
+        let Ok(mut ws) = tungstenite::accept_hdr(stream, add_subprotocol) else {
             return;
         };
 
@@ -890,7 +914,7 @@ where
                 for reply in handler(&packet) {
                     let mut out = BytesMut::new();
                     if reply.encode(&mut out, ver).is_err()
-                        || ws.send(WsMessage::Binary(out.to_vec())).is_err()
+                        || ws.send(WsMessage::Binary(out.to_vec().into())).is_err()
                     {
                         return;
                     }
@@ -900,8 +924,8 @@ where
                     // closed: a Close frame, or the connection just ending.
                     // A Close frame is to be followed by the end of the
                     // stream. tungstenite answers the frame and reports
-                    // `ConnectionClosed` without reading on, so the TLS
-                    // stream under it is read here: an end without a
+                    // `ConnectionClosed` without reading on, so the stream
+                    // under it is read here: on TLS, an end without a
                     // `close_notify` is an error there.
                     let ending = match ws.read() {
                         Ok(WsMessage::Close(_)) => match ws.read() {

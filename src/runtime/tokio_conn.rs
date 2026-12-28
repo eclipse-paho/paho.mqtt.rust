@@ -192,7 +192,7 @@ const WS_WRITE_BUF_MAX: usize = 64 * 1024;
 pub(super) struct WsConnection<S> {
     stream: WebSocketStream<S>,
     /// Overflow bytes from the last received binary frame not yet consumed.
-    read_buf: Vec<u8>,
+    read_buf: bytes::Bytes,
     /// Position within `read_buf` of the next unread byte.
     read_pos: usize,
     /// Bytes accumulated via `poll_write`; sent as one binary frame on flush.
@@ -212,7 +212,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConnection<S> {
     pub(super) fn new(stream: WebSocketStream<S>) -> Self {
         Self {
             stream,
-            read_buf: Vec::new(),
+            read_buf: bytes::Bytes::new(),
             read_pos: 0,
             write_buf: Vec::new(),
             pending_msg: None,
@@ -240,7 +240,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConnection<S> {
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
                 }
                 Poll::Ready(Ok(())) => {
-                    if let Err(e) = Pin::new(&mut self.stream).start_send(WsMessage::Binary(data)) {
+                    if let Err(e) =
+                        Pin::new(&mut self.stream).start_send(WsMessage::Binary(data.into()))
+                    {
                         return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
                     }
                 }
@@ -298,7 +300,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsConnection<S> {
                         return Poll::Ready(Ok(()));
                     }
                     WsMessage::Text(text) => {
-                        let data = text.into_bytes();
+                        let data = bytes::Bytes::from(text);
                         if data.is_empty() {
                             continue;
                         }

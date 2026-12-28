@@ -46,6 +46,17 @@ pub(crate) fn ws_upgrade_err(err: tungstenite::Error) -> Error {
     Error::WebSocket(err.to_string())
 }
 
+/// The WebSocket configuration for a connection.
+///
+/// tungstenite's own default reads in 128 KiB, kept for each connection.
+/// Reading in [`READ_CHUNK`](super::backend::READ_CHUNK), as the other
+/// transports do, keeps 112 KiB less per connection, and measured as fast:
+/// tungstenite hands over each frame's payload without copying it, so the
+/// read size matters little once frames are larger than it.
+pub(crate) fn ws_config() -> tungstenite::protocol::WebSocketConfig {
+    tungstenite::protocol::WebSocketConfig::default().read_buffer_size(super::backend::READ_CHUNK)
+}
+
 /// Builds an HTTP upgrade request for a WebSocket MQTT connection.
 ///
 /// Uses tungstenite's [`IntoClientRequest`] to derive the request from the
