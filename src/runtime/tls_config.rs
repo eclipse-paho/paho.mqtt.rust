@@ -1617,8 +1617,9 @@ mod openssl_tests {
     }
 
     // A path that isn't UTF-8 is read like any other. The `openssl` crate's
-    // path functions would panic on it.
-    #[cfg(unix)]
+    // path functions would panic on it. Not on macOS and iOS, whose file
+    // systems refuse such a name (EILSEQ), so that it can't arise there.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     #[test]
     fn test_non_utf8_path() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
