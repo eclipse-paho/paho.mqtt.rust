@@ -50,8 +50,8 @@ const DEFAULT_KEEP_ALIVE_INTERVAL_WS: Duration = Duration::from_secs(45);
 ///
 /// Its `Debug` output leaves out the secrets it may hold, so that options
 /// can be logged: the password, the values of the HTTP headers, the user
-/// name and password in a proxy URI, and the v5 Authentication Data
-/// property. It shows only that each is there.
+/// name and password in a proxy URI, the v5 Authentication Data property,
+/// and the TLS private key password. It shows only that each is there.
 ///
 /// The type is `#[non_exhaustive]`, so that a field can be added without a
 /// breaking change: outside this crate, start from the builder or
@@ -478,7 +478,7 @@ impl fmt::Debug for ConnectOptions {
 }
 
 /// Stands in for a secret in `Debug` output.
-struct Redacted;
+pub(crate) struct Redacted;
 
 impl fmt::Debug for Redacted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -511,13 +511,15 @@ impl fmt::Debug for RedactedProps<'_> {
     }
 }
 
-/// A URI with the user name and password in its authority, if any,
-/// replaced: `http://user:pass@proxy:3128` becomes
-/// `http://<redacted>@proxy:3128`.
-fn redact_userinfo(uri: &str) -> std::borrow::Cow<'_, str> {
+/// A proxy URI with the user name and password, if any, replaced:
+/// `http://user:pass@proxy:3128` becomes `http://<redacted>@proxy:3128`.
+///
+/// Everything from the scheme to the last `@` is taken as the credentials,
+/// as the proxy parser takes it, so that what one treats as a password the
+/// other hides, even a password holding an unescaped `/` or `@`.
+pub(crate) fn redact_userinfo(uri: &str) -> std::borrow::Cow<'_, str> {
     let start = uri.find("://").map_or(0, |i| i + 3);
-    let end = uri[start..].find('/').map_or(uri.len(), |i| start + i);
-    match uri[start..end].rfind('@') {
+    match uri[start..].rfind('@') {
         Some(at) => format!("{}<redacted>{}", &uri[..start], &uri[start + at..]).into(),
         None => uri.into(),
     }
@@ -1232,7 +1234,7 @@ impl From<&mut ConnectOptionsBuilder> for Option<ConnectOptions> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Property, QOS_1};
+    use crate::{Property, QOS_1, TlsOptionsBuilder};
 
     const NAME: &str = "some-random-name";
     const PSWD: &str = "some-random-password";
@@ -1254,6 +1256,13 @@ mod tests {
             .http_headers_from_coll(&[("Authorization", "Bearer header-secret")])
             .http_proxy("http://proxy-user:proxy-secret@proxy.example:3128")
             .https_proxy("proxy-user:tls-proxy-secret@proxy.example:3129")
+            .tls_options(
+                TlsOptionsBuilder::new()
+                    .key_store("/client.pem")
+                    .private_key("/client.key")
+                    .private_key_password("key-secret")
+                    .finalize(),
+            )
             .finalize();
         let dbg = format!("{opts:?}");
         for secret in [
@@ -1263,6 +1272,7 @@ mod tests {
             "proxy-secret",
             "tls-proxy-secret",
             "proxy-user",
+            "key-secret",
         ] {
             assert!(!dbg.contains(secret), "{secret:?} in {dbg}");
         }
@@ -1276,6 +1286,8 @@ mod tests {
             "http://<redacted>@proxy.example:3128",
             "<redacted>@proxy.example:3129",
             "password: Some(<redacted>)",
+            "private_key_password: <redacted>",
+            "\"/client.key\"",
         ] {
             assert!(dbg.contains(shown), "{shown:?} not in {dbg}");
         }
@@ -1283,6 +1295,10 @@ mod tests {
         let dbg = format!("{:?}", ConnectOptions::new());
         assert!(dbg.contains("password: None"), "{dbg}");
         assert!(dbg.contains("http_proxy: \"\""), "{dbg}");
+
+        // An empty key password shows as empty, so a log tells the two apart.
+        let dbg = format!("{:?}", TlsOptions::default());
+        assert!(dbg.contains("private_key_password: \"\""), "{dbg}");
     }
 
     #[test]
@@ -1295,8 +1311,9 @@ mod tests {
             ("u:p@proxy:3128", "<redacted>@proxy:3128"),
             // A password may hold an `@`; the last one ends it.
             ("http://u:p@ss@proxy", "http://<redacted>@proxy"),
-            // An `@` in the path is not userinfo.
-            ("http://proxy:3128/a@b", "http://proxy:3128/a@b"),
+            // Or a `/`, which a proxy URI has no path to confuse with.
+            ("http://u:p/ss@proxy:3128", "http://<redacted>@proxy:3128"),
+            ("http://u:p@proxy:3128/", "http://<redacted>@proxy:3128/"),
         ] {
             assert_eq!(redact_userinfo(uri), want, "{uri}");
         }

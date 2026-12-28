@@ -26,6 +26,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::connect_options::Redacted;
 #[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::{AsyncClient, TlsError, TlsErrorCallback};
 #[cfg(feature = "serde")]
@@ -277,25 +278,45 @@ impl TlsOptions {
     }
 }
 
-// We manually define a Debug implementation to get around
-// the callback function fields.
 impl fmt::Debug for TlsOptions {
+    /// Written by hand to leave out the callback, and to keep the private
+    /// key password out of logs: it shows as `<redacted>` when set and `""`
+    /// when not, so the output still says whether there is one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Every field is listed, so that a new one is a compile error here
+        // until it is decided whether it can hold a secret.
+        let Self {
+            trust_store,
+            key_store,
+            private_key,
+            private_key_password,
+            enabled_cipher_suites,
+            enable_server_cert_auth,
+            version,
+            verify,
+            ca_path,
+            #[cfg(any(feature = "tokio", feature = "smol"))]
+                on_tls_error: _,
+            disable_default_trust_store,
+            protos,
+        } = self;
+        let password: &dyn fmt::Debug = if private_key_password.is_empty() {
+            private_key_password
+        } else {
+            &Redacted
+        };
         f.debug_struct("TlsOptions")
-            .field("trust_store", &self.trust_store)
-            .field("key_store", &self.key_store)
-            .field("private_key", &self.private_key)
-            .field("private_key_password", &self.private_key_password)
-            .field("enabled_cipher_suites", &self.enabled_cipher_suites)
-            .field("enable_server_cert_auth", &self.enable_server_cert_auth)
-            .field("version", &self.version)
-            .field("verify", &self.verify)
-            .field("ca_path", &self.ca_path)
-            .field(
-                "disable_default_trust_store",
-                &self.disable_default_trust_store,
-            )
-            .field("protos", &self.protos)
+            .field("trust_store", trust_store)
+            .field("key_store", key_store)
+            .field("private_key", private_key)
+            .field("private_key_password", password)
+            .field("enabled_cipher_suites", enabled_cipher_suites)
+            .field("enable_server_cert_auth", enable_server_cert_auth)
+            .field("version", version)
+            .field("verify", verify)
+            .field("ca_path", ca_path)
+            .field("disable_default_trust_store", disable_default_trust_store)
+            .field("protos", protos)
             .finish()
     }
 }

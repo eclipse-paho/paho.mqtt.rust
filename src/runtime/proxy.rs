@@ -31,7 +31,7 @@
 //! is in use.
 
 use super::commands::{host_port, split_host_port};
-use crate::{Error, ProxyError, Result};
+use crate::{Error, ProxyError, Result, connect_options::redact_userinfo};
 
 /// A proxy to tunnel through. Its `Debug` output leaves out the
 /// credentials.
@@ -64,24 +64,29 @@ impl Proxy {
     /// scheme, if any, is ignored — the connection to the proxy is plain TCP
     /// either way, and `https_proxy` names the proxy for a TLS *destination*,
     /// not a TLS proxy.
+    ///
+    /// The URI in an error has its credentials replaced, as in the `Debug`
+    /// output of `ConnectOptions`.
     pub fn parse(uri: &str) -> Result<Self> {
+        let shown = || redact_userinfo(uri);
         let rest = uri
             .split_once("://")
             .map_or(uri, |(_scheme, rest)| rest)
             .trim_end_matches('/');
 
         let (auth, authority) = match rest.rsplit_once('@') {
-            Some((creds, authority)) => (Some(basic_auth(creds, uri)?), authority),
+            Some((creds, authority)) => (Some(basic_auth(creds, &shown())?), authority),
             None => (None, rest),
         };
 
         if authority.is_empty() {
             return Err(Error::InvalidArgument(format!(
-                "proxy URI has no host: {uri}"
+                "proxy URI has no host: {}",
+                shown()
             )));
         }
         let (host, port) = split_host_port(authority, 8080)
-            .map_err(|e| Error::InvalidArgument(format!("{e} (proxy URI: {uri})")))?;
+            .map_err(|e| Error::InvalidArgument(format!("{e} (proxy URI: {})", shown())))?;
 
         Ok(Self { host, port, auth })
     }
@@ -153,8 +158,11 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 /// `@` or `:` in a password, say (RFC 3986 §3.2.1) — so the user and the
 /// password are each decoded before going into the header (RFC 7617 §2).
 /// They used to go in still encoded, and a proxy would refuse them.
-fn basic_auth(creds: &str, uri: &str) -> Result<String> {
-    let bad = || Error::InvalidArgument(format!("malformed %-escape in proxy credentials: {uri}"));
+///
+/// `shown` is the URI as an error may quote it, without the credentials.
+fn basic_auth(creds: &str, shown: &str) -> Result<String> {
+    let bad =
+        || Error::InvalidArgument(format!("malformed %-escape in proxy credentials: {shown}"));
     let (user, pass) = match creds.split_once(':') {
         Some((u, p)) => (u, Some(p)),
         None => (creds, None),
@@ -285,6 +293,28 @@ mod tests {
             Proxy::parse("http://"),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    /// An error quotes the URI with its credentials replaced, even a
+    /// password holding a `/`.
+    #[test]
+    fn test_errors_hide_credentials() {
+        for (uri, what) in [
+            ("http://proxy-user:s3cret@", "no host"),
+            ("http://proxy-user:s3cret@proxy:notaport", "invalid port"),
+            ("http://proxy-user:s3/cret@proxy:notaport", "invalid port"),
+            ("http://proxy-user:s3cret%zz@proxy", "%-escape"),
+            ("proxy-user:s3/cret%zz@proxy", "%-escape"),
+        ] {
+            let Err(Error::InvalidArgument(msg)) = Proxy::parse(uri) else {
+                panic!("{uri} parsed");
+            };
+            assert!(msg.contains(what), "{uri}: {msg}");
+            assert!(msg.contains("<redacted>@"), "{uri}: {msg}");
+            for secret in ["proxy-user", "s3"] {
+                assert!(!msg.contains(secret), "{uri}: {msg}");
+            }
+        }
     }
 
     /// `Debug` shows that there are credentials, not what they are.
