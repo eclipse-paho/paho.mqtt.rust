@@ -155,7 +155,8 @@ pub enum Ending {
     /// A clean end of stream: a FIN on TCP, a `close_notify` before it on
     /// TLS.
     Eof,
-    /// A WebSocket Close frame.
+    /// A WebSocket Close frame, then a clean end of stream: on TLS, with a
+    /// `close_notify`.
     CloseFrame,
     /// More data, which nothing should send after a DISCONNECT.
     Data,
@@ -864,8 +865,23 @@ where
                 if is_disconnect {
                     // What comes after the DISCONNECT tells how the client
                     // closed: a Close frame, or the connection just ending.
+                    // A Close frame is to be followed by the end of the
+                    // stream. tungstenite answers the frame and reports
+                    // `ConnectionClosed` without reading on, so the TLS
+                    // stream under it is read here: an end without a
+                    // `close_notify` is an error there.
                     let ending = match ws.read() {
-                        Ok(WsMessage::Close(_)) => Ending::CloseFrame,
+                        Ok(WsMessage::Close(_)) => match ws.read() {
+                            Err(tungstenite::Error::ConnectionClosed) => {
+                                match ws.get_mut().read(&mut [0u8; 64]) {
+                                    Ok(0) => Ending::CloseFrame,
+                                    Ok(_) => Ending::Data,
+                                    Err(e) => Ending::Error(format!("after the Close frame: {e}")),
+                                }
+                            }
+                            Ok(_) => Ending::Data,
+                            Err(e) => Ending::Error(format!("after the Close frame: {e}")),
+                        },
                         Ok(_) => Ending::Data,
                         Err(e) => Ending::Error(e.to_string()),
                     };

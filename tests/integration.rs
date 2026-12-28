@@ -1421,7 +1421,8 @@ fn test_wss_connect_publish() {
     assert_eq!(&published[0].payload[..], b"over-tls-ws");
 
     // The disconnect ends with a WebSocket Close frame (RFC 6455 §7.1.2),
-    // rather than the connection just dropping.
+    // then a TLS `close_notify` (RFC 8446 §6.1), rather than the connection
+    // just dropping.
     cli.disconnect(None).wait().unwrap();
     assert_eq!(broker.join_ending(), Some(common::Ending::CloseFrame));
 }

@@ -46,9 +46,15 @@ pub enum TlsVersion {
     /// The library's default, TLS 1.2.
     #[default]
     Default,
-    /// TLS version 1.0
+    /// TLS version 1.0.
+    ///
+    /// rustls doesn't support TLS 1.0 or 1.1, and uses TLS 1.2 instead, with
+    /// a warning in the log. OpenSSL 3 supports them, but refuses their
+    /// cipher suites at its default security level: add `@SECLEVEL=0` to
+    /// [`enabled_cipher_suites`](TlsOptionsBuilder::enabled_cipher_suites),
+    /// and the server must allow them too.
     Tls1_0,
-    /// TLS version 1.1
+    /// TLS version 1.1; see [`Tls1_0`](Self::Tls1_0).
     Tls1_1,
     /// TLS version 1.2
     Tls1_2,
@@ -104,13 +110,16 @@ pub type SslVersion = TlsVersion;
 pub struct TlsOptions {
     /// File name of the trust store.
     pub trust_store: PathBuf,
-    /// File name of the client's public key store.
+    /// File name of the client's certificate chain, leaf first; see
+    /// [`TlsOptionsBuilder::key_store`].
     pub key_store: PathBuf,
     /// File name for the private key, if not in key store.
     pub private_key: PathBuf,
-    /// Password for the private key, if any.
+    /// Password for the private key, if any; see
+    /// [`TlsOptionsBuilder::private_key_password`].
     pub private_key_password: String,
-    /// The list of cipher suites that the client presents to the server.
+    /// The cipher suites the client offers, empty for the backend's
+    /// defaults; see [`TlsOptionsBuilder::enabled_cipher_suites`].
     pub enabled_cipher_suites: String,
     /// Whether to enable verification of the server certificate.
     ///
@@ -131,7 +140,8 @@ pub struct TlsOptions {
     /// Defaults to `true`. Turning it off is a real weakening: any host
     /// holding any certificate from a trusted CA is then accepted.
     pub verify: bool,
-    /// The path to the CA certificates, if specified.
+    /// A directory of CA certificates, if specified; see
+    /// [`TlsOptionsBuilder::ca_path`].
     pub ca_path: PathBuf,
     /// The TLS error callback.
     ///
@@ -376,6 +386,12 @@ impl TlsOptionsBuilder {
     /// Set the name of the file in PEM format containing the public
     /// certificate chain of the client.
     ///
+    /// The client's own certificate comes first, then any intermediate CA
+    /// certificates between it and a root the server trusts, in order. All
+    /// of them are sent, since a server that trusts only the root needs the
+    /// intermediates to link the two (RFC 8446 §4.4.2). The root itself can
+    /// be left out.
+    ///
     /// It may also include the client's private key.
     pub fn key_store<P>(&mut self, key_store: P) -> &mut Self
     where
@@ -400,6 +416,14 @@ impl TlsOptionsBuilder {
     }
 
     /// The password to load the client's private key if it's encrypted.
+    ///
+    /// Only the OpenSSL backend can read an encrypted key; with rustls, a
+    /// password makes `connect()` fail with an [`Error::Tls`](crate::Error)
+    /// of kind `Unsupported`. With OpenSSL, an encrypted key and no password
+    /// fails the connect with an [`Error::Tls`](crate::Error) saying so: the
+    /// client never asks for one on the terminal. A password set for a key
+    /// that isn't encrypted is ignored. OpenSSL takes passwords of up to
+    /// 1024 bytes.
     pub fn private_key_password<S>(&mut self, private_key_password: S) -> &mut Self
     where
         S: Into<String>,
@@ -411,9 +435,30 @@ impl TlsOptionsBuilder {
     /// The list of cipher suites that the client will present to the server
     /// during the TLS handshake.
     ///
-    /// If this setting is omitted, its default value will be "ALL", that is,
-    /// all the cipher suites -excluding those offering no encryption- will
-    /// be considered.
+    /// Left empty, the default, the backend's own defaults are offered:
+    /// with rustls, every suite the crypto provider supports (fewer with
+    /// `fips`); with OpenSSL, its default list, which the system's OpenSSL
+    /// configuration may narrow. Neither offers a suite without encryption.
+    ///
+    /// The names are each backend's own, so a list written for one doesn't
+    /// work with the other:
+    ///
+    /// - **rustls**: suite names as rustls spells them, separated by `:` or
+    ///   `,`, in any case: `TLS13_AES_256_GCM_SHA384`,
+    ///   `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`. A list with no TLS 1.3
+    ///   suite turns TLS 1.3 off, and one with only TLS 1.3 suites, TLS 1.2.
+    /// - **OpenSSL**: the TLS 1.3 suite names (`TLS_AES_128_GCM_SHA256`,
+    ///   `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`,
+    ///   `TLS_AES_128_CCM_SHA256`, `TLS_AES_128_CCM_8_SHA256`), and an
+    ///   OpenSSL cipher list for TLS 1.2 and earlier (`ECDHE-ECDSA-AES128-GCM-SHA256`,
+    ///   `HIGH:!aNULL`), mixed in one string, separated by `:`, `,`, or
+    ///   spaces. A list with only TLS 1.3 suites requires TLS 1.3. A list
+    ///   with none leaves TLS 1.3 on with its default suites.
+    ///
+    /// With either, a name the backend doesn't know is passed over if
+    /// another one is good; a list where none is fails the connect with an
+    /// [`Error::Tls`](crate::Error) of kind `Config`. A NUL character fails
+    /// it with [`Error::InvalidArgument`](crate::Error).
     pub fn enabled_cipher_suites<S>(&mut self, enabled_cipher_suites: S) -> &mut Self
     where
         S: Into<String>,
@@ -455,7 +500,8 @@ impl TlsOptionsBuilder {
 
     /// If set, this points to a directory containing CA certificates
     /// in PEM format. Every certificate in each file is used, so a file may
-    /// be a bundle; files that are not PEM are passed over.
+    /// be a bundle; files that are not PEM are passed over, and each one
+    /// that is passed over is logged at debug level.
     pub fn ca_path<P>(&mut self, ca_path: P) -> &mut Self
     where
         P: AsRef<Path>,

@@ -2259,20 +2259,21 @@ impl<B: Backend> Session<B> {
     /// remembers, then puts everything outstanding back on the wire.
     ///
     /// When `resumed` is false the server has no memory of this session —
-    /// either we asked for a clean start, or it lost ours. What that means
-    /// per message:
+    /// either we asked for a clean start, or it lost ours — and
+    /// [`discard_unresumable`](Self::discard_unresumable) discards the
+    /// client's half of it first:
     ///
-    /// * **QoS 1** is re-sent. Its contract is at-least-once, and a message
-    ///   the server never acknowledged may never have arrived.
-    /// * **QoS 2 is abandoned**, and its token fails. Exactly-once is a
-    ///   guarantee made *within* a session: once the server has forgotten
-    ///   the exchange, re-sending could duplicate a message it already
-    ///   delivered, and staying silent would leave the caller waiting for a
-    ///   PUBCOMP that can never come. Quietly downgrading to at-least-once
-    ///   would break the contract the caller asked for, so the failure is
-    ///   reported instead.
+    /// * **Outbound QoS 1 and QoS 2 are abandoned**, and their tokens fail
+    ///   with [`Error::SessionNotResumed`]. They belong to a session the
+    ///   server has said no longer exists, so re-sending one with DUP and
+    ///   its old identifier would be wrong; for QoS 2 it could also
+    ///   duplicate a message the server already delivered. Whether each
+    ///   reached the server is unknown, so the application decides whether
+    ///   to publish it again.
     /// * **Inbound QoS 2** state is dropped: the server will not re-send the
     ///   PUBRELs those messages are waiting for.
+    ///
+    /// (Un)subscribes awaiting acknowledgement are re-sent either way.
     fn resume(&mut self, resumed: bool) {
         if !resumed {
             self.discard_unresumable();

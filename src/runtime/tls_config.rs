@@ -427,18 +427,28 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
         }
     }
 
-    // ca_path: load every file in the directory as PEM; silently skip
-    // non-PEM / unreadable files so mixed-content directories work.
+    // ca_path: load every file in the directory as PEM; skip non-PEM /
+    // unreadable files so mixed-content directories work, logging each.
     if !tls.ca_path.as_os_str().is_empty() {
         for entry in std::fs::read_dir(&tls.ca_path).map_err(Error::Io)? {
             let path = entry.map_err(Error::Io)?.path();
-            if path.is_file()
-                && let Ok(f) = std::fs::File::open(&path)
-            {
-                let mut r = BufReader::new(f);
-                for cert in rustls_pemfile::certs(&mut r).flatten() {
-                    let _ = root_store.add(cert);
+            if !path.is_file() {
+                continue;
+            }
+            let certs: Vec<_> = match std::fs::File::open(&path) {
+                Ok(f) => rustls_pemfile::certs(&mut BufReader::new(f))
+                    .flatten()
+                    .collect(),
+                Err(e) => {
+                    log::debug!("ca_path: passing over {}: {e}", path.display());
+                    continue;
                 }
+            };
+            if certs.is_empty() {
+                log::debug!("ca_path: passing over {}: no certificate", path.display());
+            }
+            for cert in certs {
+                let _ = root_store.add(cert);
             }
         }
     }
@@ -597,18 +607,25 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
     }
 
     // CA certificate directory — load every certificate in each PEM file,
-    // as the rustls backend does (a bundle holds several); silently skip
-    // non-PEM files.
+    // as the rustls backend does (a bundle holds several); skip non-PEM
+    // files, logging each.
     if !tls.ca_path.as_os_str().is_empty() {
         for entry in std::fs::read_dir(&tls.ca_path).map_err(Error::Io)? {
             let path = entry.map_err(Error::Io)?.path();
-            if path.is_file()
-                && let Ok(pem) = std::fs::read(&path)
-                && let Ok(certs) = X509::stack_from_pem(&pem)
-            {
-                for cert in certs {
-                    let _ = builder.cert_store_mut().add_cert(cert);
+            if !path.is_file() {
+                continue;
+            }
+            let certs = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|pem| X509::stack_from_pem(&pem).map_err(|e| e.to_string()));
+            match certs {
+                Ok(certs) if !certs.is_empty() => {
+                    for cert in certs {
+                        let _ = builder.cert_store_mut().add_cert(cert);
+                    }
                 }
+                Ok(_) => log::debug!("ca_path: passing over {}: no certificate", path.display()),
+                Err(e) => log::debug!("ca_path: passing over {}: {e}", path.display()),
             }
         }
     }

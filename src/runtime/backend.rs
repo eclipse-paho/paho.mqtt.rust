@@ -116,9 +116,17 @@ pub(crate) trait Backend: 'static {
     /// Makes one attempt to write `bufs`, in order, and returns the number
     /// of bytes the transport accepted, which may be fewer than offered.
     ///
-    /// Must be cancel-safe: if the future is dropped before completion,
-    /// nothing was written. The run loop polls it as one branch of a
+    /// Must be cancel-safe: if the future is dropped before completion, no
+    /// bytes were accepted. The run loop polls it as one branch of a
     /// `select!` and drops it whenever another branch wins.
+    ///
+    /// No bytes accepted is not quite nothing written, though. A TLS
+    /// transport may already have turned the start of `bufs` into a record
+    /// it could not send yet; OpenSSL holds on to it and expects the write
+    /// to be retried. So the next write after one that pends or is dropped
+    /// must offer the same bytes again, at least as many, though they may
+    /// have moved. [`Outbox`](super::outbox::Outbox) does: it only appends,
+    /// and gives up bytes only once a write has accepted them.
     fn write_vectored(
         writer: &mut Self::Writer,
         bufs: &[IoSlice<'_>],

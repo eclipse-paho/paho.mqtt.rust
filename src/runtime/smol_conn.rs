@@ -175,6 +175,9 @@ pub(super) struct WsConnection<S> {
     pending_msg: Option<Vec<u8>>,
     /// The last flush returned `Pending`: a frame is still going out.
     flushing: bool,
+    /// The Close frame has gone out, on the way to closing the stream under
+    /// it.
+    close_sent: bool,
 }
 
 #[cfg(feature = "smol-websocket")]
@@ -187,6 +190,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConnection<S> {
             write_buf: Vec::new(),
             pending_msg: None,
             flushing: false,
+            close_sent: false,
         }
     }
 
@@ -336,11 +340,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsConnection<S> {
         res
     }
 
+    /// Sends a Close frame (RFC 6455 §5.5.1), then closes the stream under
+    /// it: tungstenite's close stops at the frame, which would leave a TLS
+    /// stream without its `close_notify` and a TCP one without a FIN. Does
+    /// not wait for the server's Close frame.
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         use futures::Sink;
-        Pin::new(&mut self.get_mut().stream)
-            .poll_close(cx)
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))
+        let this = self.get_mut();
+        if !this.close_sent {
+            std::task::ready!(Pin::new(&mut this.stream).poll_close(cx))
+                .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+            this.close_sent = true;
+        }
+        Pin::new(this.stream.get_mut()).poll_close(cx)
     }
 }
 
