@@ -67,6 +67,12 @@ fn no_certificate_err(path: &std::path::Path) -> Error {
     config_err(format!("no certificate found in {}", path.display()))
 }
 
+/// Held while a client's TLS configuration is being built, so that a
+/// client has only one build under way at a time. One per client, shared by
+/// all its connects.
+#[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
+pub(crate) type BuildLock = std::sync::Arc<futures::lock::Mutex<()>>;
+
 /// Builds a TLS configuration from `tls` on a thread of its own, and awaits
 /// the result.
 ///
@@ -82,16 +88,26 @@ fn no_certificate_err(path: &std::path::Path) -> Error {
 /// read that never returns would also hang dropping the last client. Left
 /// alone, the thread ends whenever the read does. A panic in `build` fails
 /// this connect attempt instead of ending the event loop.
+///
+/// The thread holds the client's `lock` until it ends. An attempt that
+/// times out leaves its thread behind, and each later one would start
+/// another, leaking a thread per attempt for as long as the read stays
+/// stuck. Instead, a later attempt waits for the lock, and ends at its
+/// `connect_timeout` without starting a thread. Once the stuck read ends,
+/// the next attempt builds afresh, reading the files again.
 #[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
 pub(crate) async fn build_off_loop<T: Send + 'static>(
     tls: &crate::TlsOptions,
+    lock: &BuildLock,
     build: fn(&crate::TlsOptions) -> Result<T>,
 ) -> Result<T> {
+    let guard = lock.clone().lock_owned().await;
     let tls = tls.clone();
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::Builder::new()
         .name("paho-tls-config".into())
         .spawn(move || {
+            let _guard = guard;
             let _ = tx.send(build(&tls));
         })
         .map_err(Error::Io)?;

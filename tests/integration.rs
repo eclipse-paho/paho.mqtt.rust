@@ -2533,6 +2533,36 @@ mod tls_verify {
         broker.join();
     }
 
+    /// Whether this is the child process `test` runs in. If not, runs it in
+    /// one, with the environment variables in `env` set (or, with `None`,
+    /// removed), and checks that it passed.
+    ///
+    /// For a test that changes or counts something belonging to the whole
+    /// process, which the other tests, running on other threads, share.
+    fn in_child(test: &str, env: &[(&str, Option<&str>)]) -> bool {
+        const CHILD: &str = "PAHO_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            return true;
+        }
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test, "--nocapture"]).env(CHILD, test);
+        for (name, value) in env {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // A name that matched no test would pass with "0 passed".
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "the child failed:\n{stdout}\n{stderr}"
+        );
+        false
+    }
+
     /// A system CA file that can't be loaded (`SSL_CERT_FILE` naming one
     /// that doesn't exist) fails no connect that doesn't need it: one with
     /// its own trust store, or one that checks no certificate. With rustls,
@@ -2544,27 +2574,9 @@ mod tls_verify {
     /// there.
     #[test]
     fn test_tls_bad_system_cert_file() {
-        const CHILD: &str = "PAHO_TEST_BAD_SYSTEM_CERT_FILE";
         const MISSING: &str = "/nonexistent/paho-test-ca.pem";
-
-        if std::env::var_os(CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tls_verify::test_tls_bad_system_cert_file",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("SSL_CERT_FILE", MISSING)
-                .env_remove("SSL_CERT_DIR")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                out.status.success() && stdout.contains("1 passed"),
-                "the child failed:\n{stdout}\n{stderr}"
-            );
+        let env = [("SSL_CERT_FILE", Some(MISSING)), ("SSL_CERT_DIR", None)];
+        if !in_child("tls_verify::test_tls_bad_system_cert_file", &env) {
             return;
         }
 
@@ -3093,6 +3105,83 @@ mod tls_verify {
         assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
 
         other.disconnect(None).wait().ok();
+        broker.join();
+    }
+
+    /// While a trust store's read is stuck, a client's later attempts wait
+    /// for it rather than each starting a thread of its own: five timed-out
+    /// connects leave one configuration thread. Once the read ends, the
+    /// next attempt reads the file afresh and connects.
+    ///
+    /// The threads are counted in `/proc/self/task`, so this runs in a child
+    /// process, where no other test is starting threads of its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_tls_stuck_config_read_uses_one_thread() {
+        if !in_child(
+            "tls_verify::test_tls_stuck_config_read_uses_one_thread",
+            &[],
+        ) {
+            return;
+        }
+        // Thread names are cut to 15 bytes, which this just fits.
+        let config_threads = || {
+            std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+                .filter(|name| name.trim_end() == "paho-tls-config")
+                .count()
+        };
+
+        let certs = common::TestCerts::new("broker.invalid");
+        let dir = tempfile::tempdir().unwrap();
+        let trust = dir.path().join("ca.pem");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&trust)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed");
+
+        let broker = common::spawn_tls_broker(&certs, accepting);
+        let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+        let tls = mqtt::TlsOptionsBuilder::new()
+            .trust_store(&trust)
+            .disable_default_trust_store(true)
+            .verify(false) // the certificate names broker.invalid, we dial 127.0.0.1
+            .finalize();
+        let opts = |timeout| {
+            mqtt::ConnectOptionsBuilder::new()
+                .tls_options(tls.clone())
+                .connect_timeout(timeout)
+                .finalize()
+        };
+
+        // Opening the FIFO to read blocks until a writer opens it.
+        for i in 0..5 {
+            let res = cli
+                .connect(opts(Duration::from_millis(300)))
+                .wait_for(TIMEOUT);
+            assert!(matches!(res, Err(mqtt::Error::Timeout)), "{i}: {res:?}");
+        }
+        assert_eq!(config_threads(), 1);
+
+        // Ends the stuck read: the FIFO is moved aside, so the next read
+        // finds a file in its place, and opened for writing and closed, so
+        // the reader blocked on it sees an empty file.
+        let stuck = dir.path().join("stuck");
+        std::fs::rename(&trust, &stuck).unwrap();
+        drop(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&stuck)
+                .unwrap(),
+        );
+        std::fs::copy(certs.ca_path(), &trust).unwrap();
+
+        cli.connect(opts(Duration::from_secs(5)))
+            .wait_for(TIMEOUT)
+            .expect("the next attempt should read the trust store afresh");
+        cli.disconnect(None).wait().ok();
         broker.join();
     }
 

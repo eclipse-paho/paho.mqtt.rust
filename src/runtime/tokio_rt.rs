@@ -355,7 +355,7 @@ impl Backend for TokioBackend {
             #[cfg(feature = "tls")]
             ServerAddr::Tls { host, port } => {
                 let tls = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
-                let config = build_off_loop(tls, make_tls_config).await?;
+                let config = build_off_loop(tls, &p.tls_build_lock, make_tls_config).await?;
                 let connector = TlsConnector::from(config);
                 let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
                     .map_err(|_| invalid_server_name(host))?
@@ -370,7 +370,8 @@ impl Backend for TokioBackend {
             #[cfg(all(not(feature = "tls"), feature = "openssl"))]
             ServerAddr::Tls { host, port } => {
                 let tls_opts = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
-                let connector = build_off_loop(tls_opts, make_openssl_config).await?;
+                let connector =
+                    build_off_loop(tls_opts, &p.tls_build_lock, make_openssl_config).await?;
                 let ssl = openssl_ssl_for(&connector, tls_opts, host.as_str())?;
                 let tcp = tcp_maybe_proxied(&p.https_proxy, host.as_str(), *port).await?;
                 let mut stream = tokio_openssl::SslStream::new(ssl, tcp).map_err(config_err)?;
@@ -395,7 +396,7 @@ impl Backend for TokioBackend {
             #[cfg(all(feature = "websocket", feature = "tls"))]
             ServerAddr::Wss { host, port, path } => {
                 let tls = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
-                let config = build_off_loop(tls, make_tls_config).await?;
+                let config = build_off_loop(tls, &p.tls_build_lock, make_tls_config).await?;
                 let connector = TlsConnector::from(config);
                 let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
                     .map_err(|_| invalid_server_name(host))?
@@ -415,7 +416,8 @@ impl Backend for TokioBackend {
             #[cfg(all(feature = "websocket", not(feature = "tls"), feature = "openssl"))]
             ServerAddr::Wss { host, port, path } => {
                 let tls_opts = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
-                let connector = build_off_loop(tls_opts, make_openssl_config).await?;
+                let connector =
+                    build_off_loop(tls_opts, &p.tls_build_lock, make_openssl_config).await?;
                 let ssl = openssl_ssl_for(&connector, tls_opts, host.as_str())?;
                 let tcp = tcp_maybe_proxied(&p.https_proxy, host.as_str(), *port).await?;
                 let mut stream = tokio_openssl::SslStream::new(ssl, tcp).map_err(config_err)?;

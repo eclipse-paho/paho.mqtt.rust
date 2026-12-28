@@ -304,7 +304,7 @@ impl Backend for SmolBackend {
             #[cfg(feature = "smol-tls")]
             ServerAddr::Tls { host, port } => {
                 let tls = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
-                let config = build_off_loop(tls, make_tls_config).await?;
+                let config = build_off_loop(tls, &p.tls_build_lock, make_tls_config).await?;
                 let connector = futures_rustls::TlsConnector::from(config);
                 let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
                     .map_err(|_| invalid_server_name(host))?
@@ -331,7 +331,7 @@ impl Backend for SmolBackend {
             #[cfg(all(feature = "smol-websocket", feature = "smol-tls"))]
             ServerAddr::Wss { host, port, path } => {
                 let tls = p.tls.as_ref().ok_or(Error::MissingTlsOptions)?;
-                let config = build_off_loop(tls, make_tls_config).await?;
+                let config = build_off_loop(tls, &p.tls_build_lock, make_tls_config).await?;
                 let connector = futures_rustls::TlsConnector::from(config);
                 let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
                     .map_err(|_| invalid_server_name(host))?

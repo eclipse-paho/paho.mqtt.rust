@@ -5555,6 +5555,8 @@ mod tests {
             auth: None,
             #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
             tls: None,
+            #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
+            tls_build_lock: Default::default(),
             #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
             http_headers: Default::default(),
             http_proxy: String::new(),

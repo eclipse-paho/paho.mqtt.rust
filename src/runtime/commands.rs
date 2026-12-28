@@ -354,6 +354,10 @@ pub(crate) struct ConnectParams {
     /// TLS options; `Some` only when using a TLS transport.
     #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
     pub tls: Option<crate::TlsOptions>,
+    /// The client's lock on building a TLS configuration; see
+    /// [`build_off_loop`](super::tls_config::build_off_loop).
+    #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
+    pub tls_build_lock: super::tls_config::BuildLock,
     /// HTTP headers included in the WebSocket upgrade request.
     #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
     pub http_headers: HashMap<String, String>,
@@ -794,6 +798,8 @@ mod tests {
             auth: None,
             #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
             tls: None,
+            #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
+            tls_build_lock: Default::default(),
             #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
             http_headers: HashMap::new(),
             http_proxy: String::new(),

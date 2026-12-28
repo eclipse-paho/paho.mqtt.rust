@@ -360,6 +360,10 @@ pub(crate) struct InnerAsyncClient {
     /// connected with an empty one. Set by the event loop before the
     /// connect token resolves.
     assigned_id: Arc<RwLock<Option<String>>>,
+    /// Held while a TLS configuration is being built for one of this
+    /// client's connects, so that only one is built at a time.
+    #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
+    tls_build_lock: crate::runtime::tls_config::BuildLock,
     /// The options used to create the client.
     opts: CreateOptions,
     /// The options for the most recent connection attempt.
@@ -408,6 +412,8 @@ impl InnerAsyncClient {
             state,
             mqtt_version: AtomicU8::new(ver as u8),
             assigned_id: Arc::new(RwLock::new(None)),
+            #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
+            tls_build_lock: Default::default(),
             opts,
             conn_opts: RwLock::new(ConnectOptions {
                 mqtt_version: ver,
@@ -680,6 +686,8 @@ impl AsyncClient {
             auth: opts.auth_handler,
             #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
             tls: opts.tls,
+            #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
+            tls_build_lock: Arc::clone(&self.inner.tls_build_lock),
             #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
             http_headers: opts.http_headers,
             http_proxy: opts.http_proxy,
