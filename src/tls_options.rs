@@ -417,13 +417,14 @@ impl TlsOptionsBuilder {
 
     /// The password to load the client's private key if it's encrypted.
     ///
-    /// Only the OpenSSL backend can read an encrypted key; with rustls, a
-    /// password makes `connect()` fail with an [`Error::Tls`](crate::Error)
-    /// of kind `Unsupported`. With OpenSSL, an encrypted key and no password
-    /// fails the connect with an [`Error::Tls`](crate::Error) saying so: the
-    /// client never asks for one on the terminal. A password set for a key
-    /// that isn't encrypted is ignored. OpenSSL takes passwords of up to
-    /// 1024 bytes.
+    /// Only the OpenSSL backend can read an encrypted key; with rustls, an
+    /// encrypted key makes `connect()` fail with an
+    /// [`Error::Tls`](crate::Error) of kind `Unsupported`, whether or not a
+    /// password is set. With OpenSSL, an encrypted key and no password fails
+    /// the connect with an [`Error::Tls`](crate::Error) saying so: the
+    /// client never asks for one on the terminal. With either backend, a
+    /// password set for a key that isn't encrypted is ignored, so the same
+    /// options work with both. OpenSSL takes passwords of up to 1024 bytes.
     pub fn private_key_password<S>(&mut self, private_key_password: S) -> &mut Self
     where
         S: Into<String>,

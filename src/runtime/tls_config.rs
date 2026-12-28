@@ -35,6 +35,8 @@ use openssl::{
     ssl::{SslConnector, SslMethod, SslRef, SslVerifyMode, SslVersion as OpenSslProtoVersion},
     x509::{X509, store::X509StoreBuilder, verify::X509VerifyFlags},
 };
+#[cfg(any(feature = "tls", feature = "smol-tls"))]
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 #[cfg(all(feature = "openssl", not(feature = "tls")))]
 use std::path::Path;
 #[cfg(any(feature = "tls", feature = "smol-tls"))]
@@ -48,6 +50,21 @@ type TlsResult<T> = std::result::Result<T, rustls::Error>;
 /// An error for `TlsOptions` that cannot be turned into a configuration.
 pub(crate) fn config_err(msg: impl ToString) -> Error {
     TlsError::new(TlsErrorKind::Config, msg.to_string()).into()
+}
+
+// The errors for certificate and key files, worded the same for both
+// backends.
+
+/// A certificate or key file that holds something the backend can't parse.
+#[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
+fn bad_file_err(path: &std::path::Path, err: impl std::fmt::Display) -> Error {
+    config_err(format!("{}: {err}", path.display()))
+}
+
+/// A certificate file that holds no PEM certificate.
+#[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
+fn no_certificate_err(path: &std::path::Path) -> Error {
+    config_err(format!("no certificate found in {}", path.display()))
 }
 
 /// Builds a TLS configuration from `tls` on a thread of its own, and awaits
@@ -383,8 +400,8 @@ fn filter_cipher_suites(
 /// * `trust_store` — PEM file of trusted CA certificates.
 /// * `ca_path` — directory of PEM CA certificate files (all files loaded).
 /// * `key_store` / `private_key` — client certificate and private key.
-/// * `private_key_password` — **not supported** by rustls; returns an error
-///   if set.
+/// * `private_key_password` — ignored: rustls can't read an encrypted key,
+///   which is refused whether or not a password is set.
 /// * `enable_server_cert_auth` — when `false`, installs [`NoCertVerifier`].
 /// * `version` — the lowest allowed TLS protocol version; TLS 1.0 and 1.1
 ///   are not supported by rustls and fall back to TLS 1.2 with a warning.
@@ -395,17 +412,6 @@ fn filter_cipher_suites(
 pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::ClientConfig>> {
     use crate::TlsVersion;
     use rustls::RootCertStore;
-    use std::io::BufReader;
-
-    // Encrypted private keys require out-of-band decryption not supported by
-    // the rustls backend.
-    if !tls.private_key_password.is_empty() {
-        return Err(TlsError::new(
-            TlsErrorKind::Unsupported,
-            "encrypted private keys are not supported with the rustls TLS backend",
-        )
-        .into());
-    }
 
     // ---- Root certificate store ----
     let mut root_store = RootCertStore::empty();
@@ -418,37 +424,43 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
     }
 
     if !tls.trust_store.as_os_str().is_empty() {
-        let f = std::fs::File::open(&tls.trust_store).map_err(Error::Io)?;
-        let mut r = BufReader::new(f);
-        for cert in rustls_pemfile::certs(&mut r) {
+        for cert in read_pem_certs(&tls.trust_store)? {
             root_store
-                .add(cert.map_err(Error::Io)?)
-                .map_err(config_err)?;
+                .add(cert)
+                .map_err(|e| bad_file_err(&tls.trust_store, e))?;
         }
     }
 
-    // ca_path: load every file in the directory as PEM; skip non-PEM /
-    // unreadable files so mixed-content directories work, logging each.
+    // ca_path: load every certificate in each file of the directory; pass
+    // over unreadable and non-PEM files so that mixed-content directories
+    // work, logging each, and damaged entries, keeping the rest of the file.
     if !tls.ca_path.as_os_str().is_empty() {
         for entry in std::fs::read_dir(&tls.ca_path).map_err(Error::Io)? {
             let path = entry.map_err(Error::Io)?.path();
             if !path.is_file() {
                 continue;
             }
-            let certs: Vec<_> = match std::fs::File::open(&path) {
-                Ok(f) => rustls_pemfile::certs(&mut BufReader::new(f))
-                    .flatten()
-                    .collect(),
+            let pem = match std::fs::read(&path) {
+                Ok(pem) => pem,
                 Err(e) => {
                     log::debug!("ca_path: passing over {}: {e}", path.display());
                     continue;
                 }
             };
-            if certs.is_empty() {
-                log::debug!("ca_path: passing over {}: no certificate", path.display());
+            let mut found = false;
+            for cert in CertificateDer::pem_slice_iter(&pem) {
+                match cert
+                    .map_err(|e| e.to_string())
+                    .and_then(|cert| root_store.add(cert).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => found = true,
+                    Err(e) => {
+                        log::debug!("ca_path: passing over an entry in {}: {e}", path.display())
+                    }
+                }
             }
-            for cert in certs {
-                let _ = root_store.add(cert);
+            if !found {
+                log::debug!("ca_path: passing over {}: no certificate", path.display());
             }
         }
     }
@@ -507,21 +519,13 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
 
     // ---- Client authentication ----
     let mut config = if !tls.key_store.as_os_str().is_empty() {
-        let cert_f = std::fs::File::open(&tls.key_store).map_err(Error::Io)?;
-        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut BufReader::new(cert_f))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(Error::Io)?;
-
+        let certs = read_pem_certs(&tls.key_store)?;
         let key_path = if !tls.private_key.as_os_str().is_empty() {
             &tls.private_key
         } else {
             &tls.key_store
         };
-        let key_f = std::fs::File::open(key_path).map_err(Error::Io)?;
-        let key = rustls_pemfile::private_key(&mut BufReader::new(key_f))
-            .map_err(Error::Io)?
-            .ok_or_else(|| config_err("no private key found in key store"))?;
+        let key = read_pem_private_key(key_path)?;
 
         wants_client
             .with_client_auth_cert(certs, key)
@@ -536,6 +540,52 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
     }
 
     Ok(StdArc::new(config))
+}
+
+/// Reads every certificate in a PEM file, for rustls.
+///
+/// A file that can't be read is an `Error::Io`. One that holds no
+/// certificate, a DER file among them, or a damaged entry, is a
+/// configuration error naming the file. The file is read whole before it
+/// is parsed, so a read that fails is one error, however the parser would
+/// have taken it.
+#[cfg(any(feature = "tls", feature = "smol-tls"))]
+fn read_pem_certs(path: &std::path::Path) -> Result<Vec<CertificateDer<'static>>> {
+    let pem = std::fs::read(path).map_err(Error::Io)?;
+    let certs = CertificateDer::pem_slice_iter(&pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| bad_file_err(path, e))?;
+    if certs.is_empty() {
+        return Err(no_certificate_err(path));
+    }
+    Ok(certs)
+}
+
+/// Reads the first private key in a PEM file, for rustls: PKCS#8, PKCS#1
+/// (RSA), or SEC1 (EC).
+///
+/// A file that can't be read is an `Error::Io`. An encrypted key is
+/// `Unsupported`, as rustls can't decrypt one. It is recognised by its PEM
+/// markers before parsing, since the parser takes an encrypted PKCS#8 key
+/// for no key at all, and the older PEM encryption for damaged base64.
+#[cfg(any(feature = "tls", feature = "smol-tls"))]
+fn read_pem_private_key(path: &std::path::Path) -> Result<PrivateKeyDer<'static>> {
+    let pem = std::fs::read(path).map_err(Error::Io)?;
+
+    let holds = |marker: &[u8]| pem.windows(marker.len()).any(|w| w == marker);
+    if holds(b"-----BEGIN ENCRYPTED PRIVATE KEY-----") || holds(b"Proc-Type: 4,ENCRYPTED") {
+        let msg = format!(
+            "{}: the private key is encrypted, which rustls can't read; \
+             decrypt it, or build with the `openssl` feature",
+            path.display()
+        );
+        return Err(TlsError::new(TlsErrorKind::Unsupported, msg).into());
+    }
+
+    PrivateKeyDer::from_pem_slice(&pem).map_err(|e| match e {
+        rustls::pki_types::pem::Error::NoItemsFound => bad_file_err(path, "no private key found"),
+        e => bad_file_err(path, e),
+    })
 }
 
 /// Builds an OpenSSL [`SslConnector`] from [`TlsOptions`](crate::TlsOptions).
@@ -770,14 +820,10 @@ fn split_cipher_suites(spec: &str) -> (Vec<&'static str>, Vec<&str>) {
 #[cfg(all(feature = "openssl", not(feature = "tls")))]
 fn read_certs(path: &Path) -> Result<Vec<X509>> {
     let pem = std::fs::read(path).map_err(Error::Io)?;
-    let certs =
-        X509::stack_from_pem(&pem).map_err(|e| config_err(format!("{}: {e}", path.display())))?;
+    let certs = X509::stack_from_pem(&pem).map_err(|e| bad_file_err(path, e))?;
     // `stack_from_pem` gives an empty list, not an error, for a file with none.
     if certs.is_empty() {
-        return Err(config_err(format!(
-            "no certificate found in {}",
-            path.display()
-        )));
+        return Err(no_certificate_err(path));
     }
     Ok(certs)
 }
@@ -814,7 +860,7 @@ fn read_private_key(path: &Path, password: &str) -> Result<PKey<Private>> {
         } else {
             format!("cannot read the private key: {e}")
         };
-        config_err(format!("{}: {why}", path.display()))
+        bad_file_err(path, why)
     })
 }
 
@@ -947,6 +993,195 @@ mod tests {
             kind_of(io::ErrorKind::ConnectionReset.into()),
             HandshakeFailed
         );
+    }
+
+    // ---- Certificate and key files ----
+
+    fn write(contents: &[u8]) -> tempfile::TempPath {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(contents).unwrap();
+        file.into_temp_path()
+    }
+
+    // A self-signed certificate, as PEM, and its (ECDSA P-256) key, as
+    // PKCS#8 PEM.
+    fn cert_and_key(name: &str) -> (String, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec![name.to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    fn trust_opts(path: &std::path::Path) -> crate::TlsOptionsBuilder {
+        let mut opts = crate::TlsOptionsBuilder::new();
+        opts.disable_default_trust_store(true).trust_store(path);
+        opts
+    }
+
+    fn client_opts(cert: &std::path::Path, key: &std::path::Path) -> crate::TlsOptionsBuilder {
+        let mut opts = crate::TlsOptionsBuilder::new();
+        opts.disable_default_trust_store(true)
+            .enable_server_cert_auth(false)
+            .key_store(cert)
+            .private_key(key);
+        opts
+    }
+
+    // The kind and message of the error building `tls` gives.
+    fn tls_err(tls: &crate::TlsOptions) -> (TlsErrorKind, String) {
+        match make_tls_config(tls) {
+            Err(Error::Tls(e)) => (e.kind(), e.message().to_string()),
+            Err(e) => panic!("expected a TLS error, got {e:?}"),
+            Ok(_) => panic!("expected a TLS error, got a configuration"),
+        }
+    }
+
+    // A trust store with no PEM certificate in it, a DER file among them, is
+    // a configuration error naming the file, with or without the host name
+    // checked, rather than a server that seems untrusted at the handshake.
+    #[test]
+    fn test_trust_store_with_no_certificate() {
+        let (pem, _) = cert_and_key("ca.invalid");
+        let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        for contents in [&b"not a certificate\n"[..], der.as_ref()] {
+            let file = write(contents);
+            for verify in [true, false] {
+                let (kind, msg) = tls_err(&trust_opts(&file).verify(verify).finalize());
+                assert_eq!(kind, TlsErrorKind::Config, "{msg}");
+                assert!(msg.starts_with("no certificate found in "), "{msg}");
+                assert!(msg.contains(&file.display().to_string()), "{msg}");
+            }
+        }
+    }
+
+    // A damaged entry in a trust store is a configuration error naming the
+    // file, even with a good certificate beside it.
+    #[test]
+    fn test_trust_store_with_a_damaged_entry() {
+        let (pem, _) = cert_and_key("ca.invalid");
+        let damaged = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+        let file = write(format!("{pem}{damaged}").as_bytes());
+        let (kind, msg) = tls_err(&trust_opts(&file).finalize());
+        assert_eq!(kind, TlsErrorKind::Config, "{msg}");
+        assert!(msg.starts_with(&file.display().to_string()), "{msg}");
+    }
+
+    // A key store holding a key but no certificate is a configuration error
+    // naming the file, not a missing certificate at the handshake.
+    #[test]
+    fn test_key_store_with_no_certificate() {
+        let (_, key) = cert_and_key("client.invalid");
+        let file = write(key.as_bytes());
+        let (kind, msg) = tls_err(&client_opts(&file, &file).finalize());
+        assert_eq!(kind, TlsErrorKind::Config, "{msg}");
+        assert!(msg.starts_with("no certificate found in "), "{msg}");
+    }
+
+    // A key file with no key in it is a configuration error naming it.
+    #[test]
+    fn test_private_key_file_with_no_key() {
+        let (cert, _) = cert_and_key("client.invalid");
+        let cert = write(cert.as_bytes());
+        let (kind, msg) = tls_err(&client_opts(&cert, &cert).finalize());
+        assert_eq!(kind, TlsErrorKind::Config, "{msg}");
+        assert!(msg.ends_with(": no private key found"), "{msg}");
+    }
+
+    // An encrypted key, in either PEM form, is `Unsupported`, password or
+    // not, with a message saying what to do. It is recognised by its
+    // markers, so the encrypted contents here are made up.
+    #[test]
+    fn test_encrypted_private_key_is_unsupported() {
+        let (cert, key) = cert_and_key("client.invalid");
+        let cert = write(cert.as_bytes());
+        let pkcs8 = "-----BEGIN ENCRYPTED PRIVATE KEY-----\n\
+                     MIGbMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAhOoQhvWVS4KgICCAAw\n\
+                     -----END ENCRYPTED PRIVATE KEY-----\n";
+        // The older form, an encrypted SEC1 key: the base64 body would not
+        // parse, since the headers precede it.
+        let body: String = key.lines().filter(|l| !l.starts_with("-----")).collect();
+        let legacy = format!(
+            "-----BEGIN EC PRIVATE KEY-----\n\
+             Proc-Type: 4,ENCRYPTED\n\
+             DEK-Info: AES-256-CBC,8B1F1B0D2D0C0E3A4F5E6D7C8B9A0F1E\n\n\
+             {body}\n-----END EC PRIVATE KEY-----\n"
+        );
+        for pem in [pkcs8.to_string(), legacy] {
+            let key = write(pem.as_bytes());
+            for password in ["", "secret"] {
+                let tls = client_opts(&cert, &key)
+                    .private_key_password(password)
+                    .finalize();
+                let (kind, msg) = tls_err(&tls);
+                assert_eq!(kind, TlsErrorKind::Unsupported, "{msg}");
+                assert!(msg.contains("encrypted"), "{msg}");
+                assert!(msg.contains("`openssl` feature"), "{msg}");
+            }
+        }
+    }
+
+    // A key that isn't encrypted loads whether or not a password is set, as
+    // with OpenSSL, so the same options work with both backends.
+    #[test]
+    fn test_plain_private_key_ignores_a_password() {
+        let (cert, key) = cert_and_key("client.invalid");
+        let (cert, key) = (write(cert.as_bytes()), write(key.as_bytes()));
+        for password in ["", "secret"] {
+            let tls = client_opts(&cert, &key)
+                .private_key_password(password)
+                .finalize();
+            make_tls_config(&tls).unwrap();
+        }
+        // And with no key or certificate at all.
+        let tls = crate::TlsOptionsBuilder::new()
+            .disable_default_trust_store(true)
+            .private_key_password("secret")
+            .finalize();
+        make_tls_config(&tls).unwrap();
+    }
+
+    // A file that doesn't exist is an `Error::Io`.
+    #[test]
+    fn test_missing_files_are_io_errors() {
+        let (cert, key) = cert_and_key("client.invalid");
+        let (cert, key) = (write(cert.as_bytes()), write(key.as_bytes()));
+        let missing = std::path::Path::new("/nonexistent/paho-test.pem");
+        for tls in [
+            trust_opts(missing).finalize(),
+            client_opts(missing, &key).finalize(),
+            client_opts(&cert, missing).finalize(),
+        ] {
+            match make_tls_config(&tls) {
+                Err(Error::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
+                other => panic!("expected Error::Io, got {:?}", other.err()),
+            }
+        }
+    }
+
+    // `ca_path` keeps every good certificate: those in a file beside an
+    // unreadable one, and those in a file after a damaged entry.
+    #[test]
+    fn test_ca_path_keeps_what_it_can_read() {
+        let (one, _) = cert_and_key("one.invalid");
+        let (two, _) = cert_and_key("two.invalid");
+        let dir = tempfile::tempdir().unwrap();
+        let damaged = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+        std::fs::write(dir.path().join("a.pem"), format!("{damaged}{one}")).unwrap();
+        std::fs::write(dir.path().join("b.pem"), &two).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "not a certificate").unwrap();
+        // A file that opens but whose every read fails. A reader that
+        // retried after each failed read used to spin here for ever.
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::symlink("/proc/self/mem", dir.path().join("mem.pem")).unwrap();
+
+        let tls = crate::TlsOptionsBuilder::new()
+            .disable_default_trust_store(true)
+            .ca_path(dir.path())
+            .finalize();
+        make_tls_config(&tls).unwrap();
     }
 }
 

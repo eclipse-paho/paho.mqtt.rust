@@ -26,9 +26,9 @@ exclude = ["/bench"]
 default = ["tokio", "aws-lc"]
 tokio = ["dep:tokio", "_runtime"]
 smol = ["dep:smol", "_runtime"]
-smol-tls = ["smol", "dep:futures-rustls", "dep:rustls", "dep:rustls-pemfile", "dep:rustls-native-certs"]
+smol-tls = ["smol", "dep:futures-rustls", "dep:rustls", "dep:rustls-native-certs"]
 smol-websocket = ["smol", "dep:async-tungstenite"]
-tls = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pemfile", "dep:rustls-native-certs", "tokio"]
+tls = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-native-certs", "tokio"]
 openssl = ["dep:openssl", "dep:openssl-probe", "dep:tokio-openssl", "tokio"]
 openssl-vendored = ["openssl", "openssl/vendored"]
 websocket = ["dep:tokio-tungstenite", "tokio"]
@@ -72,7 +72,6 @@ futures-rustls = { version = "0.26", default-features = false, features = ["logg
 async-tungstenite = { version = "0.27", optional = true }
 tokio-tungstenite = { version = "0.24", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"], optional = true }
-rustls-pemfile = { version = "2", optional = true }
 rustls-native-certs = { version = "0.7", optional = true }
 openssl = { version = "0.10", optional = true }
 openssl-probe = { version = "0.1", optional = true }

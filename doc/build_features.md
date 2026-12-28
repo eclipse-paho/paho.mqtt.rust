@@ -115,7 +115,7 @@ TLS through [rustls](https://docs.rs/rustls), for tokio and smol respectively. T
 
 The provider builds its C and assembly sources with the C compiler Cargo finds. There are no system libraries to install.
 
-rustls cannot decrypt a password-protected private key, so `TlsOptions::private_key_password` is refused with an error under these features. TLS 1.0 and 1.1 are not supported; asking for them gives TLS 1.2 as the minimum, with a warning.
+rustls cannot decrypt a password-protected private key, so such a key fails the connect with an error under these features. A `TlsOptions::private_key_password` set for a key that isn't encrypted is ignored, as with OpenSSL. TLS 1.0 and 1.1 are not supported; asking for them gives TLS 1.2 as the minimum, with a warning.
 
 ### `openssl` and `openssl-vendored`
 
