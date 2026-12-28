@@ -82,6 +82,35 @@ pub(crate) async fn build_off_loop<T: Send + 'static>(
         .map_err(|_| config_err("building the TLS configuration panicked"))?
 }
 
+/// The TLS error an I/O error carries, as an [`Error::Tls`], if it carries
+/// one; `None` for a plain I/O error, and always without a TLS feature.
+///
+/// In TLS 1.3 the client finishes its handshake before the server has
+/// judged the client's certificate (RFC 8446 §2), so a refusal arrives as an
+/// alert on the first read after it. The TLS streams report that read as an
+/// I/O error wrapping the TLS library's own error, which is how it is
+/// recognised here.
+pub(crate) fn tls_cause(err: &std::io::Error) -> Option<Error> {
+    let inner = err.get_ref()?;
+    let is_tls = false;
+    #[cfg(any(feature = "tls", feature = "smol-tls"))]
+    let is_tls = is_tls || inner.is::<rustls::Error>();
+    #[cfg(all(feature = "openssl", not(feature = "tls")))]
+    let is_tls = is_tls || inner.is::<openssl::ssl::Error>();
+    #[cfg(not(any(feature = "tls", feature = "smol-tls", feature = "openssl")))]
+    let _ = inner;
+    is_tls.then(|| TlsError::new(TlsErrorKind::HandshakeFailed, err.to_string()).into())
+}
+
+/// `err` as an [`Error::Tls`] if it is an [`Error::Io`] carrying a TLS
+/// error (see [`tls_cause`]), and unchanged otherwise.
+pub(crate) fn classify_io(err: Error) -> Error {
+    match err {
+        Error::Io(io) => tls_cause(&io).unwrap_or(Error::Io(io)),
+        err => err,
+    }
+}
+
 /// An error for a host that rustls will not take as a server name.
 #[cfg(any(feature = "tls", feature = "smol-tls"))]
 pub(crate) fn invalid_server_name(host: &str) -> Error {
@@ -788,6 +817,30 @@ mod tests {
             io::ErrorKind::InvalidData,
             rustls::Error::InvalidCertificate(err),
         )
+    }
+
+    /// An I/O error carrying a rustls error, as a TLS 1.3 refusal read after
+    /// the handshake is, becomes a TLS error; any other error is left alone.
+    #[test]
+    fn test_classify_io() {
+        let alert = rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRequired);
+        let err = classify_io(Error::Io(io::Error::new(io::ErrorKind::InvalidData, alert)));
+        match err {
+            Error::Tls(e) => {
+                assert_eq!(e.kind(), TlsErrorKind::HandshakeFailed);
+                assert!(e.message().contains("CertificateRequired"), "{e}");
+            }
+            other => panic!("expected a TLS error, got {other:?}"),
+        }
+
+        let err = classify_io(Error::Io(io::ErrorKind::ConnectionReset.into()));
+        assert!(matches!(err, Error::Io(e) if e.kind() == io::ErrorKind::ConnectionReset));
+        let err = classify_io(Error::Io(io::Error::other("not TLS")));
+        assert!(matches!(err, Error::Io(_)));
+        assert!(matches!(
+            classify_io(Error::Disconnected),
+            Error::Disconnected
+        ));
     }
 
     #[test]

@@ -4036,8 +4036,24 @@ async fn do_connect<B: Backend>(job: &ConnectJob) -> Result<Connected<B>> {
     let (addr, _) = &p.servers[job.server_idx];
 
     // ---- Transport connect ----
-    let (mut reader, mut writer) = B::open(addr, p).await?;
+    let (reader, writer) = B::open(addr, p).await?;
 
+    // A TLS 1.3 server refuses the client's certificate only after the
+    // handshake, so the refusal is read here, as an I/O error, rather than
+    // by `open`. It is a TLS failure all the same, and is reported as one.
+    let res = connect_session::<B>(reader, writer, p).await;
+    #[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
+    let res = res.map_err(super::tls_config::classify_io);
+    res
+}
+
+/// The rest of [`do_connect`], once the transport is open: sends CONNECT and
+/// waits for CONNACK.
+async fn connect_session<B: Backend>(
+    mut reader: B::Reader,
+    mut writer: B::Writer,
+    p: &ConnectParams,
+) -> Result<Connected<B>> {
     // ---- Build and send CONNECT packet ----
     let connect_pkt = paho_mqtt_codec::Connect {
         version: p.ver,

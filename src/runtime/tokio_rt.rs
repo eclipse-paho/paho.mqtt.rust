@@ -60,7 +60,7 @@ use super::tokio_conn::UnixConnection;
 #[cfg(feature = "websocket")]
 use super::tokio_conn::WsConnection;
 #[cfg(feature = "websocket")]
-use super::ws_util::build_ws_request;
+use super::ws_util::{build_ws_request, ws_upgrade_err};
 use super::{
     backend::{Backend, READ_CHUNK, Sleep},
     commands::{ConnectParams, OfflineConfig, ServerAddr},
@@ -68,7 +68,7 @@ use super::{
     session::RuntimeHandle,
     tokio_conn::TcpConnection,
 };
-#[cfg(any(feature = "tls", feature = "openssl", feature = "websocket"))]
+#[cfg(any(feature = "tls", feature = "openssl"))]
 use crate::Error;
 use crate::Result;
 
@@ -389,7 +389,7 @@ impl Backend for TokioBackend {
                 let tcp = tcp_maybe_proxied(&p.http_proxy, host.as_str(), *port).await?;
                 let (ws, _) = tokio_tungstenite::client_async(request, tcp)
                     .await
-                    .map_err(|e| Error::WebSocket(e.to_string()))?;
+                    .map_err(ws_upgrade_err)?;
                 Box::new(WsConnection::new(ws))
             }
             #[cfg(all(feature = "websocket", feature = "tls"))]
@@ -409,7 +409,7 @@ impl Backend for TokioBackend {
                 let request = build_ws_request(&url, &p.http_headers)?;
                 let (ws, _) = tokio_tungstenite::client_async(request, tls)
                     .await
-                    .map_err(|e| Error::WebSocket(e.to_string()))?;
+                    .map_err(ws_upgrade_err)?;
                 Box::new(WsConnection::new(ws))
             }
             #[cfg(all(feature = "websocket", not(feature = "tls"), feature = "openssl"))]
@@ -427,7 +427,7 @@ impl Backend for TokioBackend {
                 let request = build_ws_request(&url, &p.http_headers)?;
                 let (ws, _) = tokio_tungstenite::client_async(request, stream)
                     .await
-                    .map_err(|e| Error::WebSocket(e.to_string()))?;
+                    .map_err(ws_upgrade_err)?;
                 Box::new(WsConnection::new(ws))
             }
         };

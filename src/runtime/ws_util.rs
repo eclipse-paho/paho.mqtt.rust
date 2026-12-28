@@ -30,6 +30,22 @@ use tokio_tungstenite::tungstenite;
 
 use crate::{Error, Result};
 
+/// An error for a failed WebSocket upgrade.
+///
+/// The upgrade is the first exchange over a `wss://` connection's TLS, so a
+/// TLS 1.3 server's refusal of the client's certificate, which comes after
+/// the handshake, is read here. That one is an [`Error::Tls`], as it would
+/// be over `ssl://`; anything else is an [`Error::WebSocket`].
+pub(crate) fn ws_upgrade_err(err: tungstenite::Error) -> Error {
+    #[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
+    if let tungstenite::Error::Io(io) = &err
+        && let Some(tls) = super::tls_config::tls_cause(io)
+    {
+        return tls;
+    }
+    Error::WebSocket(err.to_string())
+}
+
 /// Builds an HTTP upgrade request for a WebSocket MQTT connection.
 ///
 /// Uses tungstenite's [`IntoClientRequest`] to derive the request from the
@@ -101,6 +117,28 @@ fn parse_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed upgrade is a WebSocket error, unless the TLS under it was
+    /// refused, which is a TLS error as it would be over `ssl://`.
+    #[test]
+    fn test_ws_upgrade_err() {
+        let err = ws_upgrade_err(tungstenite::Error::ConnectionClosed);
+        assert!(matches!(err, Error::WebSocket(_)), "{err:?}");
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let err = ws_upgrade_err(tungstenite::Error::Io(reset));
+        assert!(matches!(err, Error::WebSocket(_)), "{err:?}");
+
+        #[cfg(any(feature = "tls", feature = "smol-tls"))]
+        {
+            let alert = rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRequired);
+            let io = std::io::Error::new(std::io::ErrorKind::InvalidData, alert);
+            let err = ws_upgrade_err(tungstenite::Error::Io(io));
+            assert!(
+                matches!(&err, Error::Tls(e) if e.kind() == crate::TlsErrorKind::HandshakeFailed),
+                "{err:?}"
+            );
+        }
+    }
 
     /// Application headers go into the request; one that HTTP does not
     /// allow is an error, from `check_headers` as from the request builder,

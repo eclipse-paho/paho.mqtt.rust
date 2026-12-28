@@ -1426,6 +1426,7 @@ fn test_wss_connect_publish() {
 #[test]
 fn test_mutual_tls() {
     use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode};
+    use std::sync::{Arc, Mutex};
 
     let accepting = |pkt: &Packet| match pkt {
         Packet::Connect(_) => vec![Packet::ConnAck(ConnAck::new(false, ReasonCode::Success))],
@@ -1455,25 +1456,41 @@ fn test_mutual_tls() {
         broker.join();
     }
 
-    // Without one, the broker refuses the handshake.
-    {
-        let broker = common::spawn_mtls_broker(&certs, accepting);
+    // Without one, the broker refuses, and that is a TLS failure, reported
+    // to the callback once. In TLS 1.2 the refusal ends the handshake. In
+    // TLS 1.3 the client has finished its handshake by then (RFC 8446 §2),
+    // and the refusal arrives as an alert on its first read.
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        let broker = common::spawn_mtls_broker_versions(&certs, &[version], accepting);
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let rep = Arc::clone(&reported);
         let tls = mqtt::TlsOptionsBuilder::new()
             .trust_store(certs.ca_path())
             .verify(false)
+            .error_callback(move |_, e| rep.lock().unwrap().push(e.kind()))
             .finalize();
         let opts = mqtt::ConnectOptionsBuilder::new()
             .tls_options(tls)
             .connect_timeout(Duration::from_secs(5))
             .finalize();
-        let res = mqtt::AsyncClient::new(broker.uri.clone())
-            .unwrap()
-            .connect(opts)
-            .wait_for(Duration::from_secs(10));
+        // Kept alive until the callback has run, with the dispatcher that
+        // runs it.
+        let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+        let res = cli.connect(opts).wait_for(Duration::from_secs(10));
         assert!(
-            res.is_err(),
-            "a broker requiring a client certificate must refuse one that has none, got {res:?}"
+            matches!(res, Err(mqtt::Error::Tls(_))),
+            "{version:?}: a broker requiring a client certificate must refuse one that has none \
+             with a TLS error, got {res:?}"
         );
+
+        // The callback runs on the dispatcher thread.
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while reported.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(reported.lock().unwrap().len(), 1, "{version:?}");
+        broker.join();
     }
 }
 

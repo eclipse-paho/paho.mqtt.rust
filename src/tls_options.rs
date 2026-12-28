@@ -131,6 +131,14 @@ pub struct TlsOptions {
     /// options that could not be turned into a configuration. A connect to a
     /// list of servers calls it once for each server that fails this way.
     ///
+    /// A TLS 1.3 server refuses a client certificate only after the
+    /// handshake has finished (RFC 8446 §2), and the client reads the
+    /// refusal while waiting for CONNACK; that is a TLS failure too. If the
+    /// server closes the connection before the client reads its alert,
+    /// though, the operating system may report the connection reset
+    /// instead, and the attempt fails with [`Error::Io`](crate::Error::Io)
+    /// without a call.
+    ///
     /// Skipped by `serde`: a callback is code, not configuration, so it is
     /// absent from a deserialized value and must be set again.
     ///

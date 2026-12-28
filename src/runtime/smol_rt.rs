@@ -55,7 +55,7 @@ use super::tls_config::{
     build_off_loop, invalid_server_name, make_tls_config, rustls_handshake_err,
 };
 #[cfg(feature = "smol-websocket")]
-use super::ws_util::build_ws_request;
+use super::ws_util::{build_ws_request, ws_upgrade_err};
 use super::{
     backend::{Backend, READ_CHUNK, Sleep},
     commands::{ConnectParams, OfflineConfig, ServerAddr},
@@ -63,13 +63,7 @@ use super::{
     session::RuntimeHandle,
     smol_conn::TcpConnection,
 };
-#[cfg(any(
-    feature = "smol-tls",
-    feature = "smol-websocket",
-    feature = "tls",
-    feature = "openssl",
-    feature = "websocket"
-))]
+#[cfg(feature = "smol-tls")]
 use crate::Error;
 use crate::Result;
 
@@ -331,7 +325,7 @@ impl Backend for SmolBackend {
                 let tcp = tcp_maybe_proxied(&p.http_proxy, host.as_str(), *port).await?;
                 let (ws, _) = async_tungstenite::client_async(request, tcp)
                     .await
-                    .map_err(|e| Error::WebSocket(e.to_string()))?;
+                    .map_err(ws_upgrade_err)?;
                 Box::new(WsConnection::new(ws))
             }
             #[cfg(all(feature = "smol-websocket", feature = "smol-tls"))]
@@ -351,7 +345,7 @@ impl Backend for SmolBackend {
                 let request = build_ws_request(&url, &p.http_headers)?;
                 let (ws, _) = async_tungstenite::client_async(request, tls_stream)
                     .await
-                    .map_err(|e| Error::WebSocket(e.to_string()))?;
+                    .map_err(ws_upgrade_err)?;
                 Box::new(WsConnection::new(ws))
             }
         };
