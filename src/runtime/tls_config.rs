@@ -30,11 +30,13 @@
 //! are enabled, matching `tokio_rt`).
 
 #[cfg(all(feature = "openssl", not(feature = "tls")))]
-use openssl::ssl::{
-    SslConnector, SslFiletype, SslMethod, SslRef, SslVerifyMode, SslVersion as OpenSslProtoVersion,
+use openssl::{
+    pkey::{PKey, Private},
+    ssl::{SslConnector, SslMethod, SslRef, SslVerifyMode, SslVersion as OpenSslProtoVersion},
+    x509::{X509, store::X509StoreBuilder},
 };
 #[cfg(all(feature = "openssl", not(feature = "tls")))]
-use openssl::x509::store::X509StoreBuilder;
+use std::path::Path;
 #[cfg(any(feature = "tls", feature = "smol-tls"))]
 use std::sync::Arc as StdArc;
 
@@ -456,13 +458,19 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
 ///
 /// * `trust_store` — CA certificate file (PEM).
 /// * `ca_path` — directory of CA certificate files.
-/// * `key_store` / `private_key` — client certificate and private key (PEM).
-/// * `private_key_password` — password for an encrypted private key.
+/// * `key_store` — client certificate (PEM), followed by any intermediates,
+///   which are sent with it; may also hold the private key.
+/// * `private_key` — private key (PEM), if not in the key store.
+/// * `private_key_password` — password for an encrypted private key; one
+///   with none set is refused rather than prompted for.
 /// * `enable_server_cert_auth` — when `false`, disables peer verification.
 /// * `version` — minimum TLS protocol version.
 /// * `enabled_cipher_suites` — OpenSSL cipher list string (TLS 1.2 and below).
 /// * `protos` — ALPN protocol list.
 /// * `disable_default_trust_store` — when `true`, skips loading system CA.
+///
+/// The files are read here and the parsed objects handed to OpenSSL, so a
+/// file that can't be read is an `Error::Io`, as with rustls.
 #[cfg(all(feature = "openssl", not(feature = "tls")))]
 pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ssl::SslConnector> {
     let mut builder = SslConnector::builder(SslMethod::tls_client()).map_err(config_err)?;
@@ -489,16 +497,26 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
         let empty = X509StoreBuilder::new().map_err(config_err)?.build();
         builder.set_cert_store(empty);
     } else {
+        // The `openssl` crate panics on a path that is not UTF-8, and these
+        // can come from `SSL_CERT_FILE` / `SSL_CERT_DIR`, so such a path is
+        // passed over.
         let probe = openssl_probe::probe();
-        if probe.cert_file.is_some() || probe.cert_dir.is_some() {
-            let _ = builder
-                .load_verify_locations(probe.cert_file.as_deref(), probe.cert_dir.as_deref());
+        let utf8 = |p: Option<std::path::PathBuf>| p.filter(|p| p.to_str().is_some());
+        let (file, dir) = (utf8(probe.cert_file), utf8(probe.cert_dir));
+        if file.is_some() || dir.is_some() {
+            let _ = builder.load_verify_locations(file.as_deref(), dir.as_deref());
         }
     }
 
-    // Explicit CA certificate file
+    // Explicit CA certificate file: every certificate in it, read by us so
+    // that a missing file is an `Error::Io`, as it is with rustls.
     if !tls.trust_store.as_os_str().is_empty() {
-        builder.set_ca_file(&tls.trust_store).map_err(config_err)?;
+        for cert in read_certs(&tls.trust_store)? {
+            builder
+                .cert_store_mut()
+                .add_cert(cert)
+                .map_err(config_err)?;
+        }
     }
 
     // CA certificate directory — load every certificate in each PEM file,
@@ -509,7 +527,7 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
             let path = entry.map_err(Error::Io)?.path();
             if path.is_file()
                 && let Ok(pem) = std::fs::read(&path)
-                && let Ok(certs) = openssl::x509::X509::stack_from_pem(&pem)
+                && let Ok(certs) = X509::stack_from_pem(&pem)
             {
                 for cert in certs {
                     let _ = builder.cert_store_mut().add_cert(cert);
@@ -518,8 +536,13 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
         }
     }
 
-    // Cipher suite list (OpenSSL format, applies to TLS 1.2 and below)
+    // Cipher suite list (OpenSSL format, applies to TLS 1.2 and below).
+    // `TlsOptions::check` refuses a NUL at connect; the `openssl` crate
+    // would panic on one, so it is refused here too.
     if !tls.enabled_cipher_suites.is_empty() {
+        if tls.enabled_cipher_suites.contains('\0') {
+            return Err(config_err("the cipher suite list holds a NUL character"));
+        }
         builder
             .set_cipher_list(&tls.enabled_cipher_suites)
             .map_err(config_err)?;
@@ -533,30 +556,38 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
     };
     builder.set_min_proto_version(min_ver).map_err(config_err)?;
 
-    // Client certificate and private key
+    // Client certificate and private key. Both are read by us rather than
+    // by OpenSSL from a path: OpenSSL's own loader sends only the first
+    // certificate of the chain, and prompts on the terminal for the
+    // password of an encrypted key that has none set.
     if !tls.key_store.as_os_str().is_empty() {
-        builder
-            .set_certificate_file(&tls.key_store, SslFiletype::PEM)
-            .map_err(config_err)?;
+        let mut certs = read_certs(&tls.key_store)?.into_iter();
+        if let Some(leaf) = certs.next() {
+            builder.set_certificate(&leaf).map_err(config_err)?;
+        }
+        // The intermediates, which the server needs to link the leaf to a
+        // root it trusts (RFC 8446 §4.4.2).
+        for cert in certs {
+            builder.add_extra_chain_cert(cert).map_err(config_err)?;
+        }
+
         let key_path = if !tls.private_key.as_os_str().is_empty() {
             &tls.private_key
         } else {
             &tls.key_store
         };
-        if !tls.private_key_password.is_empty() {
-            // Load the PEM and decrypt it explicitly (openssl-rs has no sync passwd callback).
-            let pem = std::fs::read(key_path).map_err(Error::Io)?;
-            let key = openssl::pkey::PKey::private_key_from_pem_passphrase(
-                &pem,
-                tls.private_key_password.as_bytes(),
-            )
-            .map_err(config_err)?;
-            builder.set_private_key(&key).map_err(config_err)?;
-        } else {
-            builder
-                .set_private_key_file(key_path, SslFiletype::PEM)
-                .map_err(config_err)?;
-        }
+        let key = read_private_key(key_path, &tls.private_key_password)?;
+        // OpenSSL refuses a key of the certificate's type that doesn't match
+        // it, but files a key of another type in a slot of its own; only
+        // `check_private_key` catches that one, as "no certificate assigned".
+        builder
+            .set_private_key(&key)
+            .and_then(|_| builder.check_private_key())
+            .map_err(|e| {
+                config_err(format!(
+                    "the private key does not match the certificate ({e})"
+                ))
+            })?;
     }
 
     // ALPN protocol negotiation (wire-format: length-prefixed byte strings)
@@ -579,6 +610,61 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
     Ok(builder.build())
 }
 
+/// Reads every certificate in a PEM file.
+///
+/// A file that can't be read is an `Error::Io`; one holding no certificate
+/// is a configuration error.
+#[cfg(all(feature = "openssl", not(feature = "tls")))]
+fn read_certs(path: &Path) -> Result<Vec<X509>> {
+    let pem = std::fs::read(path).map_err(Error::Io)?;
+    let certs =
+        X509::stack_from_pem(&pem).map_err(|e| config_err(format!("{}: {e}", path.display())))?;
+    // `stack_from_pem` gives an empty list, not an error, for a file with none.
+    if certs.is_empty() {
+        return Err(config_err(format!(
+            "no certificate found in {}",
+            path.display()
+        )));
+    }
+    Ok(certs)
+}
+
+/// Reads a private key from a PEM file, decrypting it with `password` if it
+/// is encrypted. Never prompts for a password.
+///
+/// A file that can't be read is an `Error::Io`.
+#[cfg(all(feature = "openssl", not(feature = "tls")))]
+fn read_private_key(path: &Path, password: &str) -> Result<PKey<Private>> {
+    let pem = std::fs::read(path).map_err(Error::Io)?;
+
+    // OpenSSL calls this only for an encrypted key. Giving it our callback
+    // keeps its default one, which reads the terminal, from running. A
+    // length of 0 refuses.
+    let mut asked = false;
+    let mut room = 0;
+    let res = PKey::private_key_from_pem_callback(&pem, |buf| {
+        asked = true;
+        room = buf.len();
+        Ok(match buf.get_mut(..password.len()) {
+            Some(dst) => {
+                dst.copy_from_slice(password.as_bytes());
+                password.len()
+            }
+            None => 0,
+        })
+    });
+    res.map_err(|e| {
+        let why = if asked && password.is_empty() {
+            "the private key is encrypted and no private_key_password is set".to_string()
+        } else if asked && password.len() > room {
+            format!("the private key password is longer than OpenSSL takes ({room} bytes)")
+        } else {
+            format!("cannot read the private key: {e}")
+        };
+        config_err(format!("{}: {why}", path.display()))
+    })
+}
+
 /// Prepares the per-connection OpenSSL state for a connection to `host`.
 ///
 /// OpenSSL checks the host name separately from the chain, and only per
@@ -591,12 +677,17 @@ pub(crate) fn openssl_ssl_for(
     tls: &crate::TlsOptions,
     host: &str,
 ) -> Result<openssl::ssl::Ssl> {
+    let invalid = |why: &dyn std::fmt::Display| -> Error {
+        let msg = format!("invalid TLS server name: {host:?} ({why})");
+        TlsError::new(TlsErrorKind::InvalidServerName, msg).into()
+    };
+    // The `openssl` crate panics on a NUL in the name it sends (SNI).
+    if host.contains('\0') {
+        return Err(invalid(&"it holds a NUL character"));
+    }
     let mut config = connector.configure().map_err(config_err)?;
     config.set_verify_hostname(tls.enable_server_cert_auth && tls.verify);
-    config.into_ssl(host).map_err(|e| {
-        let msg = format!("invalid TLS server name: {host} ({e})");
-        TlsError::new(TlsErrorKind::InvalidServerName, msg).into()
-    })
+    config.into_ssl(host).map_err(|e| invalid(&e))
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -739,5 +830,212 @@ mod openssl_tests {
             .finalize();
         let connector = make_openssl_config(&tls).unwrap();
         assert_eq!(cert_store_len(&connector), 1);
+    }
+
+    // ---- Certificates and keys, read by us rather than by OpenSSL ----
+
+    use openssl::symm::Cipher;
+
+    fn write(contents: &[u8]) -> tempfile::TempPath {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(contents).unwrap();
+        file.into_temp_path()
+    }
+
+    // A self-signed certificate, as PEM, and its (ECDSA P-256) key.
+    fn cert_and_key(name: &str) -> (String, PKey<Private>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec![name.to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let pkey = PKey::private_key_from_pem(key.serialize_pem().as_bytes()).unwrap();
+        (cert.pem(), pkey)
+    }
+
+    // Options for a client certificate in one file and its key in another.
+    fn client_opts(cert: &Path, key: &Path, password: &str) -> crate::TlsOptions {
+        crate::TlsOptionsBuilder::new()
+            .disable_default_trust_store(true)
+            .key_store(cert)
+            .private_key(key)
+            .private_key_password(password)
+            .finalize()
+    }
+
+    // The message of a configuration error, or a panic for any other result.
+    fn config_msg(res: Result<SslConnector>) -> String {
+        match res {
+            Err(Error::Tls(e)) if e.kind() == TlsErrorKind::Config => e.message().to_string(),
+            Err(e) => panic!("expected a configuration error, got {e:?}"),
+            Ok(_) => panic!("expected a configuration error, got a connector"),
+        }
+    }
+
+    // An encrypted key, in either PEM form, loads with its password and
+    // fails without it, never asking for one on the terminal. The message
+    // for a missing password comes only from our callback, so this holds
+    // whether or not the test has a terminal.
+    #[test]
+    fn test_encrypted_private_key() {
+        let (cert, key) = cert_and_key("client");
+        let cert = write(cert.as_bytes());
+        let cipher = Cipher::aes_256_cbc;
+        let encrypted = [
+            key.private_key_to_pem_pkcs8_passphrase(cipher(), b"right")
+                .unwrap(),
+            key.ec_key()
+                .unwrap()
+                .private_key_to_pem_passphrase(cipher(), b"right")
+                .unwrap(),
+        ];
+        for pem in encrypted {
+            let key = write(&pem);
+            make_openssl_config(&client_opts(&cert, &key, "right")).unwrap();
+
+            let msg = config_msg(make_openssl_config(&client_opts(&cert, &key, "")));
+            assert!(msg.contains("no private_key_password is set"), "{msg}");
+
+            for wrong in ["wrong", "ri\0ght"] {
+                let msg = config_msg(make_openssl_config(&client_opts(&cert, &key, wrong)));
+                assert!(msg.contains("cannot read the private key"), "{msg}");
+            }
+
+            let long = "x".repeat(2000);
+            let msg = config_msg(make_openssl_config(&client_opts(&cert, &key, &long)));
+            assert!(msg.contains("longer than OpenSSL takes"), "{msg}");
+        }
+    }
+
+    // A key that isn't encrypted loads whether or not a password is set.
+    #[test]
+    fn test_plain_private_key_ignores_a_password() {
+        let (cert, key) = cert_and_key("client");
+        let cert = write(cert.as_bytes());
+        let key = write(&key.private_key_to_pem_pkcs8().unwrap());
+        make_openssl_config(&client_opts(&cert, &key, "")).unwrap();
+        make_openssl_config(&client_opts(&cert, &key, "unused")).unwrap();
+    }
+
+    // A key that is not the certificate's is refused, whether it is of the
+    // same type (OpenSSL refuses it) or of another (OpenSSL would file it
+    // away and connect without a usable certificate).
+    #[test]
+    fn test_private_key_must_match_the_certificate() {
+        let (cert, _) = cert_and_key("client");
+        let cert = write(cert.as_bytes());
+        let (_, other_ec) = cert_and_key("other");
+        let rsa = PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+        for key in [other_ec, rsa] {
+            let key = write(&key.private_key_to_pem_pkcs8().unwrap());
+            let msg = config_msg(make_openssl_config(&client_opts(&cert, &key, "")));
+            assert!(msg.contains("does not match the certificate"), "{msg}");
+        }
+    }
+
+    // The key store sends the whole chain: the first certificate as the
+    // client's own, the rest after it. It may also hold the key.
+    #[test]
+    fn test_key_store_holds_the_chain_and_the_key() {
+        let (leaf, key) = cert_and_key("client");
+        let (intermediate, _) = cert_and_key("intermediate");
+        let key_pem = String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        let store = write(format!("{leaf}{key_pem}{intermediate}").as_bytes());
+        let tls = crate::TlsOptionsBuilder::new()
+            .disable_default_trust_store(true)
+            .key_store(&store)
+            .finalize();
+        let connector = make_openssl_config(&tls).unwrap();
+        let ctx = connector.context();
+        assert_eq!(ctx.extra_chain_certs().len(), 1);
+        let leaf = X509::from_pem(leaf.as_bytes()).unwrap();
+        assert_eq!(
+            ctx.certificate().unwrap().to_der().unwrap(),
+            leaf.to_der().unwrap()
+        );
+    }
+
+    // A file with no certificate in it, as a trust store or a key store,
+    // is a configuration error rather than an empty list.
+    #[test]
+    fn test_file_with_no_certificate() {
+        let (_, key) = cert_and_key("client");
+        let key = write(&key.private_key_to_pem_pkcs8().unwrap());
+        for tls in [
+            crate::TlsOptionsBuilder::new().trust_store(&key).finalize(),
+            client_opts(&key, &key, ""),
+        ] {
+            let msg = config_msg(make_openssl_config(&tls));
+            assert!(msg.contains("no certificate found"), "{msg}");
+        }
+    }
+
+    // A file that isn't there is an I/O error, as with rustls, whichever
+    // option names it.
+    #[test]
+    fn test_missing_files_are_io_errors() {
+        let (cert, key) = cert_and_key("client");
+        let cert = write(cert.as_bytes());
+        let key = write(&key.private_key_to_pem_pkcs8().unwrap());
+        let missing = Path::new("/nonexistent/paho-test.pem");
+        for tls in [
+            crate::TlsOptionsBuilder::new()
+                .trust_store(missing)
+                .finalize(),
+            client_opts(missing, &key, ""),
+            client_opts(&cert, missing, ""),
+            client_opts(&cert, missing, "password"),
+        ] {
+            let res = make_openssl_config(&tls);
+            assert!(matches!(res, Err(Error::Io(_))), "{tls:?}: {:?}", res.err());
+        }
+    }
+
+    // A path that isn't UTF-8 is read like any other. The `openssl` crate's
+    // path functions would panic on it.
+    #[cfg(unix)]
+    #[test]
+    fn test_non_utf8_path() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let (cert, key) = cert_and_key("client");
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join(OsStr::from_bytes(b"cert-\xff.pem"));
+        let key_path = dir.path().join(OsStr::from_bytes(b"key-\xff.pem"));
+        std::fs::write(&cert_path, &cert).unwrap();
+        std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+
+        make_openssl_config(&client_opts(&cert_path, &key_path, "")).unwrap();
+        let tls = crate::TlsOptionsBuilder::new()
+            .disable_default_trust_store(true)
+            .trust_store(&cert_path)
+            .finalize();
+        let connector = make_openssl_config(&tls).unwrap();
+        assert_eq!(cert_store_len(&connector), 1);
+    }
+
+    // A NUL in the host name, which goes out as the server name, is an
+    // error, not a panic in the `openssl` crate.
+    #[test]
+    fn test_nul_in_host_name() {
+        let tls = crate::TlsOptions::default();
+        let connector = make_openssl_config(&tls).unwrap();
+        let res = openssl_ssl_for(&connector, &tls, "broker\0.example");
+        assert!(
+            matches!(&res, Err(Error::Tls(e)) if e.kind() == TlsErrorKind::InvalidServerName),
+            "{:?}",
+            res.err()
+        );
+        openssl_ssl_for(&connector, &tls, "broker.example").unwrap();
+    }
+
+    // A NUL in the cipher list is an error, not a panic in the `openssl`
+    // crate, even if `TlsOptions::check` was passed over.
+    #[test]
+    fn test_nul_in_cipher_list() {
+        let tls = crate::TlsOptionsBuilder::new()
+            .enabled_cipher_suites("HIGH\0:!aNULL")
+            .finalize();
+        let msg = config_msg(make_openssl_config(&tls));
+        assert!(msg.contains("NUL"), "{msg}");
     }
 }

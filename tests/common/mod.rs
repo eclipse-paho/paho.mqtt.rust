@@ -294,6 +294,13 @@ pub struct TestCerts {
     /// PEM file holding that certificate's private key, for
     /// `TlsOptions::private_key`.
     pub client_key_file: tempfile::TempPath,
+    /// PEM file holding a client certificate signed by an intermediate CA,
+    /// followed by the intermediate, which the CA signed: a chain the
+    /// server can check only if the client sends all of it.
+    pub client_chain_file: tempfile::TempPath,
+    /// PEM file holding the private key of the first certificate in
+    /// `client_chain_file`.
+    pub client_chain_key_file: tempfile::TempPath,
     ca_der: Vec<u8>,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
@@ -358,7 +365,23 @@ impl TestCerts {
             .distinguished_name
             .push(DnType::CommonName, "paho-rust-v2 test client");
         let client_key = KeyPair::generate().unwrap();
-        let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+        let client_cert = client_params
+            .clone()
+            .signed_by(&client_key, &issuer)
+            .unwrap();
+
+        // An intermediate CA, and a client certificate it signed.
+        let mut int_params = CertificateParams::new(Vec::new()).unwrap();
+        int_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        int_params
+            .distinguished_name
+            .push(DnType::CommonName, "paho-rust-v2 test intermediate CA");
+        int_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let int_key = KeyPair::generate().unwrap();
+        let int_cert = int_params.clone().signed_by(&int_key, &issuer).unwrap();
+        let int_issuer = Issuer::new(int_params, int_key);
+        let chain_key = KeyPair::generate().unwrap();
+        let chain_cert = client_params.signed_by(&chain_key, &int_issuer).unwrap();
 
         let write = |contents: String| {
             let mut f = tempfile::NamedTempFile::new().unwrap();
@@ -371,6 +394,8 @@ impl TestCerts {
             ca_file: write(ca_cert.pem()),
             client_cert_file: write(client_cert.pem()),
             client_key_file: write(client_key.serialize_pem()),
+            client_chain_file: write(chain_cert.pem() + &int_cert.pem()),
+            client_chain_key_file: write(chain_key.serialize_pem()),
             ca_der: ca_cert.der().to_vec(),
             cert_der: cert.der().to_vec(),
             key_der: key.serialize_der(),
@@ -397,7 +422,7 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 /// Starts a TLS broker that additionally *requires* a client certificate
 /// signed by the test CA, for exercising mutual TLS.
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
 pub fn spawn_mtls_broker<F>(certs: &TestCerts, handler: F) -> ScriptedBroker
 where
     F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,

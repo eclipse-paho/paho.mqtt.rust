@@ -1422,7 +1422,7 @@ fn test_wss_connect_publish() {
 
 /// A broker may require a certificate from the client as well. Presenting one
 /// gets in; omitting it does not.
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
 #[test]
 fn test_mutual_tls() {
     use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode};
@@ -1475,6 +1475,37 @@ fn test_mutual_tls() {
             "a broker requiring a client certificate must refuse one that has none, got {res:?}"
         );
     }
+}
+
+/// A client certificate from an intermediate CA gets in when the key store
+/// holds the intermediate after it: the client must send the whole chain,
+/// since the broker trusts only the root (RFC 8446 §4.4.2).
+#[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
+#[test]
+fn test_mutual_tls_sends_the_certificate_chain() {
+    use mqtt::paho_mqtt_codec::{ConnAck, Packet, ReasonCode};
+
+    let certs = common::TestCerts::new("broker.invalid");
+    let broker = common::spawn_mtls_broker(&certs, |pkt| match pkt {
+        Packet::Connect(_) => vec![Packet::ConnAck(ConnAck::new(false, ReasonCode::Success))],
+        _ => vec![],
+    });
+    let tls = mqtt::TlsOptionsBuilder::new()
+        .trust_store(certs.ca_path())
+        .key_store(&certs.client_chain_file)
+        .private_key(&certs.client_chain_key_file)
+        .verify(false) // the certificate names broker.invalid, we dial 127.0.0.1
+        .finalize();
+    let opts = mqtt::ConnectOptionsBuilder::new()
+        .tls_options(tls)
+        .connect_timeout(Duration::from_secs(5))
+        .finalize();
+    let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+    cli.connect(opts)
+        .wait_for(Duration::from_secs(10))
+        .expect("a client certificate with its intermediate should connect");
+    cli.disconnect(None).wait().ok();
+    broker.join();
 }
 
 /////////////////////////////////////////////////////////////////////////////

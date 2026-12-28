@@ -259,7 +259,9 @@ impl TlsOptions {
     ///   belongs to, which the TLS backends would otherwise pass over in
     ///   silence and connect without a client certificate;
     /// - an ALPN protocol name that is empty or longer than 255 bytes, which
-    ///   the wire format cannot carry (RFC 7301 §3.1).
+    ///   the wire format cannot carry (RFC 7301 §3.1);
+    /// - a NUL character in the cipher suite list, which OpenSSL takes as a
+    ///   C string.
     pub(crate) fn check(&self) -> crate::Result<()> {
         use crate::Error;
         if !self.private_key.as_os_str().is_empty() && self.key_store.as_os_str().is_empty() {
@@ -273,6 +275,11 @@ impl TlsOptions {
                 "ALPN protocol names must be 1 to 255 bytes; one is {}",
                 p.len()
             )));
+        }
+        if self.enabled_cipher_suites.contains('\0') {
+            return Err(Error::InvalidArgument(
+                "the TLS cipher suite list holds a NUL character".into(),
+            ));
         }
         Ok(())
     }
@@ -500,7 +507,8 @@ mod tests {
 
     /// Options that cannot work are refused when connecting: a private key
     /// without the certificate it goes with, which both backends would
-    /// otherwise ignore, and ALPN names the wire format cannot carry.
+    /// otherwise ignore, ALPN names the wire format cannot carry, and a NUL
+    /// in the cipher suite list, which OpenSSL takes as a C string.
     #[test]
     fn test_check() {
         assert!(TlsOptions::default().check().is_ok());
@@ -525,6 +533,15 @@ mod tests {
         let max = "x".repeat(255);
         let opts = TlsOptionsBuilder::new()
             .alpn_protos(&["mqtt", &max])
+            .finalize();
+        assert!(opts.check().is_ok());
+
+        let opts = TlsOptionsBuilder::new()
+            .enabled_cipher_suites("HIGH\0:!aNULL")
+            .finalize();
+        assert!(matches!(opts.check(), Err(crate::Error::InvalidArgument(m)) if m.contains("NUL")));
+        let opts = TlsOptionsBuilder::new()
+            .enabled_cipher_suites("HIGH:!aNULL")
             .finalize();
         assert!(opts.check().is_ok());
 
