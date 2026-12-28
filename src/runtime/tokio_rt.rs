@@ -388,10 +388,13 @@ impl Backend for TokioBackend {
                 let url = format!("ws://{}{}", super::commands::host_port(host, *port), path);
                 let request = build_ws_request(&url, &p.http_headers)?;
                 let tcp = tcp_maybe_proxied(&p.http_proxy, host.as_str(), *port).await?;
-                let (ws, _) =
-                    tokio_tungstenite::client_async_with_config(request, tcp, Some(ws_config()))
-                        .await
-                        .map_err(ws_upgrade_err)?;
+                let (ws, _) = tokio_tungstenite::client_async_with_config(
+                    request,
+                    tcp,
+                    Some(ws_config(p.max_packet_size())),
+                )
+                .await
+                .map_err(ws_upgrade_err)?;
                 Box::new(WsConnection::new(ws))
             }
             #[cfg(all(feature = "websocket", feature = "tls"))]
@@ -409,10 +412,13 @@ impl Backend for TokioBackend {
                     .map_err(rustls_handshake_err)?;
                 let url = format!("wss://{}{}", super::commands::host_port(host, *port), path);
                 let request = build_ws_request(&url, &p.http_headers)?;
-                let (ws, _) =
-                    tokio_tungstenite::client_async_with_config(request, tls, Some(ws_config()))
-                        .await
-                        .map_err(ws_upgrade_err)?;
+                let (ws, _) = tokio_tungstenite::client_async_with_config(
+                    request,
+                    tls,
+                    Some(ws_config(p.max_packet_size())),
+                )
+                .await
+                .map_err(ws_upgrade_err)?;
                 Box::new(WsConnection::new(ws))
             }
             #[cfg(all(feature = "websocket", not(feature = "tls"), feature = "openssl"))]
@@ -429,10 +435,13 @@ impl Backend for TokioBackend {
                     .map_err(|e| openssl_handshake_err(stream.ssl(), e))?;
                 let url = format!("wss://{}{}", super::commands::host_port(host, *port), path);
                 let request = build_ws_request(&url, &p.http_headers)?;
-                let (ws, _) =
-                    tokio_tungstenite::client_async_with_config(request, stream, Some(ws_config()))
-                        .await
-                        .map_err(ws_upgrade_err)?;
+                let (ws, _) = tokio_tungstenite::client_async_with_config(
+                    request,
+                    stream,
+                    Some(ws_config(p.max_packet_size())),
+                )
+                .await
+                .map_err(ws_upgrade_err)?;
                 Box::new(WsConnection::new(ws))
             }
         };

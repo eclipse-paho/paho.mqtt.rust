@@ -191,6 +191,8 @@ Things to know about a FIPS build:
 
 `wss://` uses the same TLS stack and crypto provider as `ssl://`. Custom HTTP headers for the upgrade request are set with `ConnectOptionsBuilder::http_headers`, and an HTTP proxy is honoured without any further feature.
 
+MQTT goes in binary WebSocket frames. A packet may be as large over WebSocket as over any other transport: the frame and message limits follow the largest packet the client accepts, which is 256 MB unless the v5 connect properties set a Maximum Packet Size, and are never below the WebSocket library's own 16 MiB a frame and 64 MiB a message. The library reserves room for a whole frame as soon as it has read the frame's header, so a server can make the client reserve up to that limit before sending the data. A client that doesn't trust its server that far can set a Maximum Packet Size, which lowers the frame limit, to 16 MiB at the least. A text frame from the server ends the connection, as MQTT requires.
+
 ## Serialization
 
 `serde` adds `Serialize` and `Deserialize` to `Message`, the response types, and the options types (`CreateOptions`, `ConnectOptions`, `DisconnectOptions`, `SubscribeOptions`, `TlsOptions`). It also turns on the codec's `serde` feature, for the property, reason-code, QoS, and version types, and on `bytes/serde` for payloads.

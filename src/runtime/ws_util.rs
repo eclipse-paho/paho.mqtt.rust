@@ -46,15 +46,47 @@ pub(crate) fn ws_upgrade_err(err: tungstenite::Error) -> Error {
     Error::WebSocket(err.to_string())
 }
 
-/// The WebSocket configuration for a connection.
+/// The smallest limit on one received frame: tungstenite's default.
+const MIN_FRAME_SIZE: usize = 16 << 20;
+
+/// The smallest limit on one received message, which may be sent in several
+/// frames: tungstenite's default.
+const MIN_MESSAGE_SIZE: usize = 64 << 20;
+
+/// Room in the limits above the largest packet, as a frame may hold several
+/// packets (MQTT §6).
+const ROOM: usize = 1 << 20;
+
+/// The WebSocket configuration for a connection on which the client accepts
+/// packets of up to `max_packet_size` bytes
+/// ([`ConnectParams::max_packet_size`](super::commands::ConnectParams::max_packet_size)).
+///
+/// MQTT allows packets of up to 256 MB, which the server needn't keep to
+/// tungstenite's own limits of 16 MiB a frame and 64 MiB a message: over
+/// those, the connection would drop, and a QoS 1 or 2 message would be sent
+/// again, and refused again, on every reconnect. So the limits follow the
+/// largest packet the client accepts, with room for packets sharing a
+/// frame, and are never below tungstenite's. The codec still holds each
+/// packet to the maximum once its frame has arrived.
+///
+/// tungstenite reserves room for a whole frame once it has read the frame's
+/// header, before its payload arrives, so a server can make the client
+/// reserve up to the frame limit: about 257 MB by default. A Maximum Packet
+/// Size in the connect properties lowers that, to 16 MiB at the least.
 ///
 /// tungstenite's own default reads in 128 KiB, kept for each connection.
 /// Reading in [`READ_CHUNK`](super::backend::READ_CHUNK), as the other
 /// transports do, keeps 112 KiB less per connection, and measured as fast:
 /// tungstenite hands over each frame's payload without copying it, so the
 /// read size matters little once frames are larger than it.
-pub(crate) fn ws_config() -> tungstenite::protocol::WebSocketConfig {
-    tungstenite::protocol::WebSocketConfig::default().read_buffer_size(super::backend::READ_CHUNK)
+pub(crate) fn ws_config(max_packet_size: u32) -> tungstenite::protocol::WebSocketConfig {
+    let limit = usize::try_from(max_packet_size)
+        .unwrap_or(usize::MAX)
+        .saturating_add(ROOM);
+    tungstenite::protocol::WebSocketConfig::default()
+        .read_buffer_size(super::backend::READ_CHUNK)
+        .max_frame_size(Some(limit.max(MIN_FRAME_SIZE)))
+        .max_message_size(Some(limit.max(MIN_MESSAGE_SIZE)))
 }
 
 /// Builds an HTTP upgrade request for a WebSocket MQTT connection.
@@ -197,5 +229,23 @@ mod tests {
         assert_eq!(req.uri().host(), Some("[::1]"));
         assert_eq!(req.uri().port_u16(), Some(9001));
         assert_eq!(req.headers()["host"], "[::1]:9001");
+    }
+
+    // The limits follow the largest packet accepted, with room to spare,
+    // but are never below tungstenite's own.
+    #[test]
+    fn test_ws_config_limits() {
+        let cfg = ws_config(paho_mqtt_codec::MAX_PACKET_SIZE);
+        let most = paho_mqtt_codec::MAX_PACKET_SIZE as usize + ROOM;
+        assert_eq!(cfg.max_frame_size, Some(most));
+        assert_eq!(cfg.max_message_size, Some(most));
+
+        let cfg = ws_config(1024);
+        assert_eq!(cfg.max_frame_size, Some(MIN_FRAME_SIZE));
+        assert_eq!(cfg.max_message_size, Some(MIN_MESSAGE_SIZE));
+
+        let cfg = ws_config(32 << 20);
+        assert_eq!(cfg.max_frame_size, Some((32 << 20) + ROOM));
+        assert_eq!(cfg.max_message_size, Some(MIN_MESSAGE_SIZE));
     }
 }

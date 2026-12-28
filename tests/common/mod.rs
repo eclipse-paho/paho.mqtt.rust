@@ -797,12 +797,34 @@ pub fn spawn_proxy(status: &'static str, target: Option<String>) -> TestProxy {
     TestProxy { uri, requests }
 }
 
+/// How a WebSocket broker sends a reply.
+#[cfg(any(feature = "websocket", feature = "smol-websocket"))]
+pub enum WsReply {
+    /// In one binary frame, as MQTT requires.
+    Binary(Packet),
+    /// In one text frame, which MQTT doesn't allow (MQTT-6.0.0-1). The
+    /// encoded packet must be valid UTF-8.
+    Text(Packet),
+    /// As one message, in binary frames of at most this many bytes.
+    Fragmented(Packet, usize),
+}
+
 /// Starts a `ws://` broker: a WebSocket upgrade, then MQTT in binary
 /// frames.
 #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
-pub fn spawn_ws_broker<F>(handler: F) -> (ScriptedBroker, String)
+pub fn spawn_ws_broker<F>(mut handler: F) -> (ScriptedBroker, String)
 where
     F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
+{
+    spawn_ws_broker_framed(move |pkt| handler(pkt).into_iter().map(WsReply::Binary).collect())
+}
+
+/// As [`spawn_ws_broker`], with the handler choosing how each reply is
+/// framed.
+#[cfg(any(feature = "websocket", feature = "smol-websocket"))]
+pub fn spawn_ws_broker_framed<F>(handler: F) -> (ScriptedBroker, String)
+where
+    F: FnMut(&Packet) -> Vec<WsReply> + Send + 'static,
 {
     spawn_ws_broker_over("ws", handler, Ok)
 }
@@ -814,7 +836,7 @@ where
     all(feature = "openssl", feature = "websocket"),
     all(feature = "smol-tls", feature = "smol-websocket")
 ))]
-pub fn spawn_wss_broker<F>(certs: &TestCerts, handler: F) -> (ScriptedBroker, String)
+pub fn spawn_wss_broker<F>(certs: &TestCerts, mut handler: F) -> (ScriptedBroker, String)
 where
     F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
 {
@@ -831,6 +853,7 @@ where
             )
             .unwrap(),
     );
+    let handler = move |pkt: &Packet| handler(pkt).into_iter().map(WsReply::Binary).collect();
     spawn_ws_broker_over("wss", handler, move |sock| {
         let conn = rustls::ServerConnection::new(cfg).map_err(|_| ())?;
         Ok(rustls::StreamOwned::new(conn, sock))
@@ -842,11 +865,15 @@ where
 #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
 fn spawn_ws_broker_over<F, S, W>(scheme: &str, mut handler: F, wrap: W) -> (ScriptedBroker, String)
 where
-    F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
+    F: FnMut(&Packet) -> Vec<WsReply> + Send + 'static,
     S: Read + Write,
     W: FnOnce(std::net::TcpStream) -> Result<S, ()> + Send + 'static,
 {
     use tungstenite::Message as WsMessage;
+    use tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -912,10 +939,32 @@ where
                 recorded.lock().unwrap().push(packet.clone());
 
                 for reply in handler(&packet) {
-                    let mut out = BytesMut::new();
-                    if reply.encode(&mut out, ver).is_err()
-                        || ws.send(WsMessage::Binary(out.to_vec().into())).is_err()
-                    {
+                    let encode = |pkt: Packet| {
+                        let mut out = BytesMut::new();
+                        pkt.encode(&mut out, ver).ok().map(|_| out.freeze())
+                    };
+                    let sent = match reply {
+                        WsReply::Binary(pkt) => {
+                            encode(pkt).is_some_and(|b| ws.send(WsMessage::Binary(b)).is_ok())
+                        }
+                        WsReply::Text(pkt) => encode(pkt).is_some_and(|b| {
+                            let text = String::from_utf8(b.to_vec()).expect("a UTF-8 packet");
+                            ws.send(WsMessage::Text(text.into())).is_ok()
+                        }),
+                        WsReply::Fragmented(pkt, size) => encode(pkt).is_some_and(|b| {
+                            let n = b.len().div_ceil(size);
+                            (0..n).all(|i| {
+                                let op = match i {
+                                    0 => OpCode::Data(Data::Binary),
+                                    _ => OpCode::Data(Data::Continue),
+                                };
+                                let part = b.slice(i * size..b.len().min((i + 1) * size));
+                                let frame = Frame::message(part, op, i + 1 == n);
+                                ws.write(WsMessage::Frame(frame)).is_ok()
+                            }) && ws.flush().is_ok()
+                        }),
+                    };
+                    if !sent {
                         return;
                     }
                 }

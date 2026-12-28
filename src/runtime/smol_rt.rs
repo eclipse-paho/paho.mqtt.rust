@@ -323,10 +323,13 @@ impl Backend for SmolBackend {
                 let url = format!("ws://{}{}", super::commands::host_port(host, *port), path);
                 let request = build_ws_request(&url, &p.http_headers)?;
                 let tcp = tcp_maybe_proxied(&p.http_proxy, host.as_str(), *port).await?;
-                let (ws, _) =
-                    async_tungstenite::client_async_with_config(request, tcp, Some(ws_config()))
-                        .await
-                        .map_err(ws_upgrade_err)?;
+                let (ws, _) = async_tungstenite::client_async_with_config(
+                    request,
+                    tcp,
+                    Some(ws_config(p.max_packet_size())),
+                )
+                .await
+                .map_err(ws_upgrade_err)?;
                 Box::new(WsConnection::new(ws))
             }
             #[cfg(all(feature = "smol-websocket", feature = "smol-tls"))]
@@ -347,7 +350,7 @@ impl Backend for SmolBackend {
                 let (ws, _) = async_tungstenite::client_async_with_config(
                     request,
                     tls_stream,
-                    Some(ws_config()),
+                    Some(ws_config(p.max_packet_size())),
                 )
                 .await
                 .map_err(ws_upgrade_err)?;

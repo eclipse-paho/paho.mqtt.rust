@@ -278,18 +278,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsConnection<S> {
                         }
                         return Poll::Ready(Ok(to_copy));
                     }
-                    WsMessage::Text(text) => {
-                        let data = bytes::Bytes::from(text);
-                        if data.is_empty() {
-                            continue;
-                        }
-                        let to_copy = buf.len().min(data.len());
-                        buf[..to_copy].copy_from_slice(&data[..to_copy]);
-                        if to_copy < data.len() {
-                            this.read_buf = data;
-                            this.read_pos = to_copy;
-                        }
-                        return Poll::Ready(Ok(to_copy));
+                    // MQTT goes in binary frames, and a recipient of any
+                    // other data frame must close the connection
+                    // (MQTT-6.0.0-1).
+                    WsMessage::Text(_) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "the server sent MQTT in a WebSocket text frame (MQTT-6.0.0-1)",
+                        )));
                     }
                     WsMessage::Close(_) => return Poll::Ready(Ok(0)),
                     // Control frames are handled internally by tungstenite.

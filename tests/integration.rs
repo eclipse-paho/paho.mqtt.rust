@@ -1872,6 +1872,154 @@ fn test_inbound_packet_over_our_maximum_is_rejected() {
     broker.join();
 }
 
+/// Over WebSocket, a packet larger than tungstenite's own limits arrives: a
+/// 17 MiB one in one frame (over 16 MiB a frame), and a 70 MiB one in one
+/// message of several frames (over 64 MiB a message). MQTT allows packets
+/// of up to 256 MB, and the connection used to drop on both.
+#[cfg(any(feature = "websocket", feature = "smol-websocket"))]
+#[test]
+fn test_ws_large_frame_and_message_arrive() {
+    use common::WsReply;
+    use mqtt::paho_mqtt_codec::{ConnAck, Packet, Publish, ReasonCode, SubAck};
+
+    const FRAME: usize = 17 << 20;
+    const MESSAGE: usize = 70 << 20;
+    let (broker, uri) = common::spawn_ws_broker_framed(move |pkt| match pkt {
+        Packet::Connect(_) => vec![WsReply::Binary(Packet::ConnAck(ConnAck::new(
+            false,
+            ReasonCode::Success,
+        )))],
+        Packet::Subscribe(s) => vec![
+            WsReply::Binary(Packet::SubAck(SubAck::new(
+                s.packet_id,
+                vec![ReasonCode::GrantedQos0],
+            ))),
+            WsReply::Binary(Packet::Publish(Publish::new(
+                "ws/frame".to_string(),
+                vec![b'f'; FRAME],
+            ))),
+            WsReply::Fragmented(
+                Packet::Publish(Publish::new("ws/message".to_string(), vec![b'm'; MESSAGE])),
+                4 << 20,
+            ),
+        ],
+        _ => vec![],
+    });
+
+    let cli = mqtt::AsyncClient::new(uri).unwrap();
+    cli.connect(mqtt::ConnectOptionsBuilder::new_ws().finalize())
+        .wait()
+        .expect("connect failed");
+    let rx = cli.start_consuming();
+    cli.subscribe("ws/#", mqtt::QOS_0).wait().unwrap();
+
+    for (topic, len) in [("ws/frame", FRAME), ("ws/message", MESSAGE)] {
+        let msg = rx
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|e| panic!("{topic}: {e:?}"))
+            .unwrap_or_else(|| panic!("{topic}: the connection ended"));
+        assert_eq!(msg.topic(), topic);
+        assert_eq!(msg.payload().len(), len, "{topic}");
+    }
+    cli.disconnect(None).wait().ok();
+    broker.join();
+}
+
+/// Over WebSocket too, an inbound packet larger than the maximum we
+/// advertised is rejected, though its frame is within the WebSocket limits,
+/// and the broker is told why.
+#[cfg(any(feature = "websocket", feature = "smol-websocket"))]
+#[test]
+fn test_ws_packet_over_our_maximum_is_rejected() {
+    use mqtt::paho_mqtt_codec::{ConnAck, Packet, Publish, ReasonCode, SubAck};
+
+    let (broker, uri) = common::spawn_ws_broker(move |pkt| match pkt {
+        Packet::Connect(_) => vec![Packet::ConnAck(ConnAck::new(false, ReasonCode::Success))],
+        Packet::Subscribe(s) => vec![
+            Packet::SubAck(SubAck::new(s.packet_id, vec![ReasonCode::GrantedQos0])),
+            // Twice the 1 MiB we said we would accept.
+            Packet::Publish(Publish::new("ws/huge".to_string(), vec![b'y'; 2 << 20])),
+        ],
+        _ => vec![],
+    });
+
+    let cli = mqtt::AsyncClient::new(uri).unwrap();
+    let rx = cli.start_consuming();
+    let opts = mqtt::ConnectOptionsBuilder::new_ws_v5()
+        .properties(max_packet_props(1 << 20))
+        .finalize();
+    cli.connect(opts).wait().expect("connect failed");
+    cli.subscribe("ws/huge", mqtt::QOS_0).wait().ok();
+
+    let told = broker.wait_until(Duration::from_secs(5), |pkts| {
+        pkts.iter().any(
+            |p| matches!(p, Packet::Disconnect(d) if d.reason_code == ReasonCode::PacketTooLarge),
+        )
+    });
+    assert!(
+        told,
+        "expected DISCONNECT(PacketTooLarge), got {:?}",
+        broker.received()
+    );
+    assert!(
+        !matches!(rx.try_recv(), Ok(Some(_))),
+        "the packet was delivered"
+    );
+    broker.join();
+}
+
+/// MQTT goes in binary WebSocket frames, and a client that receives any
+/// other data frame must close the connection (MQTT-6.0.0-1). A PUBLISH in a
+/// text frame used to be delivered.
+#[cfg(any(feature = "websocket", feature = "smol-websocket"))]
+#[test]
+fn test_ws_text_frame_ends_the_connection() {
+    use common::WsReply;
+    use mqtt::paho_mqtt_codec::{ConnAck, Packet, Publish, ReasonCode, SubAck};
+
+    let (broker, uri) = common::spawn_ws_broker_framed(move |pkt| match pkt {
+        Packet::Connect(_) => vec![WsReply::Binary(Packet::ConnAck(ConnAck::new(
+            false,
+            ReasonCode::Success,
+        )))],
+        Packet::Subscribe(s) => vec![
+            WsReply::Binary(Packet::SubAck(SubAck::new(
+                s.packet_id,
+                vec![ReasonCode::GrantedQos0],
+            ))),
+            WsReply::Text(Packet::Publish(Publish::new(
+                "ws/text".to_string(),
+                "hello",
+            ))),
+        ],
+        _ => vec![],
+    });
+
+    let cli = mqtt::AsyncClient::new(uri).unwrap();
+    let (tx, causes) = std::sync::mpsc::channel();
+    cli.set_disconnected_callback(move |_, cause| {
+        let _ = tx.send(cause);
+    });
+    let rx = cli.start_consuming();
+    cli.connect(mqtt::ConnectOptionsBuilder::new_ws().finalize())
+        .wait()
+        .expect("connect failed");
+    cli.subscribe("ws/text", mqtt::QOS_0).wait().unwrap();
+
+    let cause = causes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the connection should end");
+    let mqtt::DisconnectCause::Error(err) = &cause else {
+        panic!("expected an error, got {cause:?}");
+    };
+    assert!(err.to_string().contains("text frame"), "{err}");
+    assert!(
+        !matches!(rx.try_recv(), Ok(Some(_))),
+        "the text frame was delivered"
+    );
+    broker.join();
+}
+
 /////////////////////////////////////////////////////////////////////////////
 // MQTT v5 subscription identifiers
 /////////////////////////////////////////////////////////////////////////////
