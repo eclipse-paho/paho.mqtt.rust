@@ -321,6 +321,14 @@ impl TestCerts {
         })
     }
 
+    /// As [`new`](Self::new), with a server certificate whose extended key
+    /// usage allows client authentication only, not use by a server.
+    pub fn wrong_purpose(server_name: &str) -> Self {
+        Self::with_server_params(server_name, |params| {
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        })
+    }
+
     /// As [`new`](Self::new), with a server certificate that is not valid yet.
     pub fn not_yet_valid(server_name: &str) -> Self {
         Self::with_server_params(server_name, |params| {
@@ -427,6 +435,21 @@ pub fn spawn_mtls_broker<F>(certs: &TestCerts, handler: F) -> ScriptedBroker
 where
     F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
 {
+    spawn_mtls_broker_versions(certs, rustls::DEFAULT_VERSIONS, handler)
+}
+
+/// As [`spawn_mtls_broker`], speaking only the TLS `versions` given:
+/// `&[&rustls::version::TLS12]` for a broker that refuses a client without
+/// a certificate during the handshake, rather than after it as in TLS 1.3.
+#[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
+pub fn spawn_mtls_broker_versions<F>(
+    certs: &TestCerts,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    handler: F,
+) -> ScriptedBroker
+where
+    F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
+{
     use rustls::pki_types::CertificateDer;
 
     let mut roots = rustls::RootCertStore::empty();
@@ -439,7 +462,7 @@ where
     )
     .build()
     .unwrap();
-    spawn_tls_broker_with("127.0.0.1:0", certs, Some(verifier), handler)
+    spawn_tls_broker_with("127.0.0.1:0", certs, versions, Some(verifier), handler)
 }
 
 /// Starts a TLS broker presenting `certs`, answering from `handler`.
@@ -452,7 +475,13 @@ pub fn spawn_tls_broker<F>(certs: &TestCerts, handler: F) -> ScriptedBroker
 where
     F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
 {
-    spawn_tls_broker_with("127.0.0.1:0", certs, None, handler)
+    spawn_tls_broker_with(
+        "127.0.0.1:0",
+        certs,
+        rustls::DEFAULT_VERSIONS,
+        None,
+        handler,
+    )
 }
 
 /// As [`spawn_tls_broker`], listening on `bind`; `"[::1]:0"` gives a URI
@@ -462,7 +491,7 @@ pub fn spawn_tls_broker_on<F>(bind: &str, certs: &TestCerts, handler: F) -> Scri
 where
     F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
 {
-    spawn_tls_broker_with(bind, certs, None, handler)
+    spawn_tls_broker_with(bind, certs, rustls::DEFAULT_VERSIONS, None, handler)
 }
 
 /// Shared body of [`spawn_tls_broker`] and [`spawn_mtls_broker`]; `verifier`
@@ -471,6 +500,7 @@ where
 fn spawn_tls_broker_with<F>(
     bind: &str,
     certs: &TestCerts,
+    versions: &[&'static rustls::SupportedProtocolVersion],
     verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
     mut handler: F,
 ) -> ScriptedBroker
@@ -485,7 +515,7 @@ where
     let recorded = Arc::clone(&received);
 
     let builder = rustls::ServerConfig::builder_with_provider(ring_provider())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .unwrap();
     let cfg = match verifier {
         Some(v) => builder.with_client_cert_verifier(v),

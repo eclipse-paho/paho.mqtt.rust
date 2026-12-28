@@ -2563,6 +2563,41 @@ mod tls_verify {
         assert_eq!(tls_kind(&res), Some(CertificateNotYetValid), "got {res:?}");
     }
 
+    /// With verification off, a refusal is not blamed on the certificate.
+    /// The broker here, on TLS 1.2, refuses a client with no certificate
+    /// during the handshake. OpenSSL records a verify result even when not
+    /// verifying, so this used to be reported as `UntrustedCertificate`.
+    #[test]
+    fn test_tls_refusal_without_verification_is_not_untrusted() {
+        let certs = common::TestCerts::new("broker.invalid");
+        let broker =
+            common::spawn_mtls_broker_versions(&certs, &[&rustls::version::TLS12], accepting);
+        let res = connect_with(&certs, &broker.uri, false, false, false);
+        assert_eq!(
+            tls_kind(&res),
+            Some(mqtt::TlsErrorKind::HandshakeFailed),
+            "got {res:?}"
+        );
+    }
+
+    /// A certificate refused for a reason with no kind of its own still says
+    /// what the reason was: here, a server certificate meant only for client
+    /// authentication.
+    #[test]
+    fn test_tls_wrong_purpose_is_explained() {
+        let certs = common::TestCerts::wrong_purpose("broker.invalid");
+        let broker = common::spawn_tls_broker(&certs, accepting);
+        let res = connect_with(&certs, &broker.uri, true, true, false);
+        let Err(mqtt::Error::Tls(e)) = &res else {
+            panic!("expected a TLS error, got {res:?}");
+        };
+        assert_eq!(e.kind(), mqtt::TlsErrorKind::HandshakeFailed, "{e}");
+        // OpenSSL: "unsupported certificate purpose"; rustls: "certificate
+        // does not allow extended key usage for server authentication".
+        let msg = e.message().to_lowercase();
+        assert!(msg.contains("purpose") || msg.contains("key usage"), "{e}");
+    }
+
     /// Two refusals particular to rustls, both before any connection is made.
     #[cfg(any(feature = "tls", feature = "smol-tls"))]
     #[test]

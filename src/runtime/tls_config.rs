@@ -120,25 +120,39 @@ pub(crate) fn rustls_handshake_err(err: std::io::Error) -> Error {
 /// The handshake error only says that verification failed; the reason is in
 /// the verify result. These are the `X509_V_ERR_*` values, which the
 /// `openssl` crate does not name.
+///
+/// OpenSSL records a verify result even when it is not verifying, so the
+/// result counts only when the peer was being verified. Otherwise a server
+/// that refused us for some other reason, such as having no client
+/// certificate, would be reported as untrusted. When verifying, any result
+/// other than `X509_V_OK` is added to the message, so that a reason with no
+/// kind of its own (a revoked certificate, or one for the wrong purpose)
+/// still says what it was.
 #[cfg(all(feature = "openssl", not(feature = "tls")))]
 pub(crate) fn openssl_handshake_err(ssl: &SslRef, err: openssl::ssl::Error) -> Error {
-    let result = ssl.verify_result();
-    let kind = match result.as_raw() {
+    use openssl::x509::X509VerifyResult;
+
+    let result = ssl
+        .verify_mode()
+        .contains(SslVerifyMode::PEER)
+        .then(|| ssl.verify_result())
+        .filter(|&r| r != X509VerifyResult::OK);
+    let kind = match result.map(|r| r.as_raw()) {
         // UNABLE_TO_GET_ISSUER_CERT, DEPTH_ZERO_SELF_SIGNED_CERT,
         // SELF_SIGNED_CERT_IN_CHAIN, UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
         // UNABLE_TO_VERIFY_LEAF_SIGNATURE, CERT_UNTRUSTED
-        2 | 18 | 19 | 20 | 21 | 27 => TlsErrorKind::UntrustedCertificate,
+        Some(2 | 18 | 19 | 20 | 21 | 27) => TlsErrorKind::UntrustedCertificate,
         // HOSTNAME_MISMATCH, IP_ADDRESS_MISMATCH
-        62 | 64 => TlsErrorKind::HostnameMismatch,
+        Some(62 | 64) => TlsErrorKind::HostnameMismatch,
         // CERT_HAS_EXPIRED
-        10 => TlsErrorKind::CertificateExpired,
+        Some(10) => TlsErrorKind::CertificateExpired,
         // CERT_NOT_YET_VALID
-        9 => TlsErrorKind::CertificateNotYetValid,
+        Some(9) => TlsErrorKind::CertificateNotYetValid,
         _ => TlsErrorKind::HandshakeFailed,
     };
-    let message = match kind {
-        TlsErrorKind::HandshakeFailed => err.to_string(),
-        _ => format!("{err}: {}", result.error_string()),
+    let message = match result {
+        Some(r) => format!("{err}: {}", r.error_string()),
+        None => err.to_string(),
     };
     TlsError::new(kind, message).into()
 }
