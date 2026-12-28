@@ -770,7 +770,11 @@ fn test_tls_bulk_qos0_publish() {
 
 /// Many MQTT packets per WebSocket frame, decoded by a broker that checks
 /// every one arrives.
-#[cfg(all(feature = "tls", feature = "websocket"))]
+#[cfg(any(
+    all(feature = "tls", feature = "websocket"),
+    all(feature = "openssl", feature = "websocket"),
+    all(feature = "smol-tls", feature = "smol-websocket")
+))]
 #[test]
 fn test_wss_bulk_qos0_publish() {
     let certs = common::TestCerts::new("broker.invalid");
@@ -1361,7 +1365,11 @@ fn test_ack_error_codes_policy() {
 
 /// `wss://` puts the whole stack together: TLS, a WebSocket upgrade, then
 /// MQTT carried in binary frames.
-#[cfg(all(feature = "tls", feature = "websocket"))]
+#[cfg(any(
+    all(feature = "tls", feature = "websocket"),
+    all(feature = "openssl", feature = "websocket"),
+    all(feature = "smol-tls", feature = "smol-websocket")
+))]
 #[test]
 fn test_wss_connect_publish() {
     use mqtt::paho_mqtt_codec::{ConnAck, Packet, PubAck, ReasonCode};
@@ -1412,8 +1420,10 @@ fn test_wss_connect_publish() {
     assert_eq!(published[0].topic, topic!("wss"));
     assert_eq!(&published[0].payload[..], b"over-tls-ws");
 
-    cli.disconnect(None).wait().ok();
-    broker.join();
+    // The disconnect ends with a WebSocket Close frame (RFC 6455 §7.1.2),
+    // rather than the connection just dropping.
+    cli.disconnect(None).wait().unwrap();
+    assert_eq!(broker.join_ending(), Some(common::Ending::CloseFrame));
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -2684,6 +2694,27 @@ mod tls_verify {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(*reported.lock().unwrap(), [mqtt::TlsErrorKind::Config]);
+    }
+
+    /// A disconnect ends the TLS connection with a `close_notify` (RFC 8446
+    /// §6.1), so the broker reads a clean end of stream. Without one,
+    /// rustls reports the connection closed without it.
+    #[test]
+    fn test_tls_disconnect_sends_close_notify() {
+        let certs = common::TestCerts::new("broker.invalid");
+        let broker = common::spawn_tls_broker(&certs, accepting);
+        let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+        let tls = mqtt::TlsOptionsBuilder::new()
+            .trust_store(certs.ca_path())
+            .verify(false) // the certificate names broker.invalid, we dial 127.0.0.1
+            .finalize();
+        let opts = mqtt::ConnectOptionsBuilder::new()
+            .tls_options(tls)
+            .connect_timeout(Duration::from_secs(5))
+            .finalize();
+        cli.connect(opts).wait_for(TIMEOUT).unwrap();
+        cli.disconnect(None).wait().unwrap();
+        assert_eq!(broker.join_ending(), Some(common::Ending::Eof));
     }
 
     /// Turning off certificate authentication altogether accepts anything,

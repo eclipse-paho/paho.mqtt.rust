@@ -140,7 +140,24 @@ pub struct ScriptedBroker {
     /// URI to hand to `AsyncClient::new`.
     pub uri: String,
     received: Arc<Mutex<Vec<Packet>>>,
+    ending: Arc<Mutex<Option<Ending>>>,
     handle: Option<JoinHandle<()>>,
+}
+
+/// What the broker read after a client's DISCONNECT, which tells how the
+/// client closed the connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ending {
+    /// A clean end of stream: a FIN on TCP, a `close_notify` before it on
+    /// TLS.
+    Eof,
+    /// A WebSocket Close frame.
+    CloseFrame,
+    /// More data, which nothing should send after a DISCONNECT.
+    Data,
+    /// A read error: on TLS, a connection that ended without a
+    /// `close_notify`.
+    Error(String),
 }
 
 impl ScriptedBroker {
@@ -173,6 +190,14 @@ impl ScriptedBroker {
             let _ = h.join();
         }
     }
+
+    /// Waits for the broker thread to finish, and returns what it read
+    /// after the client's DISCONNECT on the last connection that sent one.
+    pub fn join_ending(self) -> Option<Ending> {
+        let ending = Arc::clone(&self.ending);
+        self.join();
+        ending.lock().unwrap().clone()
+    }
 }
 
 /// Starts a broker that answers each packet with whatever `handler` returns.
@@ -204,6 +229,8 @@ where
     let uri = format!("tcp://{}", listener.local_addr().unwrap());
     let received = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&received);
+    let ending = Arc::new(Mutex::new(None));
+    let ended = Arc::clone(&ending);
 
     let handle = std::thread::spawn(move || {
         for conn in 0..max_conns {
@@ -212,13 +239,14 @@ where
             };
             sock.set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
-            serve_connection(sock, conn, &recorded, &mut handler);
+            serve_connection(sock, conn, &recorded, &ended, &mut handler);
         }
     });
 
     ScriptedBroker {
         uri,
         received,
+        ending,
         handle: Some(handle),
     }
 }
@@ -226,10 +254,14 @@ where
 /// Serves one connection: decode packets, record them, and send whatever the
 /// handler asks for. Generic over the stream so the same loop serves a plain
 /// TCP connection and a TLS one.
+///
+/// After a DISCONNECT it makes one more read, and records in `ended` what
+/// that found, which tells how the client closed the connection.
 fn serve_connection<S, F>(
     mut sock: S,
     conn: usize,
     recorded: &Arc<Mutex<Vec<Packet>>>,
+    ended: &Mutex<Option<Ending>>,
     handler: &mut F,
 ) where
     S: Read + Write,
@@ -268,7 +300,16 @@ fn serve_connection<S, F>(
                     return;
                 }
             }
-            if reply.close || is_disconnect {
+            if is_disconnect {
+                let ending = match sock.read(&mut tmp) {
+                    Ok(0) => Ending::Eof,
+                    Ok(_) => Ending::Data,
+                    Err(e) => Ending::Error(e.to_string()),
+                };
+                *ended.lock().unwrap() = Some(ending);
+                return;
+            }
+            if reply.close {
                 return;
             }
         }
@@ -513,6 +554,8 @@ where
     let uri = format!("tls://{}", listener.local_addr().unwrap());
     let received = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&received);
+    let ending = Arc::new(Mutex::new(None));
+    let ended = Arc::clone(&ending);
 
     let builder = rustls::ServerConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(versions)
@@ -539,12 +582,13 @@ where
         };
         let tls = rustls::StreamOwned::new(conn, sock);
         let mut h = move |p: &Packet, _: usize| Reply::from(handler(p));
-        serve_connection(tls, 0, &recorded, &mut h);
+        serve_connection(tls, 0, &recorded, &ended, &mut h);
     });
 
     ScriptedBroker {
         uri,
         received,
+        ending,
         handle: Some(handle),
     }
 }
@@ -629,7 +673,10 @@ pub fn spawn_proxy(status: &'static str, target: Option<String>) -> TestProxy {
                     return;
                 }
 
-                // Tunnel: copy in both directions until either end closes.
+                // Tunnel: copy in both directions, passing on each end's
+                // close of its sending side as a real proxy does. Dropping
+                // a cloned socket would not close it, so the other end
+                // would wait on it.
                 let Some(target) = target else { return };
                 let Ok(upstream) = std::net::TcpStream::connect(&target) else {
                     return;
@@ -638,8 +685,10 @@ pub fn spawn_proxy(status: &'static str, target: Option<String>) -> TestProxy {
                 let (mut u_rd, mut u_wr) = (upstream.try_clone().unwrap(), upstream);
                 std::thread::spawn(move || {
                     let _ = std::io::copy(&mut c_rd, &mut u_wr);
+                    let _ = u_wr.shutdown(std::net::Shutdown::Write);
                 });
                 let _ = std::io::copy(&mut u_rd, &mut c_wr);
+                let _ = c_wr.shutdown(std::net::Shutdown::Write);
             });
         }
     });
@@ -649,7 +698,11 @@ pub fn spawn_proxy(status: &'static str, target: Option<String>) -> TestProxy {
 
 /// Starts a `wss://` broker: TLS, then a WebSocket upgrade, then MQTT in
 /// binary frames — the whole stack a `wss://` URI implies.
-#[cfg(all(feature = "tls", feature = "websocket"))]
+#[cfg(any(
+    all(feature = "tls", feature = "websocket"),
+    all(feature = "openssl", feature = "websocket"),
+    all(feature = "smol-tls", feature = "smol-websocket")
+))]
 pub fn spawn_wss_broker<F>(certs: &TestCerts, mut handler: F) -> (ScriptedBroker, String)
 where
     F: FnMut(&Packet) -> Vec<Packet> + Send + 'static,
@@ -662,6 +715,8 @@ where
     let uri = format!("wss://{addr}");
     let received = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&received);
+    let ending = Arc::new(Mutex::new(None));
+    let ended = Arc::clone(&ending);
 
     let cfg = Arc::new(
         rustls::ServerConfig::builder_with_provider(ring_provider())
@@ -740,6 +795,14 @@ where
                     }
                 }
                 if is_disconnect {
+                    // What comes after the DISCONNECT tells how the client
+                    // closed: a Close frame, or the connection just ending.
+                    let ending = match ws.read() {
+                        Ok(WsMessage::Close(_)) => Ending::CloseFrame,
+                        Ok(_) => Ending::Data,
+                        Err(e) => Ending::Error(e.to_string()),
+                    };
+                    *ended.lock().unwrap() = Some(ending);
                     return;
                 }
             }
@@ -750,6 +813,7 @@ where
         ScriptedBroker {
             uri: uri.clone(),
             received,
+            ending,
             handle: Some(handle),
         },
         uri,

@@ -130,4 +130,13 @@ pub(crate) trait Backend: 'static {
     /// Must be cancel-safe: a flush dropped before completion may simply be
     /// started again.
     fn flush(writer: &mut Self::Writer) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Closes the sending side of the transport, after flushing it: sends a
+    /// TLS `close_notify` or a WebSocket Close frame, and shuts down the
+    /// socket's sending side where that is how the transport closes. Does
+    /// not wait for the peer's answer. Reading goes on working.
+    ///
+    /// Must be cancel-safe as [`flush`](Self::flush) is: a close dropped
+    /// before completion may simply be started again.
+    fn shutdown(writer: &mut Self::Writer) -> impl Future<Output = io::Result<()>> + Send;
 }

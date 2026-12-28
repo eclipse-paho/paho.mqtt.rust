@@ -455,6 +455,10 @@ impl Backend for TokioBackend {
     async fn flush(writer: &mut Self::Writer) -> io::Result<()> {
         writer.flush().await
     }
+
+    async fn shutdown(writer: &mut Self::Writer) -> io::Result<()> {
+        writer.shutdown().await
+    }
 }
 
 /////////////////////////////////////////////////////////////////////////////

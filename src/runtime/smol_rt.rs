@@ -378,6 +378,10 @@ impl Backend for SmolBackend {
     async fn flush(writer: &mut Self::Writer) -> io::Result<()> {
         writer.flush().await
     }
+
+    async fn shutdown(writer: &mut Self::Writer) -> io::Result<()> {
+        writer.close().await
+    }
 }
 
 /////////////////////////////////////////////////////////////////////////////

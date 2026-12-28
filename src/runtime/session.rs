@@ -507,6 +507,8 @@ enum LoopEvent {
     Persisted,
     /// The persistence store has not answered for long enough to give up.
     PersistStalled,
+    /// The transport finished closing its sending side (or failed to).
+    Closed(io::Result<()>),
 }
 
 // Session
@@ -2576,6 +2578,8 @@ impl<B: Backend> Session<B> {
                 // messages wait on it. Ending the session is the same
                 // answer this loop gives a broker that stops responding:
                 // the connection goes, and auto-reconnect tries again.
+                // Only `drain_outbox` closes the transport.
+                LoopEvent::Closed(_) => {}
                 LoopEvent::PersistStalled => {
                     return Err(Error::Persistence(format!(
                         "the store has not responded in {} s",
@@ -2738,7 +2742,8 @@ impl<B: Backend> Session<B> {
     /// The client is [`Disconnecting`] from here until the DISCONNECT has
     /// gone: with a timeout, in-flight operations get up to that long to be
     /// acknowledged first, and the DISCONNECT then goes out behind
-    /// everything already queued, given up to [`CLOSE_CAP`] to be written.
+    /// everything already queued, given up to [`CLOSE_CAP`] to be written
+    /// and the transport to be closed after it.
     ///
     /// Commands keep being answered meanwhile, by
     /// [`handle_while_disconnecting`], so that nothing the application does
@@ -2865,11 +2870,20 @@ impl<B: Backend> Session<B> {
     }
 
     /// Writes and flushes what the outbox holds, for up to `cap`, as the
-    /// session ends. Best effort: a write error or the deadline just stops it.
+    /// session ends, then closes the transport's sending side within the
+    /// same `cap`. Best effort: a write error or the deadline just stops it.
+    ///
+    /// Closing sends a TLS `close_notify` (RFC 8446 §6.1) or a WebSocket
+    /// Close frame (RFC 6455 §5.5.1), and on TCP a FIN, so that the server
+    /// sees the connection end cleanly rather than cut off. It is done here,
+    /// before a disconnect's token resolves, because an application that
+    /// exits as soon as `disconnect()` returns would cut it off otherwise.
+    /// A failure to close is only logged: whatever was queued has gone.
     ///
     /// It keeps reading, since a peer that is itself blocked writing to us
     /// could otherwise deadlock the two of us, but discards what it reads:
     /// anything that came of handling it would be queued behind a DISCONNECT.
+    /// The peer closing its side ends it at once.
     ///
     /// With `cmds`, during an orderly disconnect, it also answers commands
     /// as they arrive; see [`handle_while_disconnecting`].
@@ -2884,18 +2898,14 @@ impl<B: Backend> Session<B> {
         let mut deadline = B::Sleep::new(cap);
         loop {
             self.out.prepare_write();
-            if self.out.is_empty() && !self.out.needs_flush() {
-                return;
-            }
+            let drained = self.out.is_empty() && !self.out.needs_flush();
             // The store is waited on here as well as in the run loop: the
             // DISCONNECT is queued behind whatever it is holding, and
             // closing without sending it would have the broker publish the
             // will. The deadline still bounds the wait.
             let awaited = self.awaited_seq();
             let ev = select_biased! {
-                res = writer_step::<B>(&mut self.writer, &self.out).fuse() => {
-                    LoopEvent::Writer(res)
-                }
+                ev = write_or_close::<B>(&mut self.writer, &self.out, drained).fuse() => ev,
                 res = B::read_buf(reader, &mut self.read_buf).fuse() => LoopEvent::Read(res),
                 _ = persist_when(&self.persist, awaited).fuse() => LoopEvent::Persisted,
                 cmd = recv_opt(cmds).fuse() => LoopEvent::Command(cmd),
@@ -2906,6 +2916,12 @@ impl<B: Backend> Session<B> {
                     if self.writer_done(res).is_err() {
                         return;
                     }
+                }
+                LoopEvent::Closed(res) => {
+                    if let Err(e) = res {
+                        debug!("Could not close the connection cleanly: {e}");
+                    }
+                    return;
                 }
                 LoopEvent::Persisted => self.release_persisted(),
                 LoopEvent::Read(Ok(n)) if n > 0 => self.read_buf.clear(),
@@ -3684,6 +3700,23 @@ async fn writer_step<B: Backend>(writer: &mut B::Writer, out: &Outbox) -> io::Re
         B::flush(writer).await.map(|()| Step::Flushed)
     } else {
         pending().await
+    }
+}
+
+/// For [`drain_outbox`](Session::drain_outbox): a [`writer_step`] while the
+/// outbox holds anything, and once it is `drained`, the closing of the
+/// transport's sending side.
+///
+/// Like a flush, a close dropped before it completes may be started again.
+async fn write_or_close<B: Backend>(
+    writer: &mut B::Writer,
+    out: &Outbox,
+    drained: bool,
+) -> LoopEvent {
+    if drained {
+        LoopEvent::Closed(B::shutdown(writer).await)
+    } else {
+        LoopEvent::Writer(writer_step::<B>(writer, out).await)
     }
 }
 
@@ -5102,6 +5135,11 @@ mod tests {
         fail_after: Option<usize>,
         write_calls: usize,
         flushes: usize,
+        /// Closes pend, as on a transport whose peer reads nothing.
+        hold_shutdown: bool,
+        /// How many bytes had been written when the sending side was
+        /// closed, if it was.
+        shut_down_at: Option<usize>,
     }
 
     #[derive(Clone, Default)]
@@ -5209,6 +5247,20 @@ mod tests {
                     return Poll::Pending;
                 }
                 w.flushes += 1;
+                Poll::Ready(Ok(()))
+            })
+            .await
+        }
+
+        /// Records how much had been written when it was called; checks
+        /// `hold_shutdown` on every poll.
+        async fn shutdown(writer: &mut Self::Writer) -> io::Result<()> {
+            std::future::poll_fn(|_| {
+                let mut w = writer.wire();
+                if w.hold_shutdown {
+                    return Poll::Pending;
+                }
+                w.shut_down_at = Some(w.bytes.len());
                 Poll::Ready(Ok(()))
             })
             .await
@@ -5554,6 +5606,10 @@ mod tests {
 
         async fn flush(writer: &mut Self::Writer) -> io::Result<()> {
             MockBackend::flush(writer).await
+        }
+
+        async fn shutdown(writer: &mut Self::Writer) -> io::Result<()> {
+            MockBackend::shutdown(writer).await
         }
     }
 
@@ -7561,6 +7617,65 @@ mod tests {
         };
         assert!(res.is_ok());
         assert!(start.elapsed() >= CLOSE_CAP);
+        assert!(matches!(td.try_wait(), Some(Ok(()))));
+    }
+
+    /// Once the DISCONNECT has been written, the transport's sending side is
+    /// closed (a TLS `close_notify`, a WebSocket Close frame), and only then
+    /// does the token resolve, so that an application exiting as soon as it
+    /// does cannot cut the close off.
+    #[test]
+    fn test_disconnect_closes_the_transport_before_resolving() {
+        let mut h = session_with_buffered(BytesMut::new());
+        h.wire.wire().hold_shutdown = true;
+
+        let body = Bytes::from(vec![1u8; 100]);
+        let (_t0, c0) = publish_cmd("a", QoS::QoS0, body.clone());
+        let (mut td, cd) = disconnect_cmd();
+        h.cmd_tx.try_send(c0).unwrap();
+        h.cmd_tx.try_send(cd).unwrap();
+
+        let mut expect = wire_publish("a", QoS::QoS0, None, &body);
+        expect.extend(wire_packet(Packet::Disconnect(Disconnect::new())));
+
+        let mut reader = MockReader::open_with([]);
+        let mut run = pin!(h.session.run(&mut reader, &h.cmd_rx));
+        // Written, but not yet closed: the token waits.
+        assert!(poll_until(run.as_mut(), SETTLE).is_none());
+        assert_eq!(h.wire.wire().bytes, expect);
+        assert_eq!(h.wire.wire().shut_down_at, None);
+        assert!(td.try_wait().is_none(), "resolved before the close");
+
+        h.wire.wire().hold_shutdown = false;
+        let res = poll_until(run, Duration::from_secs(5)).expect("disconnect hung");
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(h.wire.wire().shut_down_at, Some(expect.len()));
+        assert!(matches!(td.try_wait(), Some(Ok(()))));
+    }
+
+    /// A close that never finishes does not hang the disconnect: it shares
+    /// the DISCONNECT's `CLOSE_CAP`, and the disconnect still succeeds, the
+    /// DISCONNECT having gone.
+    #[test]
+    fn test_disconnect_bounded_when_close_stalls() {
+        let mut h = session_with_buffered(BytesMut::new());
+        h.wire.wire().hold_shutdown = true;
+
+        let (mut td, cd) = disconnect_cmd();
+        h.cmd_tx.try_send(cd).unwrap();
+
+        let start = Instant::now();
+        let mut reader = MockReader::open_with([]);
+        let res = {
+            let run = pin!(h.session.run(&mut reader, &h.cmd_rx));
+            poll_until(run, CLOSE_CAP * 3).expect("disconnect hung")
+        };
+        assert!(res.is_ok());
+        assert!(start.elapsed() >= CLOSE_CAP);
+        assert_eq!(
+            h.wire.wire().bytes,
+            wire_packet(Packet::Disconnect(Disconnect::new()))
+        );
         assert!(matches!(td.try_wait(), Some(Ok(()))));
     }
 
