@@ -55,14 +55,18 @@ fn data_handler(msg: mqtt::Message) -> bool {
 // Return false to exit the application
 // Subscription ID: 2
 fn command_handler(msg: mqtt::Message) -> bool {
-    let cmd = msg.payload_str();
-    if cmd == "exit" {
-        println!("Exit command received");
-        false
-    } else {
-        println!("Received command: '{}'", cmd);
-        true
+    match msg.payload_str() {
+        Ok(cmd) => {
+            if cmd == "exit" {
+                println!("Exit command received");
+                return false;
+            } else {
+                println!("Received command: '{}'", cmd);
+            }
+        }
+        Err(_) => println!("Received binary message"),
     }
+    true
 }
 
 // --------------------------------------------------------------------------

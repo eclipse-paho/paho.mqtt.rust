@@ -123,7 +123,7 @@ fn test_disconnect_ends_the_message_callback_in_order() {
         std::thread::sleep(Duration::from_millis(2));
         s.lock()
             .unwrap()
-            .push(msg.map(|m| m.payload_str().into_owned()));
+            .push(msg.map(|m| m.payload_str_lossy().into_owned()));
     });
     cli.connect(mqtt::ConnectOptions::new_v5())
         .wait_for(TIMEOUT)
@@ -175,7 +175,7 @@ fn test_ipv6_literal_uri() {
             .wait_for(TIMEOUT)
             .unwrap();
         let msg = rx.recv_timeout(TIMEOUT).unwrap().unwrap();
-        assert_eq!(msg.payload_str(), uri);
+        assert_eq!(msg.payload_str_lossy(), uri);
         cli.disconnect(None).wait().unwrap();
     }
 }
@@ -256,7 +256,7 @@ fn test_publish_subscribe_v3_1() {
         .expect("recv timed out")
         .expect("connection lost");
     assert_eq!(msg.topic(), topic);
-    assert_eq!(msg.payload_str(), "hello 3.1");
+    assert_eq!(msg.payload_str_lossy(), "hello 3.1");
 
     pub_cli.disconnect(None).wait().ok();
     sub.disconnect(None).wait().ok();
@@ -960,7 +960,7 @@ fn test_retained_message() {
         .expect("recv timed out for retained")
         .expect("connection lost");
     assert_eq!(msg.topic(), topic);
-    assert_eq!(msg.payload_str(), "retained-value");
+    assert_eq!(msg.payload_str_lossy(), "retained-value");
     assert!(msg.retain());
 
     // Clear the retained message
@@ -1010,7 +1010,7 @@ fn test_lwt() {
         .expect("LWT not received within timeout")
         .expect("connection lost");
     assert_eq!(msg.topic(), lwt_topic);
-    assert_eq!(msg.payload_str(), lwt_payload);
+    assert_eq!(msg.payload_str_lossy(), lwt_payload);
 
     sub.disconnect(None).wait().ok();
 }
@@ -2058,7 +2058,7 @@ fn test_v5_subscription_identifier() {
         .recv_timeout(TIMEOUT)
         .expect("no message")
         .expect("connection lost");
-    assert_eq!(msg.payload_str(), "tagged");
+    assert_eq!(msg.payload_str_lossy(), "tagged");
     assert_eq!(
         msg.properties().get(PropertyId::SubscriptionIdentifier),
         Some(&Property::SubscriptionIdentifier(42)),
@@ -2170,7 +2170,7 @@ fn test_v5_inbound_topic_alias_resolved() {
             .recv_timeout(Duration::from_secs(5))
             .expect("no message")
             .expect("connection lost");
-        assert_eq!(msg.payload_str(), expected);
+        assert_eq!(msg.payload_str_lossy(), expected);
         assert_eq!(
             msg.topic(),
             topic!("aliased"),
@@ -3646,7 +3646,7 @@ fn test_ws_through_http_proxy() {
         .recv_timeout(TIMEOUT)
         .expect("no message")
         .expect("connection lost");
-    assert_eq!(msg.payload_str(), "through");
+    assert_eq!(msg.payload_str_lossy(), "through");
 
     // The proxy was actually asked for a tunnel to the broker.
     let reqs = proxy.requests();
@@ -5190,7 +5190,7 @@ fn test_v5_publish_subscribe() {
         .recv_timeout(TIMEOUT)
         .expect("v5 recv timed out")
         .expect("connection lost");
-    assert_eq!(msg.payload_str(), "v5-payload");
+    assert_eq!(msg.payload_str_lossy(), "v5-payload");
 
     pub_cli.disconnect(None).wait().ok();
     sub.disconnect(None).wait().ok();
@@ -5235,7 +5235,7 @@ fn test_v5_user_properties() {
         .recv_timeout(TIMEOUT)
         .expect("recv timed out")
         .expect("connection lost");
-    assert_eq!(received.payload_str(), "with-props");
+    assert_eq!(received.payload_str_lossy(), "with-props");
 
     let user_prop = received
         .properties()
@@ -5294,7 +5294,7 @@ fn test_v5_message_expiry_interval() {
         .recv_timeout(TIMEOUT)
         .expect("recv timed out")
         .expect("connection lost");
-    assert_eq!(received.payload_str(), "expiry-payload");
+    assert_eq!(received.payload_str_lossy(), "expiry-payload");
 
     // Broker passes the remaining expiry interval back in the PUBLISH
     let expiry_prop = received.properties().get(PropertyId::MessageExpiryInterval);
@@ -5334,7 +5334,7 @@ fn test_v5_no_local() {
         Err(_) => {} // timeout — correct
         Ok(Some(m)) => panic!(
             "received own message with no_local=true: {:?}",
-            m.payload_str()
+            m.payload_str_lossy()
         ),
         Ok(None) => {} // connection-lost sentinel is OK
     }
@@ -5382,7 +5382,7 @@ fn test_v5_retain_handling_do_not_send() {
         Err(_) => {} // timeout — correct: retained message suppressed
         Ok(Some(m)) => panic!(
             "retained message arrived despite DontSendRetained: {:?}",
-            m.payload_str()
+            m.payload_str_lossy()
         ),
         Ok(None) => {} // connection-lost sentinel is OK
     }
@@ -5835,7 +5835,7 @@ fn test_send_while_disconnected() {
             rx.recv_timeout(Duration::from_secs(8))
                 .expect("recv timed out for buffered message")
                 .expect("connection lost while receiving buffered messages")
-                .payload_str()
+                .payload_str_lossy()
                 .into_owned()
         })
         .collect();
@@ -5893,7 +5893,7 @@ fn test_max_inflight() {
             rx.recv_timeout(Duration::from_secs(10))
                 .expect("recv timed out for inflight message")
                 .expect("connection lost")
-                .payload_str()
+                .payload_str_lossy()
                 .into_owned()
         })
         .collect();
@@ -6063,7 +6063,7 @@ fn test_get_stream() {
         .recv_timeout(TIMEOUT)
         .expect("get_stream recv timed out");
     assert_eq!(msg.topic(), topic);
-    assert_eq!(msg.payload_str(), "stream-payload");
+    assert_eq!(msg.payload_str_lossy(), "stream-payload");
 
     pub_cli.disconnect(None).wait().ok();
     sub.disconnect(None).wait().ok();
@@ -6107,12 +6107,12 @@ fn test_disconnect_ends_the_message_streams() {
     let msg = stream_recv(&stream)
         .expect("stream timed out")
         .expect("None before the message");
-    assert_eq!(msg.payload_str(), "before");
+    assert_eq!(msg.payload_str_lossy(), "before");
     let msg = consumer
         .recv_timeout(TIMEOUT)
         .expect("consumer timed out")
         .expect("None before the message");
-    assert_eq!(msg.payload_str(), "before");
+    assert_eq!(msg.payload_str_lossy(), "before");
 
     cli.disconnect(None).wait().expect("disconnect failed");
 
@@ -6153,7 +6153,7 @@ fn test_disconnect_ends_the_message_streams() {
     let msg = stream_recv(&stream)
         .expect("stream timed out")
         .expect("unexpected None");
-    assert_eq!(msg.payload_str(), "after");
+    assert_eq!(msg.payload_str_lossy(), "after");
 
     cli.disconnect(None).wait().ok();
 }
@@ -6199,7 +6199,7 @@ fn test_streams_and_callback_all_receive() {
 
     // The synchronous consumer is the one that can block, so wait on it.
     let msg = consumer.recv_timeout(TIMEOUT).expect("consumer").unwrap();
-    assert_eq!(msg.payload_str(), "fanned-out");
+    assert_eq!(msg.payload_str_lossy(), "fanned-out");
 
     let deadline = std::time::Instant::now() + TIMEOUT;
     while calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
@@ -6210,14 +6210,14 @@ fn test_streams_and_callback_all_receive() {
     let msg = futures::executor::block_on(stream.recv())
         .expect("message stream")
         .expect("not the end of the stream");
-    assert_eq!(msg.payload_str(), "fanned-out", "the message stream");
+    assert_eq!(msg.payload_str_lossy(), "fanned-out", "the message stream");
 
     // The event stream carries the connection events and the messages in
     // one sequence, so the message arrives behind the Connected.
     loop {
         match futures::executor::block_on(events.recv()).expect("event stream") {
             mqtt::Event::Message(m) => {
-                assert_eq!(m.payload_str(), "fanned-out", "the event stream");
+                assert_eq!(m.payload_str_lossy(), "fanned-out", "the event stream");
                 break;
             }
             mqtt::Event::Connected(_) => {}
@@ -6255,7 +6255,7 @@ fn test_callback_registration_does_not_close_a_stream() {
     let msg = futures::executor::block_on(stream.recv())
         .expect("the stream was closed by a callback call")
         .expect("not the end of the stream");
-    assert_eq!(msg.payload_str(), "still-here");
+    assert_eq!(msg.payload_str_lossy(), "still-here");
 
     pub_cli.disconnect(None).wait().ok();
     sub.disconnect(None).wait().ok();
@@ -6335,7 +6335,7 @@ fn test_sync_client() {
         .expect("recv timed out")
         .expect("connection lost");
     assert_eq!(msg.topic(), topic);
-    assert_eq!(msg.payload_str(), "sync-payload");
+    assert_eq!(msg.payload_str_lossy(), "sync-payload");
 
     pub_cli.disconnect(None).ok();
     sub.disconnect(None).ok();
@@ -6407,7 +6407,7 @@ fn test_publish_subscribe_unix_socket() {
         .expect("unix recv timed out")
         .expect("connection lost");
     assert_eq!(msg.topic(), topic);
-    assert_eq!(msg.payload_str(), "unix-payload");
+    assert_eq!(msg.payload_str_lossy(), "unix-payload");
 
     pub_cli.disconnect(None).wait().ok();
     sub.disconnect(None).wait().ok();
@@ -6490,7 +6490,7 @@ fn test_ws_publish_subscribe() {
         .expect("ws recv timed out")
         .expect("ws connection lost");
     assert_eq!(msg.topic(), topic);
-    assert_eq!(msg.payload_str(), "ws-payload");
+    assert_eq!(msg.payload_str_lossy(), "ws-payload");
 
     pub_cli.disconnect(None).wait().ok();
     sub.disconnect(None).wait().ok();

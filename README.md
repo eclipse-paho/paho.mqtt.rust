@@ -55,7 +55,7 @@ async fn main() -> mqtt::Result<()> {
     // `None` arrives if the connection drops; the client reconnects if
     // configured to, and the stream continues.
     while let Ok(Some(msg)) = strm.recv().await {
-        println!("{}: {}", msg.topic(), msg.payload_str());
+        println!("{}: {}", msg.topic(), msg.payload_str_lossy());
     }
 
     cli.disconnect(None).await?;

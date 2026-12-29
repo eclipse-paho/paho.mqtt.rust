@@ -84,10 +84,10 @@ fn main() {
     // Attach a closure to the client to receive callback
     // on incoming messages.
     cli.set_message_callback(|_cli, msg| {
-        if let Some(msg) = msg {
-            let topic = msg.topic();
-            let payload_str = msg.payload_str();
-            println!("{} - {}", topic, payload_str);
+        if let Some(msg) = msg
+            && let Ok(s) = msg.payload_str()
+        {
+            println!("{} - {}", msg.topic(), s);
         }
     });
 

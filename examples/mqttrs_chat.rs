@@ -108,7 +108,7 @@ fn main() -> mqtt::Result<()> {
     // messages. Just print them to the console.
     cli.set_message_callback(|_cli, msg| {
         if let Some(msg) = msg {
-            println!("{}", msg.payload_str());
+            println!("{}", msg.payload_str_lossy());
         }
     });
 

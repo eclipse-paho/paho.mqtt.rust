@@ -150,8 +150,12 @@ async fn main() -> mqtt::Result<()> {
                     let ms = 1000.0 * start_time.elapsed().as_secs_f64();
                     debug!("Server responded in {:.3}ms", ms);
 
-                    let ret: f64 = serde_json::from_str(&msg.payload_str()).unwrap();
-                    println!("{}", ret);
+                    if let Ok(s) = msg.payload_str() {
+                        let ret: f64 = serde_json::from_str(s).unwrap();
+                        println!("{}", ret);
+                    } else {
+                        eprintln!("Bad/binary response for {:?}", reply_corr_id);
+                    }
                 } else {
                     eprintln!("Unknown response for {:?}", reply_corr_id);
                 }

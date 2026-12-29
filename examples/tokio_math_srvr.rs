@@ -142,7 +142,8 @@ async fn handle_request(cli: &mqtt::AsyncClient, msg: mqtt::Message) -> mqtt::Re
 
     // Get the parameters from the payload
 
-    let params: Vec<f64> = serde_json::from_str(&msg.payload_str()).unwrap();
+    let params: Vec<f64> = serde_json::from_str(msg.payload_str()?)
+        .map_err(|_| mqtt::Error::General("JSON parsing error"))?;
 
     // Look up the function, by name, and call if found
 

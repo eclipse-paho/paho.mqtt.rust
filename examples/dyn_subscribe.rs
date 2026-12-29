@@ -109,7 +109,7 @@ fn main() {
     cli.set_message_callback(|cli, msg| {
         if let Some(msg) = msg {
             let topic = msg.topic();
-            let payload_str = msg.payload_str();
+            let payload_str = msg.payload_str_lossy();
 
             if topic == "requests/subscription/add" {
                 let data = cli.user_data().unwrap();

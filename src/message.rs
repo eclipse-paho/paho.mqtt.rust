@@ -20,13 +20,11 @@
  *******************************************************************************/
 
 use crate::{
-    QoS,
+    QoS, Result,
     properties::{Properties, PropertyId},
 };
 use bytes::{Bytes, BytesMut};
 use paho_mqtt_codec::Publish as PublishPacket;
-#[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::VecDeque,
@@ -35,22 +33,218 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 /////////////////////////////////////////////////////////////////////////////
 
-/// A type that can be used as the payload of a [`Message`].
+/// An MQTT Message.
+///
+/// This represents the information passed in an MQTT PUBLISH packet.
+/// It is the primary data transfer mechanism for the protocol, used for
+/// both outbound publications and inbound deliveries.
+///
+/// With the `serde` feature the whole message serializes, including the
+/// duplicate flag and packet identifier that [`dup`](Self::dup) and
+/// [`msgid`](Self::msgid) report — both written by the protocol rather than
+/// by the application. Every field is optional on the way in, taking a
+/// default message's value when absent, so a message named in a
+/// configuration file need only give the parts that matter.
+#[derive(Debug, Default, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct Message {
+    /// The message topic
+    pub topic: String,
+    /// The message payload
+    pub payload: Bytes,
+    /// The message quality of service
+    pub qos: QoS,
+    /// Whether this is a retain message
+    pub retain: bool,
+    /// The message properties
+    pub props: Properties,
+    /// Whether this is a duplicate
+    pub(crate) dup: bool,
+    /// The message identifier.
+    pub(crate) msgid: Option<u16>,
+}
+
+impl Message {
+    /// Creates a new message.
+    ///
+    /// # Arguments
+    ///
+    /// * `topic` The topic on which the message is published.
+    /// * `payload` The binary payload of the message
+    /// * `qos` The quality of service for message delivery (0, 1, or 2)
+    pub fn new<S, V, Q>(topic: S, payload: V, qos: Q) -> Self
+    where
+        S: Into<String>,
+        V: IntoPayload,
+        Q: Into<QoS>,
+    {
+        Self {
+            topic: topic.into(),
+            payload: payload.into_payload(),
+            qos: qos.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a new message that will be retained by the broker.
+    ///
+    /// # Arguments
+    ///
+    /// * `topic` The topic on which the message is published.
+    /// * `payload` The binary payload of the message
+    /// * `qos` The quality of service for message delivery (0, 1, or 2)
+    pub fn new_retained<S, V, Q>(topic: S, payload: V, qos: Q) -> Self
+    where
+        S: Into<String>,
+        V: IntoPayload,
+        Q: Into<QoS>,
+    {
+        Self {
+            retain: true,
+            ..Self::new(topic, payload, qos)
+        }
+    }
+
+    /// Gets the message topic.
+    pub fn topic(&self) -> &str {
+        &self.topic
+    }
+
+    /// Gets the message payload
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// Gets the payload of the message as a string.
+    ///
+    /// This utilizes the "lossy" style of conversion from the std library.
+    /// If the payload is valid UTF-8 data, this function will return a
+    /// `Cow::Borrowed(&str)` with the corresponding `&str` slice. Otherwise,
+    /// it will replace any invalid UTF-8 sequences with U+FFFD REPLACEMENT
+    /// CHARACTER and return a `Cow::Owned(String)` with the result.
+    ///
+    /// This was `payload_str()` in v1.x. Use
+    /// [`payload_str`](Self::payload_str) where the text matters, so that a
+    /// payload that isn't UTF-8 is reported rather than altered.
+    pub fn payload_str_lossy(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(self.payload())
+    }
+
+    /// Tries to get the payload of the message as a string slice.
+    ///
+    /// This only succeeds if the payload is valid UTF-8, and then borrows
+    /// it without a copy. Otherwise it fails with [`Error::Utf8`], whose
+    /// [`Utf8Error`](std::str::Utf8Error) says where the valid part ends.
+    /// [`payload_str_lossy`](Self::payload_str_lossy) gives text for any
+    /// payload.
+    ///
+    /// [`Error::Utf8`]: crate::Error::Utf8
+    pub fn payload_str(&self) -> Result<&str> {
+        Ok(str::from_utf8(self.payload())?)
+    }
+
+    /// Gets the QoS of the message.
+    pub fn qos(&self) -> QoS {
+        self.qos
+    }
+
+    /// Gets the retain flag of the message
+    pub fn retain(&self) -> bool {
+        self.retain
+    }
+
+    /// Gets the retain flag of the message.
+    ///
+    /// An alias of [`retain`](Self::retain), the name the specification uses
+    /// for the flag. `retained` is kept from v1.x and matches the other Paho
+    /// clients (C, C++, Java, Go).
+    #[inline]
+    pub fn retained(&self) -> bool {
+        self.retain()
+    }
+
+    /// Gets the properties in the message
+    pub fn properties(&self) -> &Properties {
+        &self.props
+    }
+
+    /// The Subscription Identifiers of a received message: one for each of
+    /// the client's subscriptions it matched that was made with an
+    /// identifier, in the order the server sent them (v5).
+    ///
+    /// When a message matches several of the client's subscriptions, a
+    /// server may send one copy carrying an identifier for each, or a copy
+    /// per subscription (§3.3.4); in the first case
+    /// `properties().get_subscription_identifier()` returns only the first. Empty for a message matched by no identified subscription,
+    /// on v3, and for a message the application built.
+    pub fn subscription_identifiers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.props
+            .get_all(PropertyId::SubscriptionIdentifier)
+            .filter_map(|p| match p {
+                crate::Property::SubscriptionIdentifier(n) => Some(*n),
+                _ => None,
+            })
+    }
+
+    /// Gets the message identifier.
+    pub fn msgid(&self) -> Option<u16> {
+        self.msgid
+    }
+
+    /// Gets the value of the DUP flag.
+    pub fn dup(&self) -> bool {
+        self.dup
+    }
+}
+
+impl From<PublishPacket> for Message {
+    fn from(pub_pkt: PublishPacket) -> Self {
+        let id = match pub_pkt.qos {
+            QoS::QoS0 => None,
+            _ => Some(pub_pkt.packet_id.unwrap_or(0)),
+        };
+        Self {
+            topic: pub_pkt.topic,
+            payload: pub_pkt.payload,
+            qos: pub_pkt.qos,
+            retain: pub_pkt.retain,
+            dup: pub_pkt.dup,
+            msgid: id,
+            props: pub_pkt.properties,
+        }
+    }
+}
+
+impl fmt::Display for Message {
+    /// Formats the message for display
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.topic(), self.payload_str_lossy())
+    }
+}
+
+/////////////////////////////////////////////////////////////////////////////
+
+/// A trait that can be used for converting different types into the
+/// payload of a [`Message`].
 ///
 /// This exists so that a payload can be given as borrowed data. A message
-/// payload is a [`Bytes`], and a `Bytes` can only be built from a borrowed
-/// slice or string when that borrow is `'static`, so a bound of
-/// `Into<Bytes>` would reject the common cases of a byte-string literal
-/// (`b"data"`), a slice of a local buffer (`&buf[..]`), or a `&str` taken
-/// from an owned `String`.
+/// payload is a [`Bytes`], which can only be built from a borrowed slice or
+/// string when that borrow is `'static`, so a bound of `Into<Bytes>` would
+/// reject the common cases of a byte-string literal (`b"data"`), a slice of
+/// a local buffer (`&buf[..]`), or a `&str` taken from an owned `String`.
 ///
 /// The impls for the owning types — [`Bytes`], `BytesMut`, `Vec<u8>`,
 /// `String`, `Box<[u8]>`, `VecDeque<u8>`, `CString` and an owned [`Cow`] —
-/// move the buffer and do not copy it. The impls for borrowed data necessarily copy, including for a
-/// `&'static` slice, which `Bytes::from_static` could have aliased. Pass an
-/// owned value where that copy would matter.
+/// move the buffer and do not copy it. The impls for borrowed data
+/// necessarily copy, including for a `&'static` slice, which
+/// `Bytes::from_static` could have aliased. Pass an owned value where that
+/// copy would matter.
 ///
 /// The v1.x payload bound was `Into<Vec<u8>>`. Every standard-library type
 /// it accepted is covered here, but a type of the application's own that
@@ -181,181 +375,6 @@ impl IntoPayload for Cow<'_, str> {
             Cow::Borrowed(s) => Bytes::copy_from_slice(s.as_bytes()),
             Cow::Owned(s) => Bytes::from(s),
         }
-    }
-}
-
-/////////////////////////////////////////////////////////////////////////////
-
-/// An MQTT Message.
-///
-/// This represents the information passed in an MQTT PUBLISH packet.
-/// It is the primary data transfer mechanism for the protocol, used for
-/// both outbound publications and inbound deliveries.
-///
-/// With the `serde` feature the whole message serializes, including the
-/// duplicate flag and packet identifier that [`dup`](Self::dup) and
-/// [`msgid`](Self::msgid) report — both written by the protocol rather than
-/// by the application. Every field is optional on the way in, taking a
-/// default message's value when absent, so a message named in a
-/// configuration file need only give the parts that matter.
-#[derive(Debug, Default, Clone)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
-pub struct Message {
-    /// The message topic
-    pub topic: String,
-    /// The message payload
-    pub payload: Bytes,
-    /// The message quality of service
-    pub qos: QoS,
-    /// Whether this is a retain message
-    pub retain: bool,
-    /// The message properties
-    pub props: Properties,
-    /// Whether this is a duplicate
-    pub(crate) dup: bool,
-    /// The message identifier.
-    pub(crate) msgid: Option<u16>,
-}
-
-impl Message {
-    /// Creates a new message.
-    ///
-    /// # Arguments
-    ///
-    /// * `topic` The topic on which the message is published.
-    /// * `payload` The binary payload of the message
-    /// * `qos` The quality of service for message delivery (0, 1, or 2)
-    pub fn new<S, V, Q>(topic: S, payload: V, qos: Q) -> Self
-    where
-        S: Into<String>,
-        V: IntoPayload,
-        Q: Into<QoS>,
-    {
-        Self {
-            topic: topic.into(),
-            payload: payload.into_payload(),
-            qos: qos.into(),
-            ..Self::default()
-        }
-    }
-
-    /// Creates a new message that will be retained by the broker.
-    ///
-    /// # Arguments
-    ///
-    /// * `topic` The topic on which the message is published.
-    /// * `payload` The binary payload of the message
-    /// * `qos` The quality of service for message delivery (0, 1, or 2)
-    pub fn new_retained<S, V, Q>(topic: S, payload: V, qos: Q) -> Self
-    where
-        S: Into<String>,
-        V: IntoPayload,
-        Q: Into<QoS>,
-    {
-        Self {
-            retain: true,
-            ..Self::new(topic, payload, qos)
-        }
-    }
-
-    /// Gets the message topic.
-    pub fn topic(&self) -> &str {
-        &self.topic
-    }
-
-    /// Gets the message payload
-    pub fn payload(&self) -> &[u8] {
-        &self.payload
-    }
-
-    /// Gets the payload of the message as a string.
-    ///
-    /// This utilizes the "lossy" style of conversion from the std library.
-    /// If the contents of the CStr are valid UTF-8 data, this function will
-    /// return a `Cow::Borrowed(&str)` with the the corresponding `&str` slice.
-    /// Otherwise, it will replace any invalid UTF-8 sequences with U+FFFD
-    /// REPLACEMENT CHARACTER and return a `Cow::Owned(String)` with the result.
-    pub fn payload_str(&self) -> Cow<'_, str> {
-        String::from_utf8_lossy(self.payload())
-    }
-
-    /// Gets the QoS of the message.
-    pub fn qos(&self) -> QoS {
-        self.qos
-    }
-
-    /// Gets the retain flag of the message
-    pub fn retain(&self) -> bool {
-        self.retain
-    }
-
-    /// Gets the retain flag of the message.
-    ///
-    /// An alias of [`retain`](Self::retain), the name the specification uses
-    /// for the flag. `retained` is kept from v1.x and matches the other Paho
-    /// clients (C, C++, Java, Go).
-    #[inline]
-    pub fn retained(&self) -> bool {
-        self.retain()
-    }
-
-    /// Gets the properties in the message
-    pub fn properties(&self) -> &Properties {
-        &self.props
-    }
-
-    /// The Subscription Identifiers of a received message: one for each of
-    /// the client's subscriptions it matched that was made with an
-    /// identifier, in the order the server sent them (v5).
-    ///
-    /// When a message matches several of the client's subscriptions, a
-    /// server may send one copy carrying an identifier for each, or a copy
-    /// per subscription (§3.3.4); in the first case
-    /// `properties().get_subscription_identifier()` returns only the first. Empty for a message matched by no identified subscription,
-    /// on v3, and for a message the application built.
-    pub fn subscription_identifiers(&self) -> impl Iterator<Item = u32> + '_ {
-        self.props
-            .get_all(PropertyId::SubscriptionIdentifier)
-            .filter_map(|p| match p {
-                crate::Property::SubscriptionIdentifier(n) => Some(*n),
-                _ => None,
-            })
-    }
-
-    /// Gets the message identifier.
-    pub fn msgid(&self) -> Option<u16> {
-        self.msgid
-    }
-
-    /// Gets the value of the DUP flag.
-    pub fn dup(&self) -> bool {
-        self.dup
-    }
-}
-
-impl From<PublishPacket> for Message {
-    fn from(pub_pkt: PublishPacket) -> Self {
-        let id = match pub_pkt.qos {
-            QoS::QoS0 => None,
-            _ => Some(pub_pkt.packet_id.unwrap_or(0)),
-        };
-        Self {
-            topic: pub_pkt.topic,
-            payload: pub_pkt.payload,
-            qos: pub_pkt.qos,
-            retain: pub_pkt.retain,
-            dup: pub_pkt.dup,
-            msgid: id,
-            props: pub_pkt.properties,
-        }
-    }
-}
-
-impl fmt::Display for Message {
-    /// Formats the message for display
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.topic(), self.payload_str())
     }
 }
 
@@ -754,6 +773,55 @@ mod tests {
         let addr = src.as_ptr();
         let msg = Message::new("t", src, QOS);
         assert_eq!(msg.payload().as_ptr(), addr);
+    }
+
+    // A UTF-8 payload is lent as a `&str` over the payload itself, with no
+    // copy, and an empty payload is the empty string.
+    #[test]
+    fn test_payload_str() {
+        let msg = Message::new(TOPIC, PAYLOAD, QOS);
+        let s = msg.payload_str().unwrap();
+        assert_eq!(s, "Hello world");
+        assert_eq!(s.as_ptr(), msg.payload().as_ptr());
+
+        let msg = Message::new(TOPIC, "größe €", QOS);
+        assert_eq!(msg.payload_str().unwrap(), "größe €");
+
+        let msg = Message::new(TOPIC, Vec::new(), QOS);
+        assert_eq!(msg.payload_str().unwrap(), "");
+    }
+
+    // A payload that isn't UTF-8 is an `Error::Utf8`, which says where the
+    // valid part ends; it is never altered or truncated to fit.
+    #[test]
+    fn test_payload_str_not_utf8() {
+        let msg = Message::new(TOPIC, b"ok\xffno", QOS);
+        match msg.payload_str() {
+            Err(crate::Error::Utf8(err)) => assert_eq!(err.valid_up_to(), 2),
+            res => panic!("expected Error::Utf8, got {res:?}"),
+        }
+
+        // A multi-byte character cut short at the end is refused too.
+        let msg = Message::new(TOPIC, &"€".as_bytes()[..2], QOS);
+        assert!(matches!(msg.payload_str(), Err(crate::Error::Utf8(_))));
+    }
+
+    // The lossy form borrows a UTF-8 payload as `payload_str` does, and
+    // replaces each invalid sequence in any other with U+FFFD in a copy.
+    #[test]
+    fn test_payload_str_lossy() {
+        let msg = Message::new(TOPIC, PAYLOAD, QOS);
+        let s = msg.payload_str_lossy();
+        assert!(matches!(s, Cow::Borrowed(_)));
+        assert_eq!(s, "Hello world");
+
+        let msg = Message::new(TOPIC, b"ok\xffno", QOS);
+        let s = msg.payload_str_lossy();
+        assert!(matches!(s, Cow::Owned(_)));
+        assert_eq!(s, "ok\u{FFFD}no");
+
+        // `Display` uses the lossy form, so any message can be printed.
+        assert_eq!(msg.to_string(), "test: ok\u{FFFD}no");
     }
 
     #[test]
