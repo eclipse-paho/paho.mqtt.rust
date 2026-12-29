@@ -24,8 +24,8 @@ exclude = ["/bench"]
 
 [features]
 default = ["tokio", "aws-lc"]
-tokio = ["dep:tokio", "_runtime"]
-smol = ["dep:smol", "_runtime"]
+tokio = ["dep:tokio", "dep:futures", "_runtime"]
+smol = ["dep:smol", "dep:futures", "_runtime"]
 smol-tls = ["smol", "dep:futures-rustls", "dep:rustls", "dep:rustls-native-certs"]
 smol-websocket = ["smol", "dep:async-tungstenite"]
 tls = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-native-certs", "tokio"]
@@ -59,7 +59,8 @@ utils = []
 [dependencies]
 paho-mqtt-codec = { version = "0.1", path = "paho-mqtt-codec" }
 bytes = "1"
-futures = "0.3"
+# Only the runtime uses it, so a build with no backend leaves it out.
+futures = { version = "0.3", optional = true }
 async-channel = "2.5"
 crossbeam-channel = "0.5"
 crc32fast = "1.4"
@@ -89,6 +90,7 @@ tungstenite = "0.30"
 toml = "0.9"
 serde = "1.0"
 serde_json = "1.0"
+futures = "0.3"
 futures-util = "0.3"
 ctrlc = "3.2"
 smol = "2.0"
