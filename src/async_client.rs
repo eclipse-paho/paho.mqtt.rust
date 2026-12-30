@@ -416,7 +416,7 @@ impl InnerAsyncClient {
             tls_build_lock: Default::default(),
             opts,
             conn_opts: RwLock::new(ConnectOptions {
-                mqtt_version: ver,
+                mqtt_version: Some(ver),
                 ..ConnectOptions::default()
             }),
             callback_context: Mutex::new(CallbackContext::default()),
@@ -611,17 +611,18 @@ impl AsyncClient {
     {
         let opt_opts = opts.into();
 
-        // None: keep the client's current version unchanged.
-        // Some(opts): use opts.mqtt_version, and once the options are known
-        // to be good, make it the client's version.
-        let ver = match &opt_opts {
-            Some(opts) => opts.mqtt_version,
-            None => self.mqtt_version(),
-        };
+        // Options that choose a version use it, and once they are known to
+        // be good, it becomes the client's. Options that choose none, or no
+        // options at all, use the client's current version.
+        let ver = opt_opts
+            .as_ref()
+            .and_then(|opts| opts.mqtt_version)
+            .unwrap_or_else(|| self.mqtt_version());
 
-        // Normalize: ensure the opts we store and send have the resolved version.
+        // Normalize: the options stored and sent name the version they use,
+        // so `check` applies the version's rules.
         let mut opts = opt_opts.unwrap_or_default();
-        opts.mqtt_version = ver;
+        opts.mqtt_version = Some(ver);
 
         debug!("Connecting with opts: {:?}", opts);
         opts.check()?;
@@ -3085,6 +3086,30 @@ mod tests {
         let cli = test_client();
         assert!(cli.inner.cmd_tx.close(), "the channel was already closed");
         assert!(matches!(cli.try_connect(None), Err(Error::Disconnected)));
+    }
+
+    /// Connect options that choose no version are checked against the
+    /// client's: a v3 client refuses v5 properties, and an empty client ID
+    /// with a session to resume, as it would with `new_v3()` options.
+    #[test]
+    fn test_try_connect_uses_the_clients_version() {
+        let cli =
+            AsyncClient::new(crate::CreateOptions::new_v3("tcp://localhost:1883", "")).unwrap();
+        let opts = crate::ConnectOptionsBuilder::new()
+            .session_expiry_hours(1)
+            .finalize();
+        assert!(matches!(
+            cli.try_connect(opts),
+            Err(Error::WrongMqttVersion)
+        ));
+        let opts = crate::ConnectOptionsBuilder::new()
+            .clean_session(false)
+            .finalize();
+        assert!(matches!(
+            cli.try_connect(opts),
+            Err(Error::InvalidArgument(msg)) if msg.contains("client ID")
+        ));
+        assert_eq!(cli.mqtt_version(), MqttVersion::V3_1_1);
     }
 
     /// A refused connect leaves the client's version as it was, rather than

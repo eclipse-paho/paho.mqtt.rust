@@ -79,8 +79,15 @@ pub struct ConnectOptions {
     pub timeout: Duration,
     /// The servers to which the client will connect, as URIs.
     pub server_uris: Vec<String>,
-    /// The MQTT protocol for the connection
-    pub mqtt_version: MqttVersion,
+    /// The MQTT protocol version for the connection, or `None` for the
+    /// client's own: the one it was created with
+    /// ([`CreateOptions::mqtt_version`](crate::CreateOptions::mqtt_version)),
+    /// or after a successful connect, the version of that connection.
+    ///
+    /// [`ConnectOptions::new`] and the builder's `new()` leave it `None`;
+    /// the `new_v3()` and `new_v5()` constructors, and
+    /// `with_mqtt_version()`, choose one.
+    pub mqtt_version: Option<MqttVersion>,
     /// Whether the server should automatically reconnect on a connection lost.
     pub auto_reconnect: bool,
     /// The minimum retry interval for auto reconnects. Resolution in sec.
@@ -108,7 +115,10 @@ pub struct ConnectOptions {
 }
 
 impl ConnectOptions {
-    /// Creates a new, default set of connect options, currently for MQTT v5
+    /// Creates a new, default set of connect options.
+    ///
+    /// They choose no protocol version, so a connect with them uses the
+    /// client's; see [`mqtt_version`](Self::mqtt_version).
     pub fn new() -> Self {
         Self::default()
     }
@@ -116,7 +126,7 @@ impl ConnectOptions {
     /// Creates a new, default set of connect options for MQTT v3.1.1
     pub fn new_v3() -> Self {
         Self {
-            mqtt_version: MqttVersion::V3_1_1,
+            mqtt_version: Some(MqttVersion::V3_1_1),
             ..Self::default()
         }
     }
@@ -124,14 +134,14 @@ impl ConnectOptions {
     /// Creates a new, default set of connect options for MQTT v5
     pub fn new_v5() -> Self {
         Self {
-            mqtt_version: MqttVersion::V5,
+            mqtt_version: Some(MqttVersion::V5),
             ..Self::default()
         }
     }
 
     /// Creates a new, default set of connect options for connecting over
-    /// websockets, which carry a longer keep-alive interval and, as
-    /// elsewhere, MQTT v5.
+    /// websockets, which carry a longer keep-alive interval. Like
+    /// [`new`](Self::new), they choose no protocol version.
     pub fn new_ws() -> Self {
         Self {
             keep_alive_interval: DEFAULT_KEEP_ALIVE_INTERVAL_WS,
@@ -144,7 +154,7 @@ impl ConnectOptions {
     pub fn new_ws_v3() -> Self {
         Self {
             keep_alive_interval: DEFAULT_KEEP_ALIVE_INTERVAL_WS,
-            mqtt_version: MqttVersion::V3_1_1,
+            mqtt_version: Some(MqttVersion::V3_1_1),
             ..Self::default()
         }
     }
@@ -162,7 +172,7 @@ impl ConnectOptions {
     /// protocol version (v3.1, v3.1.1, or v5).
     pub fn with_mqtt_version<V: Into<MqttVersion>>(ver: V) -> Self {
         Self {
-            mqtt_version: ver.into(),
+            mqtt_version: Some(ver.into()),
             ..Self::default()
         }
     }
@@ -185,6 +195,10 @@ impl ConnectOptions {
     }
 
     /// Does a check of the options to determine if they're valid.
+    ///
+    /// The rules that depend on the protocol version are checked only when
+    /// the options choose one. `connect()` checks them all, once it has
+    /// settled the version with the client's.
     ///
     /// Rules:
     /// - If you specify a secure URI ("tls://", "wss://", etc), you must
@@ -224,7 +238,8 @@ impl ConnectOptions {
         }
 
         // No properties allowed with MQTT v3
-        if !self.props.is_empty() && self.mqtt_version < MqttVersion::V5 {
+        let v3 = self.mqtt_version.is_some_and(|ver| ver < MqttVersion::V5);
+        if !self.props.is_empty() && v3 {
             return Err(Error::WrongMqttVersion);
         }
 
@@ -232,7 +247,7 @@ impl ConnectOptions {
         // travel with it; like connect properties they need a v5 connection.
         if let Some(msg) = &self.will
             && !msg.props.is_empty()
-            && self.mqtt_version < MqttVersion::V5
+            && v3
         {
             return Err(Error::WrongMqttVersion);
         }
@@ -276,22 +291,30 @@ impl ConnectOptions {
         }
     }
 
-    /// Gets the MQTT protocol version that should be used for the
-    /// connection.
-    pub fn mqtt_version(&self) -> MqttVersion {
+    /// Gets the MQTT protocol version the options ask for, or `None` if
+    /// they leave it to the client.
+    ///
+    /// The options a client returns from
+    /// [`AsyncClient::connect_options`](crate::AsyncClient::connect_options)
+    /// after a connect always name the version that connect used.
+    pub fn mqtt_version(&self) -> Option<MqttVersion> {
         self.mqtt_version
     }
 
-    /// Gets the MQTT protocol version as a raw integer.
+    /// Gets the MQTT protocol version as a raw integer: the protocol level
+    /// byte of the CONNECT packet, or 0 if the options leave the version to
+    /// the client, as `MQTTVERSION_DEFAULT` did in v1.x.
     pub fn mqtt_version_raw(&self) -> u32 {
-        self.mqtt_version as u32
+        self.mqtt_version.map_or(0, |ver| ver as u32)
     }
 
     /// Gets the "clean session" setting in the options.
     ///
-    /// This is only used in MQTT v3 connections.
+    /// This is only used in MQTT v3 connections, so it reads `false` for
+    /// options that choose v5. For options that choose no version, it is the
+    /// flag as set.
     pub fn clean_session(&self) -> bool {
-        self.clean_start && self.mqtt_version < MqttVersion::V5
+        self.clean_start && self.mqtt_version.is_none_or(|ver| ver < MqttVersion::V5)
     }
 
     /// This sets the "clean session" behavior for connecting to the server.
@@ -308,7 +331,9 @@ impl ConnectOptions {
 
     /// Gets the "clean start" setting in the options.
     ///
-    /// This is only used in MQTT v5 connections.
+    /// This is only used in MQTT v5 connections, so it reads `false` for
+    /// options that choose v3. For options that choose no version, it is the
+    /// flag as set.
     ///
     /// # Clean start and session expiry
     ///
@@ -371,7 +396,7 @@ impl ConnectOptions {
     /// [`ConnectResponse::session_present`](crate::ConnectResponse) to find
     /// out which happened.
     pub fn clean_start(&self) -> bool {
-        self.clean_start && self.mqtt_version >= MqttVersion::V5
+        self.clean_start && self.mqtt_version.is_none_or(|ver| ver >= MqttVersion::V5)
     }
 
     /// This sets the "clean start" behavior for connecting to the server.
@@ -410,7 +435,7 @@ impl Default for ConnectOptions {
             password: None,
             timeout: Duration::from_secs(30),
             server_uris: Vec::new(),
-            mqtt_version: MqttVersion::Default,
+            mqtt_version: None,
             auto_reconnect: false,
             min_retry_interval: Duration::from_secs(1),
             max_retry_interval: Duration::from_secs(60),
@@ -539,31 +564,33 @@ pub struct ConnectOptionsBuilder(ConnectOptions, Option<u32>);
 
 impl ConnectOptionsBuilder {
     /// Creates a new `ConnectOptionsBuilder` with the default options, which
-    /// are currently for MQTT v5.
+    /// choose no protocol version: a connect with them uses the client's, as
+    /// set by [`CreateOptions::mqtt_version`](crate::CreateOptions::mqtt_version).
     ///
-    /// Use [`new_v3`](Self::new_v3) for a v3.1.1 connection. Unlike the v1.x
-    /// client, nothing later in the builder changes the version: it is chosen
-    /// here, or with [`with_mqtt_version`](Self::with_mqtt_version).
+    /// Use [`new_v3`](Self::new_v3) or [`new_v5`](Self::new_v5) to choose
+    /// one. Unlike the v1.x client, nothing later in the builder changes the
+    /// version: it is chosen here, or with
+    /// [`with_mqtt_version`](Self::with_mqtt_version).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a new `ConnectOptionsBuilder` for MQTT v3.1.1.
-    ///
-    /// The default is v5, so a v3 connection must say so — either here or
-    /// with [`with_mqtt_version`](Self::with_mqtt_version).
+    /// Creates a new `ConnectOptionsBuilder` for MQTT v3.1.1, whatever the
+    /// client's version.
     pub fn new_v3() -> Self {
         Self(ConnectOptions::new_v3(), None)
     }
 
-    /// Creates a new `ConnectOptionsBuilder` for MQTT v5
+    /// Creates a new `ConnectOptionsBuilder` for MQTT v5, whatever the
+    /// client's version.
     pub fn new_v5() -> Self {
         Self(ConnectOptions::new_v5(), None)
     }
 
     /// Creates a new `ConnectOptionsBuilder` for connecting over websockets,
-    /// with the longer keep-alive interval those need and, by default, MQTT
-    /// v5. See [`new_ws_v3`](Self::new_ws_v3) for v3.1.1.
+    /// with the longer keep-alive interval those need. Like
+    /// [`new`](Self::new), it chooses no protocol version; see
+    /// [`new_ws_v3`](Self::new_ws_v3) and [`new_ws_v5`](Self::new_ws_v5).
     pub fn new_ws() -> Self {
         Self(ConnectOptions::new_ws(), None)
     }
@@ -1321,34 +1348,72 @@ mod tests {
 
     #[test]
     fn test_new_versions() {
-        // new() defaults to v5: clean start, no clean session
-        let opts = ConnectOptions::new();
-        assert_eq!(MqttVersion::V5, opts.mqtt_version());
-        assert!(!opts.clean_session());
-        assert!(opts.clean_start());
+        // new() leaves the version to the client, so both getters report
+        // the flag.
+        for opts in [
+            ConnectOptions::new(),
+            ConnectOptions::new_ws(),
+            ConnectOptionsBuilder::new().finalize(),
+            ConnectOptionsBuilder::new_ws().finalize(),
+        ] {
+            assert_eq!(None, opts.mqtt_version());
+            assert_eq!(0, opts.mqtt_version_raw());
+            assert!(opts.clean_session());
+            assert!(opts.clean_start());
+        }
 
         // new_v3() explicitly selects v3.1.1: clean session, no clean start
         let opts = ConnectOptions::new_v3();
-        assert_eq!(MqttVersion::V3_1_1, opts.mqtt_version());
+        assert_eq!(Some(MqttVersion::V3_1_1), opts.mqtt_version());
+        assert_eq!(4, opts.mqtt_version_raw());
         assert!(opts.clean_session());
         assert!(!opts.clean_start());
 
         // new_v5() explicitly selects v5: clean start, no clean session
         let opts = ConnectOptions::new_v5();
-        assert_eq!(MqttVersion::V5, opts.mqtt_version());
+        assert_eq!(Some(MqttVersion::V5), opts.mqtt_version());
+        assert_eq!(5, opts.mqtt_version_raw());
         assert!(!opts.clean_session());
         assert!(opts.clean_start());
+    }
+
+    // Options that choose no version can't be checked against one, so
+    // `check` leaves the version rules to `connect()`, which settles it
+    // first. Options that choose v3 are checked as before.
+    #[test]
+    fn test_check_without_a_version() {
+        let will = Message::new("t", "gone", crate::QOS_1);
+        let mut will_v5 = will.clone();
+        will_v5.props.push_message_expiry_interval(60);
+
+        let opts = ConnectOptionsBuilder::new()
+            .session_expiry_hours(1)
+            .will_message(will_v5.clone())
+            .finalize();
+        assert!(opts.check().is_ok());
+
+        let opts = ConnectOptionsBuilder::new_v3()
+            .session_expiry_hours(1)
+            .finalize();
+        assert!(matches!(opts.check(), Err(Error::WrongMqttVersion)));
+        let opts = ConnectOptionsBuilder::new_v3()
+            .will_message(will_v5)
+            .finalize();
+        assert!(matches!(opts.check(), Err(Error::WrongMqttVersion)));
     }
 
     #[test]
     fn test_with_mqtt_version_stores_requested_version() {
         for ver in [MqttVersion::V3_1, MqttVersion::V3_1_1, MqttVersion::V5] {
-            assert_eq!(ConnectOptions::with_mqtt_version(ver).mqtt_version(), ver);
+            assert_eq!(
+                ConnectOptions::with_mqtt_version(ver).mqtt_version(),
+                Some(ver)
+            );
             assert_eq!(
                 ConnectOptionsBuilder::with_mqtt_version(ver)
                     .finalize()
                     .mqtt_version(),
-                ver
+                Some(ver)
             );
         }
     }

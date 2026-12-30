@@ -55,6 +55,39 @@ fn test_connect_disconnect_v3() {
     cli.disconnect(None).wait().expect("disconnect failed");
 }
 
+/// Connect options that choose no version use the client's, from its create
+/// options; ones that choose a version use it, and it becomes the client's.
+#[test]
+fn test_connect_options_without_a_version_use_the_clients() {
+    let cli = mqtt::AsyncClient::new(mqtt::CreateOptions::new_v3(HOST, "")).unwrap();
+    let rsp = cli
+        .connect(mqtt::ConnectOptions::new())
+        .wait()
+        .expect("connect failed");
+    assert_eq!(rsp.mqtt_version, 4, "the client's v3.1.1");
+    assert_eq!(
+        cli.connect_options().mqtt_version,
+        Some(mqtt::MqttVersion::V3_1_1)
+    );
+    cli.disconnect(None).wait().expect("disconnect failed");
+
+    let rsp = cli
+        .connect(mqtt::ConnectOptions::new_v5())
+        .wait()
+        .expect("connect failed");
+    assert_eq!(rsp.mqtt_version, 5, "the options' v5");
+    assert_eq!(cli.mqtt_version(), mqtt::MqttVersion::V5);
+    cli.disconnect(None).wait().expect("disconnect failed");
+
+    // The client's version is now v5, so options without one use v5.
+    let rsp = cli
+        .connect(mqtt::ConnectOptionsBuilder::new().finalize())
+        .wait()
+        .expect("connect failed");
+    assert_eq!(rsp.mqtt_version, 5);
+    cli.disconnect(None).wait().expect("disconnect failed");
+}
+
 /// A second `connect()` on a connected client is refused with its own error
 /// and leaves the connection up.
 #[test]
@@ -1799,7 +1832,7 @@ fn test_outbound_packet_over_server_maximum_is_refused() {
         .expect("connect failed");
     assert_eq!(
         cli.connect_options().mqtt_version,
-        mqtt::MqttVersion::V5,
+        Some(mqtt::MqttVersion::V5),
         "sanity: the negotiated version"
     );
 
