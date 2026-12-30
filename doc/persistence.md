@@ -277,7 +277,7 @@ Two clients must not share a client ID and server URI if either has a store; the
 
 ## Connect Options
 
-These are set with `ConnectOptionsBuilder` and passed to each `connect()`. They decide whether the **session**, and so the in-flight messages, survives from one connection to the next. They don't affect unsent publishes, which are new messages to any session.
+These are set with `ConnectOptionsBuilder` and passed to each `connect()`. They decide whether the **session**, and so the in-flight messages, survives from one connection to the next. They don't affect unsent publishes, which are new messages to any session. [Persistent Server Sessions](persistent-server-sessions.md) explains these settings from the server's side: what the broker keeps, the combinations on v5, and how a `disconnect()` changes the expiry.
 
 ### `clean_start` and `clean_session`
 
@@ -308,6 +308,8 @@ How long, in seconds, the session outlives the connection; `0xFFFFFFFF` means it
 On v3, `clean_session(false)` is enough: the session outlives the connection until the client next connects with a clean session.
 
 A `disconnect()` can change the interval, through `DisconnectOptions::props`, but can't make a session that was set up with 0 outlive the connection.
+
+[Persistent Server Sessions](persistent-server-sessions.md) has the details: the `session_expiry` setters on `ConnectOptionsBuilder` and `DisconnectOptionsBuilder`, an expiry the server replaces in its CONNACK, and how leaving the property out differs from setting 0.
 
 ### `max_inflight`
 

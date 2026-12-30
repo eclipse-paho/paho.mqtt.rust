@@ -245,6 +245,8 @@ A custom store — a database, a key/value service, an embedded flash region —
 
 In-flight messages survive a dropped connection whether or not a store is configured: the client carries them across the reconnect and re-sends them when the broker resumes the session. Persistence is what carries them across a *process*.
 
+Whether the broker keeps the session itself, with its subscriptions and the messages queued for the client while it is away, is decided by the connect options: clean session on MQTT v3, and clean start with the session expiry interval on MQTT v5. [doc/persistent-server-sessions.md](doc/persistent-server-sessions.md) explains them, and [doc/persistence.md](doc/persistence.md) covers the client's stores and offline buffering.
+
 ## Minimum Supported Rust Version (MSRV)
 
 **Rust 1.89.0**, Edition 2024. Older compilers may work but are not tested.
