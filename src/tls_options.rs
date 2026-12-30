@@ -366,7 +366,10 @@ impl fmt::Debug for TlsOptions {
 /////////////////////////////////////////////////////////////////////////////
 
 /// Builder to create TLS options.
-#[derive(Default)]
+///
+/// Its `Debug` output is that of [`TlsOptions`], which leaves out the
+/// private key password.
+#[derive(Default, Clone, Debug)]
 pub struct TlsOptionsBuilder(TlsOptions);
 
 impl TlsOptionsBuilder {
@@ -599,6 +602,51 @@ impl TlsOptionsBuilder {
     }
 }
 
+/// Takes the options a builder holds, the same as
+/// [`TlsOptionsBuilder::finalize`] but without the copy.
+impl From<TlsOptionsBuilder> for TlsOptions {
+    fn from(builder: TlsOptionsBuilder) -> Self {
+        builder.0
+    }
+}
+
+/// Copies out the options a builder holds, the same as
+/// [`TlsOptionsBuilder::finalize`].
+///
+/// The builder's setters return `&mut TlsOptionsBuilder`, so this is the
+/// conversion a chain of them reaches.
+impl From<&mut TlsOptionsBuilder> for TlsOptions {
+    fn from(builder: &mut TlsOptionsBuilder) -> Self {
+        builder.finalize()
+    }
+}
+
+/// Lets a builder stand in for the optional options that
+/// [`ConnectOptionsBuilder::tls_options`](crate::ConnectOptionsBuilder::tls_options)
+/// takes, without `finalize()`.
+///
+/// `Into` does not chain, so the impl above does not reach
+/// `Option<TlsOptions>` on its own.
+impl From<TlsOptionsBuilder> for Option<TlsOptions> {
+    fn from(builder: TlsOptionsBuilder) -> Self {
+        Some(builder.0)
+    }
+}
+
+/// Lets a chain of the builder's setters stand in for the optional options
+/// that
+/// [`ConnectOptionsBuilder::tls_options`](crate::ConnectOptionsBuilder::tls_options)
+/// takes, without `finalize()`:
+/// `.tls_options(TlsOptionsBuilder::new().trust_store("ca.crt"))`.
+///
+/// `Into` does not chain, so the impl above does not reach
+/// `Option<TlsOptions>` on its own.
+impl From<&mut TlsOptionsBuilder> for Option<TlsOptions> {
+    fn from(builder: &mut TlsOptionsBuilder) -> Self {
+        Some(builder.finalize())
+    }
+}
+
 /////////////////////////////////////////////////////////////////////////////
 //                              Unit Tests
 /////////////////////////////////////////////////////////////////////////////
@@ -606,6 +654,43 @@ impl TlsOptionsBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A builder, or a chain of its setters, can be given wherever TLS
+    /// options are taken, without `finalize()`, and converts to the same
+    /// options.
+    #[test]
+    fn test_builder_conversions() {
+        use crate::ConnectOptionsBuilder;
+
+        let tls = |o: &crate::ConnectOptions| o.tls.as_ref().unwrap().trust_store();
+        let opts = ConnectOptionsBuilder::new()
+            .tls_options(TlsOptionsBuilder::new().trust_store("ca.crt"))
+            .finalize();
+        assert_eq!(tls(&opts), PathBuf::from("ca.crt"));
+
+        let mut bld = TlsOptionsBuilder::new();
+        bld.trust_store("ca.crt").alpn_protos(&["mqtt"]);
+        let opts = ConnectOptionsBuilder::new()
+            .tls_options(bld.clone())
+            .finalize();
+        assert_eq!(tls(&opts), PathBuf::from("ca.crt"));
+
+        let owned: TlsOptions = bld.clone().into();
+        let copied: TlsOptions = (&mut bld).into();
+        assert_eq!(owned.trust_store(), copied.trust_store());
+        assert_eq!(owned.alpn_protos(), copied.alpn_protos());
+    }
+
+    /// The builder's `Debug` is the options', with the password redacted.
+    #[test]
+    fn test_builder_debug_redacts_password() {
+        let bld = TlsOptionsBuilder::new()
+            .private_key_password("s3cret")
+            .clone();
+        let dbg = format!("{bld:?}");
+        assert!(dbg.starts_with("TlsOptionsBuilder(TlsOptions {"), "{dbg}");
+        assert!(!dbg.contains("s3cret"), "{dbg}");
+    }
 
     /// Options that cannot work are refused when connecting: a private key
     /// without the certificate it goes with, which both backends would
