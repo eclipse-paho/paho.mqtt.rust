@@ -386,6 +386,8 @@ pub mod event;
 #[cfg(any(feature = "tokio", feature = "smol"))]
 mod runtime;
 
+mod server_uri;
+
 // --------------------------------------------------------------------------
 
 /// Generic type for arbitrary user-supplied data.

@@ -369,6 +369,46 @@ impl CreateOptions {
     pub fn mqtt_version_raw(&self) -> u32 {
         self.mqtt_version as u32
     }
+
+    /// Checks the options for values that cannot work, so that they can be
+    /// tested before a client is created. [`AsyncClient::new`] and
+    /// [`Client::new`] make the same checks, failing with the same error.
+    ///
+    /// - The server URI, if one is given, must be one the client can parse:
+    ///   a known scheme, a host, a valid port, a path only on a WebSocket
+    ///   URI, and no user name or password, which go in the connect options.
+    ///   In a build with a runtime, the build must also support its
+    ///   transport, failing with [`Error::TlsNotSupported`] or
+    ///   [`Error::WebSocketNotSupported`] otherwise. Without a runtime there
+    ///   is no client, so the URI may name any transport.
+    /// - File persistence ([`PersistenceType::File`] or
+    ///   [`FilePath`](PersistenceType::FilePath)) needs a client ID: the
+    ///   store is named after it, and a client without one never resumes a
+    ///   session.
+    ///
+    /// Other failures are [`Error::InvalidArgument`], saying what is wrong.
+    ///
+    /// [`AsyncClient::new`]: crate::AsyncClient::new
+    /// [`Client::new`]: crate::Client::new
+    /// [`Error::TlsNotSupported`]: crate::Error::TlsNotSupported
+    /// [`Error::WebSocketNotSupported`]: crate::Error::WebSocketNotSupported
+    /// [`Error::InvalidArgument`]: crate::Error::InvalidArgument
+    pub fn check(&self) -> crate::Result<()> {
+        if self.client_id.is_empty()
+            && matches!(
+                self.persistence,
+                PersistenceType::File | PersistenceType::FilePath(_)
+            )
+        {
+            return Err(crate::Error::InvalidArgument(
+                "file persistence needs a client ID".into(),
+            ));
+        }
+        if !self.server_uri.is_empty() {
+            crate::server_uri::check(&self.server_uri)?;
+        }
+        Ok(())
+    }
 }
 
 impl Default for CreateOptions {
@@ -767,6 +807,57 @@ impl CreateOptionsBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// File persistence needs a client ID, and a server URI must parse.
+    /// Whether the build supports the URI's transport matters only in a
+    /// build with a runtime.
+    #[test]
+    fn test_check() {
+        use crate::Error;
+        assert!(CreateOptions::default().check().is_ok());
+        assert!(CreateOptions::new("tcp://broker:1883", "").check().is_ok());
+
+        for persistence in [PersistenceType::File, PersistenceType::FilePath("x".into())] {
+            let opts = CreateOptionsBuilder::new()
+                .persistence(persistence)
+                .finalize();
+            assert!(
+                matches!(opts.check(), Err(Error::InvalidArgument(m)) if m.contains("client ID"))
+            );
+        }
+        let opts = CreateOptionsBuilder::new()
+            .client_id("me")
+            .persistence(PersistenceType::File)
+            .finalize();
+        assert!(opts.check().is_ok());
+
+        for uri in [
+            "tcp://broker:notaport",
+            "tcp://user@broker",
+            "tcp://broker/x",
+        ] {
+            assert!(
+                matches!(
+                    CreateOptions::from(uri).check(),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{uri}"
+            );
+        }
+
+        #[cfg(not(any(feature = "tokio", feature = "smol")))]
+        for uri in ["ssl://broker", "wss://broker/mqtt"] {
+            assert!(CreateOptions::from(uri).check().is_ok(), "{uri}");
+        }
+        #[cfg(all(
+            any(feature = "tokio", feature = "smol"),
+            not(any(feature = "websocket", feature = "smol-websocket"))
+        ))]
+        assert!(matches!(
+            CreateOptions::from("ws://broker/mqtt").check(),
+            Err(Error::WebSocketNotSupported)
+        ));
+    }
 
     #[test]
     fn test_default() {

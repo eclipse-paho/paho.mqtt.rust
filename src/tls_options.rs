@@ -278,9 +278,11 @@ impl TlsOptions {
         &self.protos
     }
 
-    /// Checks for options that cannot work, so that `connect()` reports them
-    /// rather than each connection attempt failing, or the option being
-    /// ignored:
+    /// Checks for options that cannot work, so that they can be tested
+    /// before connecting. [`ConnectOptions::check`](crate::ConnectOptions::check),
+    /// and so `connect()`, makes the same checks, failing with
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument), rather than
+    /// each connection attempt failing, or the option being ignored:
     ///
     /// - a `private_key` without the `key_store` holding the certificate it
     ///   belongs to, which the TLS backends would otherwise pass over in
@@ -289,7 +291,11 @@ impl TlsOptions {
     ///   the wire format cannot carry (RFC 7301 §3.1);
     /// - a NUL character in the cipher suite list, which OpenSSL takes as a
     ///   C string.
-    pub(crate) fn check(&self) -> crate::Result<()> {
+    ///
+    /// It does not read the certificate and key files: they are read for
+    /// each connection attempt, so that a client that stays up picks up
+    /// renewed ones, and a file that can't be read fails that attempt.
+    pub fn check(&self) -> crate::Result<()> {
         use crate::Error;
         if !self.private_key.as_os_str().is_empty() && self.key_store.as_os_str().is_empty() {
             return Err(Error::InvalidArgument(

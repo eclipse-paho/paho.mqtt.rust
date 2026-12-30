@@ -77,6 +77,47 @@ impl DisconnectOptions {
     pub fn reason_code(&self) -> ReasonCode {
         self.reason_code
     }
+
+    /// Checks the options for values that cannot work, so that they can be
+    /// tested before disconnecting. `disconnect()` makes the same checks,
+    /// failing with the same error, before anything is sent:
+    ///
+    /// - the reason code must be one a client may send in a DISCONNECT
+    ///   (MQTT v5 §3.14.2.1), not one only a server sends;
+    /// - each property must be one a DISCONNECT may carry (§3.14.2.2), with
+    ///   a valid value.
+    ///
+    /// Both fail with [`Error::InvalidArgument`](crate::Error::InvalidArgument).
+    ///
+    /// `disconnect()` also checks what depends on the connection, which
+    /// these options can't know: that a v3 connection is given neither a
+    /// reason code other than `NormalDisconnection` nor properties
+    /// ([`Error::WrongMqttVersion`](crate::Error::WrongMqttVersion)), and
+    /// that a session expiry isn't raised from the 0 the CONNECT asked for
+    /// (§3.14.2.2.2).
+    pub fn check(&self) -> crate::Result<()> {
+        use crate::Error;
+        use paho_mqtt_codec::{PacketType, Sender};
+
+        if !self
+            .reason_code
+            .is_allowed_from(PacketType::Disconnect, Sender::Client)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "a client cannot send {:?} in a DISCONNECT (MQTT v5 3.14.2.1)",
+                self.reason_code
+            )));
+        }
+        if !self.props.is_empty()
+            && !(self.props.is_valid() && self.props.check_context(PacketType::Disconnect).is_ok())
+        {
+            return Err(Error::InvalidArgument(
+                "the DISCONNECT properties hold one that packet cannot carry, or an invalid value"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -277,7 +318,33 @@ impl From<&mut DisconnectOptionsBuilder> for Option<DisconnectOptions> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Properties, ReasonCode};
+    use crate::{Error, Properties, Property, ReasonCode};
+
+    /// A reason code only a server sends, or a property a DISCONNECT can't
+    /// carry, is refused; the defaults and a client's own are taken.
+    #[test]
+    fn test_check() {
+        assert!(DisconnectOptions::new().check().is_ok());
+        let opts = DisconnectOptionsBuilder::new()
+            .publish_will_message()
+            .reason_string("bye")
+            .user_property("k", "v")
+            .session_expiry_interval(0)
+            .finalize();
+        assert!(opts.check().is_ok());
+
+        let opts = DisconnectOptionsBuilder::new()
+            .reason_code(ReasonCode::ServerShuttingDown)
+            .finalize();
+        assert!(
+            matches!(opts.check(), Err(Error::InvalidArgument(m)) if m.contains("ServerShuttingDown"))
+        );
+
+        let opts = DisconnectOptionsBuilder::new()
+            .properties(vec![Property::TopicAlias(1)])
+            .finalize();
+        assert!(matches!(opts.check(), Err(Error::InvalidArgument(_))));
+    }
 
     #[test]
     fn test_reason_code() {

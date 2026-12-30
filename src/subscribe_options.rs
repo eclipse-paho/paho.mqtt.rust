@@ -213,6 +213,19 @@ impl SubscribeOptions {
     pub fn retain_handling(&self) -> RetainHandling {
         self.retain_handling
     }
+
+    /// Checks the options for values that cannot work, as the other options
+    /// types' `check()` functions do.
+    ///
+    /// Every value these options can hold is valid by itself, so this
+    /// always succeeds. Their rule depends on the connection, so the
+    /// subscribe call checks it before anything is sent: a v3 connection
+    /// takes only the defaults ([`Error::WrongMqttVersion`]). This exists
+    /// so that an application can check any options the same way, and
+    /// would report a rule that a later field brings.
+    pub fn check(&self) -> crate::Result<()> {
+        Ok(())
+    }
 }
 
 // Shorthands for the calls that take `T: Into<SubscribeOptions>`
@@ -355,6 +368,14 @@ impl From<&mut SubscribeOptionsBuilder> for SubscribeOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every value is valid by itself.
+    #[test]
+    fn test_check() {
+        assert!(SubscribeOptions::default().check().is_ok());
+        let opts = SubscribeOptions::new(true, true, RetainHandling::DontSendRetained);
+        assert!(opts.check().is_ok());
+    }
 
     #[test]
     fn test_retain_handling_from_int() {

@@ -52,7 +52,7 @@ use crate::{
     persistence::ClientPersistence,
     runtime::{
         Command, ConnectParams, OfflineConfig, RtOwnership, ServerAddr, Sink, StateView,
-        commands::split_host_port, session::Dispatch,
+        session::Dispatch,
     },
     token::Token,
 };
@@ -429,19 +429,6 @@ impl InnerAsyncClient {
     }
 }
 
-/// Checks that a client may send `rc` in a DISCONNECT (§3.14.2.1): the
-/// packet's own set, less the codes only a server sends.
-fn check_disconnect_reason(rc: ReasonCode) -> Result<()> {
-    use paho_mqtt_codec::{PacketType, Sender};
-    if rc.is_allowed_from(PacketType::Disconnect, Sender::Client) {
-        Ok(())
-    } else {
-        Err(Error::InvalidArgument(format!(
-            "a client cannot send {rc:?} in a DISCONNECT (MQTT v5 3.14.2.1)"
-        )))
-    }
-}
-
 /// Checks the client identifier against what the protocol version allows.
 ///
 /// An empty identifier asks the server to assign one, which it does only
@@ -507,25 +494,9 @@ impl AsyncClient {
         let mut opts: CreateOptions = opts.into();
         debug!("Create options: {:?}", opts);
 
-        // The file store is named after the client ID, and a client with no
-        // ID never resumes a session, so there would be nothing to keep and
-        // every such client would share one directory.
-        if opts.client_id.is_empty()
-            && matches!(
-                opts.persistence,
-                PersistenceType::File | PersistenceType::FilePath(_)
-            )
-        {
-            return Err(Error::InvalidArgument(
-                "file persistence needs a client ID".into(),
-            ));
-        }
-
-        // Checked now, as v1.x did, rather than on every connect: a URI
-        // that cannot work fails the call that gave it.
-        if !opts.server_uri.is_empty() {
-            parse_server_uri(&opts.server_uri)?;
-        }
+        // Checked now, as v1.x checked the URI, rather than on every
+        // connect: options that cannot work fail the call that gave them.
+        opts.check()?;
 
         let offline_cfg = OfflineConfig::from(&opts);
 
@@ -787,8 +758,8 @@ impl AsyncClient {
         // be sent.
         self.require_v5_for_props(&opts.props)?;
         self.require_v5_for_disconnect_reason(opts.reason_code)?;
-        check_disconnect_reason(opts.reason_code)?;
-        self.check_disconnect_props(&opts.props)?;
+        opts.check()?;
+        self.check_disconnect_expiry(&opts.props)?;
 
         let (tok, comp) = Token::<()>::new();
 
@@ -1967,18 +1938,14 @@ impl AsyncClient {
         }
     }
 
-    /// Checks the properties of a DISCONNECT the application asked for,
-    /// which would otherwise fail where it could not be reported (the
-    /// DISCONNECT not sent) or be taken by the server for no DISCONNECT at
-    /// all — in both cases the server publishing the Will:
-    ///
-    /// - only properties a DISCONNECT may carry, with valid values;
-    /// - no non-zero Session Expiry Interval when the CONNECT asked for 0,
-    ///   or for none, which is 0: that is a Protocol Error, and the server
-    ///   "does not treat it as a valid DISCONNECT" (v5 §3.14.2.2.2).
-    fn check_disconnect_props(&self, props: &Properties) -> Result<()> {
+    /// Checks the Session Expiry Interval of a DISCONNECT the application
+    /// asked for against the CONNECT's, which the options can't do for
+    /// themselves (see [`DisconnectOptions::check`]). A non-zero one when
+    /// the CONNECT asked for 0, or for none, which is 0, is a Protocol
+    /// Error: the server "does not treat it as a valid DISCONNECT" (v5
+    /// §3.14.2.2.2), and publishes the Will.
+    fn check_disconnect_expiry(&self, props: &Properties) -> Result<()> {
         use crate::PropertyId;
-        check_packet_props(props, paho_mqtt_codec::PacketType::Disconnect)?;
         if props
             .get_u32(PropertyId::SessionExpiryInterval)
             .is_some_and(|n| n != 0)
@@ -2202,143 +2169,55 @@ impl AsyncClient {
     }
 }
 
-/// Extracts `(host, port, path)` from the authority+path portion of a URI.
+/// Parses an MQTT URI into a [`ServerAddr`], refusing a transport this
+/// build has no feature for.
 ///
-/// `rest` is the URI with its scheme prefix stripped (e.g. `"broker:1883/mqtt"`).
-/// `default_port` is used when no explicit port appears.
-///
-/// The authority ends at the first `/`, `?` or `#` (RFC 3986 §3.2). What
-/// follows it is the request target of a WebSocket connection (`http_target`):
-/// its path and query, `"/"` when there are none. A plain MQTT connection has
-/// no request to put one in, so there it must be empty or a bare `/`. A
-/// fragment is refused either way, as HTTP never sends one, and so is user
-/// information (`user@host`): MQTT credentials go in the CONNECT packet,
-/// from the connect options, and nothing reads them from the URI.
-///
-/// The host may be an IPv6 address in brackets (`[::1]:1883`), and is
-/// returned without them; see [`split_host_port`].
-fn parse_host_port_path(
-    rest: &str,
-    default_port: u16,
-    http_target: bool,
-) -> Result<(String, u16, String)> {
-    let bad = |why: &str| Error::InvalidArgument(format!("{why} (server URI: {rest})"));
+/// The syntax is checked by [`server_uri::parse`](crate::server_uri::parse),
+/// which knows every scheme. `ws://` and `wss://` need a WebSocket feature,
+/// and TLS URIs a TLS one; without it the URI fails with
+/// [`Error::WebSocketNotSupported`] or [`Error::TlsNotSupported`] rather than
+/// falling through to plain TCP, which would speak MQTT to an HTTP listener
+/// or in the clear to a TLS one.
+pub(crate) fn parse_server_uri(uri: &str) -> Result<ServerAddr> {
+    use crate::server_uri::{ServerUri, Transport};
 
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(end);
-    if authority.contains('@') {
-        return Err(bad(
-            "credentials in a server URI are not used; set the user name and password \
-             in the connect options",
-        ));
-    }
-    if tail.contains('#') {
-        return Err(bad("a server URI cannot have a fragment ('#')"));
-    }
-    let path = match tail {
-        "" => "/".to_string(),
-        t if t.starts_with('?') => format!("/{t}"),
-        t => t.to_string(),
-    };
-    if !http_target && path != "/" {
-        return Err(bad(
-            "only a WebSocket server URI can have a path or query; \
-             an MQTT connection has nowhere to send one",
-        ));
-    }
+    let ServerUri {
+        transport,
+        host,
+        port,
+        path,
+    } = crate::server_uri::parse(uri)?;
+    // Only some builds use each of these.
+    let _ = (&host, port, &path);
 
-    let (host, port) = split_host_port(authority, default_port)
-        .map_err(|e| Error::InvalidArgument(format!("{e} (server URI: {rest})")))?;
-    Ok((host, port, path))
-}
+    match transport {
+        #[cfg(unix)]
+        Transport::Unix => Ok(ServerAddr::Unix { path }),
+        Transport::Tcp => Ok(ServerAddr::Tcp { host, port }),
 
-/// Parses an MQTT URI into a [`ServerAddr`].
-///
-/// Recognises:
-/// - `unix://` or `unix:` — Unix-domain socket path
-/// - `mqtt://`, `tcp://` — plain TCP (default port 1883)
-/// - `ws://` — WebSocket over TCP (default port 80, HTTP's); [`ServerAddr::Ws`] when
-///   the `websocket` feature is enabled, plain TCP otherwise
-/// - `mqtts://`, `ssl://`, `tls://` — TLS TCP (default port 8883)
-/// - `wss://` — WebSocket over TLS (default port 443, HTTPS's); [`ServerAddr::Wss`]
-///   when both `websocket` and `tls` features are enabled, TLS TCP otherwise
-///
-/// If no explicit port is present the default for the scheme is used. An
-/// IPv6 host is written in brackets (`tcp://[::1]:1883`) and held without
-/// them.
-fn parse_server_uri(uri: &str) -> Result<ServerAddr> {
-    // Unix-domain socket: unix:///path/to/sock or unix:/path/to/sock
-    #[cfg(unix)]
-    if let Some(rest) = uri
-        .strip_prefix("unix://")
-        .or_else(|| uri.strip_prefix("unix:"))
-    {
-        return Ok(ServerAddr::Unix {
-            path: rest.to_string(),
-        });
-    }
-
-    // WebSocket transports (feature-gated).
-    #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
-    if let Some(rest) = uri.strip_prefix("ws://") {
-        // A WebSocket URI is an HTTP one (RFC 6455 §3), so its default
-        // port is HTTP's, as it was in v1.x.
-        let (host, port, path) = parse_host_port_path(rest, 80, true)?;
-        return Ok(ServerAddr::Ws { host, port, path });
-    }
-
-    #[cfg(any(
-        all(feature = "websocket", any(feature = "tls", feature = "openssl")),
-        all(feature = "smol-websocket", feature = "smol-tls")
-    ))]
-    if let Some(rest) = uri.strip_prefix("wss://") {
-        let (host, port, path) = parse_host_port_path(rest, 443, true)?;
-        return Ok(ServerAddr::Wss { host, port, path });
-    }
-
-    // wss:// with websocket feature but without a TLS backend is an error.
-    #[cfg(any(
-        all(feature = "websocket", not(any(feature = "tls", feature = "openssl"))),
-        all(feature = "smol-websocket", not(feature = "smol-tls"))
-    ))]
-    if uri.starts_with("wss://") {
-        return Err(Error::TlsNotSupported);
-    }
-
-    // Without a WebSocket feature these schemes must not fall through to the
-    // raw TCP/TLS parsing below, which would speak plain MQTT to an HTTP
-    // listener.
-    #[cfg(not(any(feature = "websocket", feature = "smol-websocket")))]
-    if uri.starts_with("ws://") || uri.starts_with("wss://") {
-        return Err(Error::WebSocketNotSupported);
-    }
-    // Plain TCP / TLS transports (wss:// falls through to TLS when websocket
-    // feature is absent).
-    let (default_port, is_tls, rest) = if let Some(s) = uri
-        .strip_prefix("mqtts://")
-        .or_else(|| uri.strip_prefix("ssl://"))
-        .or_else(|| uri.strip_prefix("tls://"))
-    {
-        (8883u16, true, s)
-    } else if let Some(s) = uri
-        .strip_prefix("mqtt://")
-        .or_else(|| uri.strip_prefix("tcp://"))
-    {
-        (1883u16, false, s)
-    } else {
-        (1883u16, false, uri)
-    };
-
-    let (host, port, _) = parse_host_port_path(rest, default_port, false)?;
-
-    if is_tls {
         #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
-        return Ok(ServerAddr::Tls { host, port });
+        Transport::Tls => Ok(ServerAddr::Tls { host, port }),
         #[cfg(not(any(feature = "tls", feature = "openssl", feature = "smol-tls")))]
-        return Err(Error::TlsNotSupported);
-    }
+        Transport::Tls => Err(Error::TlsNotSupported),
 
-    Ok(ServerAddr::Tcp { host, port })
+        #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
+        Transport::Ws => Ok(ServerAddr::Ws { host, port, path }),
+        #[cfg(not(any(feature = "websocket", feature = "smol-websocket")))]
+        Transport::Ws => Err(Error::WebSocketNotSupported),
+
+        #[cfg(any(
+            all(feature = "websocket", any(feature = "tls", feature = "openssl")),
+            all(feature = "smol-websocket", feature = "smol-tls")
+        ))]
+        Transport::Wss => Ok(ServerAddr::Wss { host, port, path }),
+        #[cfg(any(
+            all(feature = "websocket", not(any(feature = "tls", feature = "openssl"))),
+            all(feature = "smol-websocket", not(feature = "smol-tls"))
+        ))]
+        Transport::Wss => Err(Error::TlsNotSupported),
+        #[cfg(not(any(feature = "websocket", feature = "smol-websocket")))]
+        Transport::Wss => Err(Error::WebSocketNotSupported),
+    }
 }
 
 /////////////////////////////////////////////////////////////////////////////

@@ -194,13 +194,18 @@ impl ConnectOptions {
         }
     }
 
-    /// Does a check of the options to determine if they're valid.
+    /// Checks the options for values that cannot work, so that they can be
+    /// tested before connecting. `connect()` makes the same checks, failing
+    /// with the same error, before anything is sent.
     ///
     /// The rules that depend on the protocol version are checked only when
     /// the options choose one. `connect()` checks them all, once it has
     /// settled the version with the client's.
     ///
     /// Rules:
+    /// - Each server URI must be one the client can parse, as for
+    ///   [`CreateOptions::check`](crate::CreateOptions::check), including,
+    ///   in a build with a runtime, a transport the build supports.
     /// - If you specify a secure URI ("tls://", "wss://", etc), you must
     ///   supply TLS options.
     /// - No v5 properties in a v3 connection.
@@ -208,10 +213,14 @@ impl ConnectOptions {
     /// - Advanced auth must be configured for both client and server.
     /// - With auto-reconnect on, `max_retry_interval` must be at least
     ///   `min_retry_interval`.
-    /// - TLS options must be usable: a private key needs its key store, and
-    ///   ALPN protocol names must be 1 to 255 bytes.
-    /// - HTTP headers for a WebSocket connection must be valid HTTP.
+    /// - TLS options must pass [`TlsOptions::check`].
+    /// - HTTP headers for a WebSocket connection must be valid HTTP. This is
+    ///   checked only in a build with a WebSocket feature, since without one
+    ///   they are never sent.
     pub fn check(&self) -> Result<()> {
+        for uri in &self.server_uris {
+            crate::server_uri::check(uri)?;
+        }
         if !self.server_uris.is_empty() {
             let uris = &self.server_uris;
             let any_secure = uris.iter().any(|s| crate::is_secure_uri(s));
@@ -1375,6 +1384,25 @@ mod tests {
         assert_eq!(5, opts.mqtt_version_raw());
         assert!(!opts.clean_session());
         assert!(opts.clean_start());
+    }
+
+    // Each server URI must parse; a bad one fails the check, as it would
+    // the connect.
+    #[test]
+    fn test_check_server_uris() {
+        let opts = ConnectOptionsBuilder::new()
+            .server_uris(&["tcp://a:1883", "mqtt://[::1]"])
+            .finalize();
+        assert!(opts.check().is_ok());
+        for bad in ["tcp://a:notaport", "tcp://user@a", "tcp://a/path"] {
+            let opts = ConnectOptionsBuilder::new()
+                .server_uris(&["tcp://a:1883", bad])
+                .finalize();
+            assert!(
+                matches!(opts.check(), Err(Error::InvalidArgument(_))),
+                "{bad}"
+            );
+        }
     }
 
     // Options that choose no version can't be checked against one, so
