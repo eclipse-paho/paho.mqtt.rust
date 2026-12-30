@@ -218,11 +218,13 @@ impl SubscribeOptions {
     /// types' `check()` functions do.
     ///
     /// Every value these options can hold is valid by itself, so this
-    /// always succeeds. Their rule depends on the connection, so the
-    /// subscribe call checks it before anything is sent: a v3 connection
-    /// takes only the defaults ([`Error::WrongMqttVersion`]). This exists
-    /// so that an application can check any options the same way, and
-    /// would report a rule that a later field brings.
+    /// always succeeds. Their rules depend on the connection and the topic
+    /// filter, so the subscribe call checks them before anything is sent: a
+    /// v3 connection takes only the defaults ([`Error::WrongMqttVersion`]),
+    /// and on v5, No Local can't be set on a shared subscription
+    /// (MQTT-3.8.3-4, [`Error::InvalidArgument`]).
+    /// This exists so that an application can check any options the same
+    /// way, and would report a rule that a later field brings.
     pub fn check(&self) -> crate::Result<()> {
         Ok(())
     }

@@ -1059,7 +1059,8 @@ impl AsyncClient {
     /// [`Error::WrongMqttVersion`] for v5 subscribe options or properties on
     /// a connection of an earlier version, and [`Error::InvalidArgument`]
     /// for a property a SUBSCRIBE cannot carry, or an invalid value (a
-    /// Subscription Identifier of 0, say).
+    /// Subscription Identifier of 0, say), or for No Local on a shared
+    /// subscription (`$share/...`), which MQTT v5 forbids (MQTT-3.8.3-4).
     ///
     /// # Arguments
     ///
@@ -1087,7 +1088,7 @@ impl AsyncClient {
         let qos = qos.try_into().map_err(Into::into)?;
         let opts: SubscribeOptions = opts.into();
         let props = props.into();
-        self.require_v5_for_sub_opts(&opts)?;
+        self.check_sub_opts(&topic, &opts)?;
         self.require_v5_for_props(&props)?;
         check_packet_props(&props, paho_mqtt_codec::PacketType::Subscribe)?;
 
@@ -1277,7 +1278,7 @@ impl AsyncClient {
             .enumerate()
             .map(|(i, (t, q))| {
                 let sub_opts = opts.get(i).copied().unwrap_or_default();
-                self.require_v5_for_sub_opts(&sub_opts)?;
+                self.check_sub_opts(t.as_ref(), &sub_opts)?;
                 let qos = (*q).try_into().map_err(Into::into)?;
                 Ok((t.as_ref().to_string(), qos, sub_opts))
             })
@@ -1982,18 +1983,30 @@ impl AsyncClient {
         }
     }
 
-    /// Returns `Err(WrongMqttVersion)` if any v5-only subscription option is
-    /// set but the current connection is not MQTT v5.
-    fn require_v5_for_sub_opts(&self, opts: &SubscribeOptions) -> Result<()> {
-        if self.mqtt_version() < MqttVersion::V5
-            && (opts.no_local
+    /// Checks the options of a subscription to `filter` against the
+    /// connection, as the codec would when encoding the SUBSCRIBE, so that
+    /// the call fails rather than the token:
+    ///
+    /// - on a connection that is not MQTT v5, any v5-only option set is
+    ///   [`Error::WrongMqttVersion`];
+    /// - on v5, No Local on a shared subscription (`$share/...`) is a
+    ///   Protocol Error (MQTT-3.8.3-4), [`Error::InvalidArgument`]: the
+    ///   server could not tell which of the group's clients "this client"
+    ///   is.
+    fn check_sub_opts(&self, filter: &str, opts: &SubscribeOptions) -> Result<()> {
+        if self.mqtt_version() < MqttVersion::V5 {
+            if opts.no_local
                 || opts.retain_as_published
-                || opts.retain_handling != crate::subscribe_options::RetainHandling::default())
-        {
-            Err(Error::WrongMqttVersion)
-        } else {
-            Ok(())
+                || opts.retain_handling != crate::subscribe_options::RetainHandling::default()
+            {
+                return Err(Error::WrongMqttVersion);
+            }
+        } else if opts.no_local && paho_mqtt_codec::topic::split_shared(filter).is_some() {
+            return Err(Error::InvalidArgument(format!(
+                "No Local cannot be set on a shared subscription (MQTT-3.8.3-4): {filter}"
+            )));
         }
+        Ok(())
     }
 
     /// Dispatches an event from the runtime to the registered callbacks.
@@ -3210,6 +3223,58 @@ mod tests {
             cli.try_subscribe_many_with_options(&["a"], &[QoS::QoS1], &[opts], None),
             Err(Error::WrongMqttVersion)
         ));
+    }
+
+    /// No Local can't be set on a v5 shared subscription (MQTT-3.8.3-4):
+    /// the call fails, where the token used to, when the SUBSCRIBE would
+    /// not encode. It is fine on an ordinary filter, and the other options
+    /// are fine on a shared one.
+    #[test]
+    fn test_try_subscribe_rejects_no_local_on_shared() {
+        let cli = AsyncClient::new(
+            CreateOptionsBuilder::new()
+                .server_uri("mqtt://localhost:1883")
+                .mqtt_version(MqttVersion::V5)
+                .finalize(),
+        )
+        .unwrap();
+        let no_local = SubscribeOptions {
+            no_local: true,
+            ..Default::default()
+        };
+        let shared = |res: Result<()>| matches!(res, Err(Error::InvalidArgument(ref m)) if m.contains("MQTT-3.8.3-4"));
+        assert!(shared(
+            cli.try_subscribe_with_options("$share/g/a", 1, no_local, None)
+                .map(drop)
+        ));
+        assert!(shared(
+            cli.try_subscribe_many_with_options(
+                &["a", "$share/g/b"],
+                &[1, 1],
+                &[no_local, no_local],
+                None
+            )
+            .map(drop)
+        ));
+
+        assert!(
+            cli.try_subscribe_with_options("a", 1, no_local, None)
+                .is_ok()
+        );
+        let others = SubscribeOptions::new(
+            false,
+            true,
+            crate::subscribe_options::RetainHandling::DontSendRetained,
+        );
+        assert!(
+            cli.try_subscribe_many_with_options(
+                &["a", "$share/g/b"],
+                &[1, 1],
+                &[no_local, others],
+                None
+            )
+            .is_ok()
+        );
     }
 
     /// With the command channel closed no variant can queue its subscribe,
