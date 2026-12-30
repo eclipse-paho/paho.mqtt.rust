@@ -27,7 +27,7 @@ use crate::{
 };
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-use std::{cmp, time::Duration};
+use std::time::Duration;
 
 /////////////////////////////////////////////////////////////////////////////
 //                            RuntimeMode
@@ -208,10 +208,11 @@ pub struct CreateOptions {
     /// Whether to allow messages to be sent when the client library is not
     /// connected.
     pub send_while_disconnected: bool,
-    /// The maximum number of messages allowed to be buffered.
-    /// This is intended to be used to limit the number of messages queued
-    /// while the client is not connected. It also applies when the client is
-    /// connected, however, so has to be greater than 0.
+    /// The most publishes held while the client is disconnected, with
+    /// [`send_while_disconnected`](Self::send_while_disconnected) or
+    /// [`allow_send_any_time`](Self::allow_send_any_time) on. 0 buffers
+    /// none, as if both were off. Defaults to 100. See
+    /// [`CreateOptionsBuilder::max_buffered_messages`].
     pub max_buffered_msgs: usize,
     /// Allow sending of messages while disconnected before a first
     /// successful connect.
@@ -593,26 +594,31 @@ impl CreateOptionsBuilder {
         self
     }
 
-    /// Sets the maximum number of messages that can be buffered for delivery.
+    /// Sets the most publishes held while the client is disconnected, to be
+    /// sent when it connects. The default is 100.
     ///
-    /// When the client is off-line, this specifies the maximum number of
-    /// messages that can be buffered. Even while connected, the library
-    /// needs a small buffer to queue outbound messages. Setting it to zero
-    /// disables off-line buffering but still keeps some slots open for
-    /// on-line operation.
+    /// It applies only with
+    /// [`send_while_disconnected`](Self::send_while_disconnected) or
+    /// [`allow_disconnected_send_at_anytime`](Self::allow_disconnected_send_at_anytime)
+    /// on, and only to publishes made while disconnected, or still waiting
+    /// to be sent when a connection ends. A connected client queues
+    /// publishes without this limit. Once it is reached, a new publish fails
+    /// with [`Error::Disconnected`](crate::Error::Disconnected), or with
+    /// [`delete_oldest_messages`](Self::delete_oldest_messages) the oldest
+    /// one held does.
+    ///
+    /// Zero buffers nothing, so a publish made while disconnected fails at
+    /// once, whatever the other settings say; the order the settings are
+    /// made in doesn't matter. v1.x raised a limit under 4 to 4, which the
+    /// C library needed even while connected, and turned
+    /// `send_while_disconnected` off for zero; neither is done now.
     ///
     /// # Arguments
     ///
-    /// `n` The maximum number of messages that can be buffered. Setting this
-    ///     to zero also disables any off-line buffering.
+    /// `n` The most publishes that can be buffered.
     ///
     pub fn max_buffered_messages(mut self, n: usize) -> Self {
-        // Enforce a small lower bound so the client has at least a few
-        // slots available for in-flight operations even when connected.
-        self.opts.max_buffered_msgs = cmp::max(4, n);
-        if n == 0 {
-            self.opts.send_while_disconnected = false;
-        }
+        self.opts.max_buffered_msgs = n;
         self
     }
 
@@ -838,6 +844,31 @@ mod tests {
         assert_eq!(ID, &opts.client_id);
         assert!(opts.send_while_disconnected);
         assert_eq!(MAX_BUF_MSGS, opts.max_buffered_msgs);
+    }
+
+    // The buffer limit is kept as given, small ones and zero included, and
+    // leaves `send_while_disconnected` alone, so the order of the two calls
+    // doesn't matter.
+    #[test]
+    fn test_max_buffered_messages_is_kept_as_given() {
+        for n in [0, 1, 3, 4, 100] {
+            let opts = CreateOptionsBuilder::new()
+                .max_buffered_messages(n)
+                .finalize();
+            assert_eq!(n, opts.max_buffered_msgs);
+        }
+        let a = CreateOptionsBuilder::new()
+            .max_buffered_messages(0)
+            .send_while_disconnected(true)
+            .finalize();
+        let b = CreateOptionsBuilder::new()
+            .send_while_disconnected(true)
+            .max_buffered_messages(0)
+            .finalize();
+        for opts in [a, b] {
+            assert!(opts.send_while_disconnected);
+            assert_eq!(0, opts.max_buffered_msgs);
+        }
     }
 
     /// The configuration round-trips; the user data does not, being a

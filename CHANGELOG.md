@@ -113,6 +113,7 @@ Version 2.0 is a rewrite of the library in pure Rust. It no longer depends on th
 
 ### Behaviour
 
+- **[Breaking]** `CreateOptionsBuilder::max_buffered_messages(n)` keeps `n` as given. It used to raise a value below 4 to 4, which the C library needed even while connected, and for 0 also turn `send_while_disconnected` off, so the result depended on the order of the two calls. Now 0, set with the builder or in the `CreateOptions::max_buffered_msgs` field, buffers nothing: a publish made while disconnected fails at once with `Error::Disconnected`, whatever the other offline settings say, and `delete_oldest_messages` can no longer keep one message in a buffer of 0. The limit applies only to publishes held while disconnected, as the documentation now says.
 - `connect()` refuses an empty client ID where the protocol version cannot use one: on v3.1 always, and on v3.1.1 without a clean session (MQTT-3.1.3-7). It fails with `Error::InvalidArgument` before anything is sent, where the broker used to refuse the connection. v5, where the server may assign an identifier, is unchanged.
 - `disconnect()` refuses a reason code a client may not send in a DISCONNECT — one only a server sends, such as `ServerShuttingDown`, `SessionTakenOver` or `UseAnotherServer` (§3.14.2.1), or one a DISCONNECT cannot carry at all — with `Error::InvalidArgument`.
 

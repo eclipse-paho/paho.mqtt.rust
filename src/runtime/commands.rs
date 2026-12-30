@@ -141,7 +141,8 @@ pub(crate) struct OfflineConfig {
     /// Buffer publish commands when the client is disconnected after a prior
     /// successful connection.
     pub send_while_disconnected: bool,
-    /// Maximum number of commands that may be held in the buffer at once.
+    /// Maximum number of commands that may be held in the buffer at once;
+    /// 0 turns buffering off.
     pub max_buffered_msgs: usize,
     /// See [`CreateOptions::max_held_qos0_msgs`](crate::CreateOptions).
     pub max_held_qos0_msgs: usize,
@@ -167,9 +168,11 @@ pub(crate) struct OfflineConfig {
 
 impl OfflineConfig {
     /// Whether a publish made while there is no session is buffered, given
-    /// whether this client has ever been connected.
+    /// whether this client has ever been connected. A buffer limit of 0
+    /// buffers nothing, whatever the switches say.
     pub fn buffers(&self, ever_connected: bool) -> bool {
-        self.allow_send_any_time || (ever_connected && self.send_while_disconnected)
+        self.max_buffered_msgs > 0
+            && (self.allow_send_any_time || (ever_connected && self.send_while_disconnected))
     }
 }
 
@@ -734,6 +737,26 @@ pub(crate) enum Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A publish is buffered only with a switch on and room for it: a
+    /// limit of 0 turns buffering off, whatever the switches say.
+    #[test]
+    fn test_offline_config_buffers() {
+        let cfg = |send, any_time, max| OfflineConfig {
+            send_while_disconnected: send,
+            allow_send_any_time: any_time,
+            max_buffered_msgs: max,
+            ..OfflineConfig::default()
+        };
+        assert!(cfg(true, false, 1).buffers(true));
+        assert!(!cfg(true, false, 1).buffers(false), "not before a connect");
+        assert!(cfg(false, true, 1).buffers(false));
+        assert!(!cfg(false, false, 1).buffers(true));
+        for (send, any_time) in [(true, false), (false, true), (true, true)] {
+            assert!(!cfg(send, any_time, 0).buffers(true));
+            assert!(!cfg(send, any_time, 0).buffers(false));
+        }
+    }
     use paho_mqtt_codec::Property;
 
     /// Host names, IPv4 and bracketed IPv6 addresses, with and without a

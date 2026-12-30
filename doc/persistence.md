@@ -251,7 +251,7 @@ Field: `CreateOptions::max_buffered_msgs`. Default: 100.
 
 The most publishes the offline buffer holds. Once it is full, a new publish is refused, its token failing with `Error::Disconnected`, unless [`delete_oldest_messages`](#delete_oldest_messages) is on.
 
-The builder raises any value below 4 to 4, and `max_buffered_messages(0)` also turns `send_while_disconnected` off; a later `send_while_disconnected(true)` turns it back on, with the limit at 4.
+The value is kept as given. 0 buffers nothing: a publish made while disconnected fails at once with `Error::Disconnected`, whatever `send_while_disconnected` and `allow_disconnected_send_at_anytime` say, and whichever order they were set in. (v1.x raised a value below 4 to 4, which the C library needed even while connected, and turned `send_while_disconnected` off for 0.)
 
 Publishes waiting for room in the in-flight window while connected (see [`max_inflight`](#max_inflight)) are not counted against it. When a connection ends, those waiting go back into the offline buffer, ahead of anything buffered since, and the limit then applies to them as well.
 

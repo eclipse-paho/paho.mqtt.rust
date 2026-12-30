@@ -4136,7 +4136,7 @@ fn buf_push(buf: &mut VecDeque<Command>, mut cmd: Command, cfg: &OfflineConfig, 
     if buf.len() < cfg.max_buffered_msgs {
         stash.keep(&mut cmd);
         buf.push_back(cmd);
-    } else if cfg.delete_oldest {
+    } else if cfg.delete_oldest && cfg.max_buffered_msgs > 0 {
         // Its completer drops, resolving its token with `Disconnected`.
         if let Some(old) = buf.pop_front()
             && let Some(persist) = stash.persist
@@ -8628,6 +8628,34 @@ mod tests {
             "the refused one has no number"
         );
         assert_eq!(next_seq, 9);
+    }
+
+    /// A limit of 0 holds nothing, even with `delete_oldest`, which could
+    /// otherwise keep the newest publish by evicting an empty front.
+    #[test]
+    fn test_buffer_limit_of_zero_holds_nothing() {
+        let store = mem_store();
+        let persist = Persist::Inline(store.clone());
+        for delete_oldest in [false, true] {
+            let cfg = OfflineConfig {
+                send_while_disconnected: true,
+                max_buffered_msgs: 0,
+                delete_oldest,
+                ..OfflineConfig::default()
+            };
+            let mut buf = VecDeque::new();
+            let mut next_seq = 0;
+            let (mut tok, cmd) = publish_cmd("t", QoS::QoS1, Bytes::from_static(b"x"));
+            let mut stash = Stash {
+                persist: Some(&persist),
+                next_seq: &mut next_seq,
+                qos0: true,
+            };
+            buf_push(&mut buf, cmd, &cfg, &mut stash);
+            assert!(buf.is_empty(), "delete_oldest={delete_oldest}");
+            assert!(matches!(tok.try_wait(), Some(Err(Error::Disconnected))));
+            assert!(sorted_keys(&store).is_empty());
+        }
     }
 
     /// Without a store, or before it has been read, nothing is numbered or
