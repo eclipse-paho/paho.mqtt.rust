@@ -1221,13 +1221,34 @@ impl ConnectOptionsBuilder {
     /// replaces: user properties may repeat, even with the same name, and
     /// are kept in order. It is MQTT v5 only, and should be called after
     /// [`properties`](Self::properties), which replaces the whole
-    /// collection.
+    /// collection. To replace the value of one already set instead, use
+    /// [`insert_user`](Self::insert_user).
     pub fn user_property<K, V>(&mut self, key: K, val: V) -> &mut Self
     where
         K: Into<String>,
         V: Into<String>,
     {
         self.0.props.push_user(key, val);
+        self
+    }
+
+    /// Sets a user property to the CONNECT, replacing the value of one with the same
+    /// key.
+    ///
+    /// If a user property with `key` is already set, its value is replaced
+    /// in place; if not, `(key, val)` is added, as by
+    /// [`user_property`](Self::user_property). If more than one with `key`
+    /// is set, only the first is replaced. See
+    /// [`Properties::insert_user`](crate::Properties::insert_user). It is
+    /// MQTT v5 only, and should be called after
+    /// [`properties`](Self::properties), which replaces the whole
+    /// collection.
+    pub fn insert_user<K, V>(&mut self, key: K, val: V) -> &mut Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.0.props.insert_user(key, val);
         self
     }
 
@@ -2125,6 +2146,21 @@ mod tests {
         assert!(dbg.contains("\"me\""), "{dbg}");
         assert!(!dbg.contains("s3cret"), "{dbg}");
         assert!(dbg.ends_with("Some(30))"), "{dbg}");
+    }
+
+    /// `insert_user` replaces the value of a user property with the key, in
+    /// place, and adds one with a new key; `user_property` always adds.
+    #[test]
+    fn test_insert_user() {
+        let opts = ConnectOptionsBuilder::new_v5()
+            .user_property("a", "1")
+            .user_property("b", "2")
+            .insert_user("a", "3")
+            .insert_user("c", "4")
+            .user_property("c", "5")
+            .finalize();
+        let users: Vec<_> = opts.props.user_iter().collect();
+        assert_eq!(users, [("a", "3"), ("b", "2"), ("c", "4"), ("c", "5")]);
     }
 
     /// `insert_properties` merges: what a named setter set survives, a

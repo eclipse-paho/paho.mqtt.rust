@@ -673,13 +673,34 @@ impl MessageBuilder {
     /// user properties may repeat, even with the same name, and are kept in
     /// order. It is MQTT v5 only, and should be called after
     /// [`properties`](Self::properties), which replaces the whole
-    /// collection.
+    /// collection. To replace the value of one already set instead, use
+    /// [`insert_user`](Self::insert_user).
     pub fn user_property<K, V>(mut self, key: K, val: V) -> Self
     where
         K: Into<String>,
         V: Into<String>,
     {
         self.0.props.push_user(key, val);
+        self
+    }
+
+    /// Sets a user property to the message, replacing the value of one with the same
+    /// key.
+    ///
+    /// If a user property with `key` is already set, its value is replaced
+    /// in place; if not, `(key, val)` is added, as by
+    /// [`user_property`](Self::user_property). If more than one with `key`
+    /// is set, only the first is replaced. See
+    /// [`Properties::insert_user`](crate::Properties::insert_user). It is
+    /// MQTT v5 only, and should be called after
+    /// [`properties`](Self::properties), which replaces the whole
+    /// collection.
+    pub fn insert_user<K, V>(mut self, key: K, val: V) -> Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.0.props.insert_user(key, val);
         self
     }
 
@@ -964,6 +985,21 @@ mod tests {
 
         // `Display` uses the lossy form, so any message can be printed.
         assert_eq!(msg.to_string(), "test: ok\u{FFFD}no");
+    }
+
+    /// `insert_user` replaces the value of a user property with the key, in
+    /// place, and adds one with a new key.
+    #[test]
+    fn test_builder_insert_user() {
+        let msg = MessageBuilder::new()
+            .topic("t")
+            .user_property("a", "1")
+            .user_property("b", "2")
+            .insert_user("a", "3")
+            .insert_user("c", "4")
+            .finalize();
+        let users: Vec<_> = msg.properties().user_iter().collect();
+        assert_eq!(users, [("a", "3"), ("b", "2"), ("c", "4")]);
     }
 
     /// `insert_properties` merges into what the named setters set, where

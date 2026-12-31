@@ -230,13 +230,34 @@ impl DisconnectOptionsBuilder {
     /// replaces: user properties may repeat, even with the same name, and
     /// are kept in order. It is MQTT v5 only, and should be called after
     /// [`properties`](Self::properties), which replaces the whole
-    /// collection.
+    /// collection. To replace the value of one already set instead, use
+    /// [`insert_user`](Self::insert_user).
     pub fn user_property<K, V>(&mut self, key: K, val: V) -> &mut Self
     where
         K: Into<String>,
         V: Into<String>,
     {
         self.0.props.push_user(key, val);
+        self
+    }
+
+    /// Sets a user property to the DISCONNECT, replacing the value of one with the same
+    /// key.
+    ///
+    /// If a user property with `key` is already set, its value is replaced
+    /// in place; if not, `(key, val)` is added, as by
+    /// [`user_property`](Self::user_property). If more than one with `key`
+    /// is set, only the first is replaced. See
+    /// [`Properties::insert_user`](crate::Properties::insert_user). It is
+    /// MQTT v5 only, and should be called after
+    /// [`properties`](Self::properties), which replaces the whole
+    /// collection.
+    pub fn insert_user<K, V>(&mut self, key: K, val: V) -> &mut Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.0.props.insert_user(key, val);
         self
     }
 
@@ -524,6 +545,21 @@ mod tests {
         assert_eq!(opts.props.get_reason_string().as_deref(), Some("bye"));
         assert_eq!(opts.props.len(), 2);
         assert!(opts.props.is_valid());
+    }
+
+    /// `insert_user` replaces the value of a user property with the key, in
+    /// place, and adds one with a new key.
+    #[test]
+    fn test_insert_user() {
+        let opts = DisconnectOptionsBuilder::new()
+            .user_property("a", "1")
+            .reason_string("bye")
+            .insert_user("a", "2")
+            .insert_user("b", "3")
+            .finalize();
+        let users: Vec<_> = opts.props.user_iter().collect();
+        assert_eq!(users, [("a", "2"), ("b", "3")]);
+        assert_eq!(opts.props.len(), 3);
     }
 
     /// `insert_properties` merges into what the named setters set, rather

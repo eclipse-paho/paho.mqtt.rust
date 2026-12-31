@@ -1214,6 +1214,29 @@ impl Properties {
         self.user_iter().any(|(k, _)| k == key)
     }
 
+    /// How many user properties with the given `key` the list holds.
+    ///
+    /// Keys are not unique (§3.3.2.3.7), so this may be more than one. It
+    /// matches on the key only, as [`contains_user`](Self::contains_user)
+    /// does; [`count`](Self::count) with [`PropertyId::UserProperty`]
+    /// counts them whatever their key.
+    ///
+    /// ```
+    /// use paho_mqtt_codec::Properties;
+    ///
+    /// let mut props = Properties::new();
+    /// props.push_user("tag", "a");
+    /// props.push_user("trace-id", "abc123");
+    /// props.push_user("tag", "b");
+    ///
+    /// assert_eq!(props.count_user("tag"), 2);
+    /// assert_eq!(props.count_user("trace-id"), 1);
+    /// assert_eq!(props.count_user("span-id"), 0);
+    /// ```
+    pub fn count_user(&self, key: &str) -> usize {
+        self.user_iter().filter(|(k, _)| *k == key).count()
+    }
+
     /// Returns the value of the first user property with the given `key`, or
     /// `None`.
     ///
@@ -4472,6 +4495,22 @@ mod tests {
         p.clear();
         assert!(!p.contains(PropertyId::UserProperty));
         assert_eq!(p.count(PropertyId::UserProperty), 0);
+    }
+
+    /// `count_user` counts each user property with the key, and only those:
+    /// not values, and not other properties.
+    #[test]
+    fn test_count_user() {
+        let mut p = three_users();
+        assert_eq!(p.count_user("a"), 2);
+        assert_eq!(p.count_user("b"), 1);
+        assert_eq!(p.count_user("nope"), 0);
+        assert_eq!(p.count_user("1"), 0, "a value is not a key");
+        assert_eq!(p.count(PropertyId::UserProperty), 3);
+
+        p.remove_user("a");
+        assert_eq!(p.count_user("a"), 0);
+        assert_eq!(Properties::new().count_user("a"), 0);
     }
 
     /// `contains_user` keys off the key, agrees with `get_user`, and counts
