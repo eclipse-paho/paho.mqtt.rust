@@ -173,8 +173,10 @@ impl Client {
     /// Returns a `DeliveryToken` immediately if the message was accepted, or
     /// [`Error::Publish`] — which carries both the
     /// cause and the message itself, so it can be sent again — if the
-    /// client's command channel is closed or the message needs a protocol
-    /// version the connection is not using.
+    /// client's command channel is closed, the message needs a protocol
+    /// version the connection is not using, or it fails
+    /// [`Message::check`]. The causes are those of
+    /// [`AsyncClient::try_publish`](crate::AsyncClient::try_publish).
     ///
     /// `msg` is a [`Message`] or anything that converts into one, such as a
     /// [`MessageBuilder`](crate::MessageBuilder) without `finalize()`.

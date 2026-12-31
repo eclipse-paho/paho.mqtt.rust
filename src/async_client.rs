@@ -875,10 +875,16 @@ impl AsyncClient {
     /// Note that [`publish`](Self::publish) fails its token with the *cause*
     /// alone, having taken the message.
     ///
-    /// A message carrying a Subscription Identifier is refused with
-    /// [`Error::InvalidArgument`] as the cause: a client may not send one
-    /// (MQTT-3.3.4-6). A message received from a subscription has them, so
-    /// one republished on must have them removed first:
+    /// The causes found before anything is queued are
+    /// [`Error::WrongMqttVersion`] for properties on a v3 connection, and
+    /// those of [`Message::check`], with [`Error::InvalidArgument`]: a topic
+    /// with a wildcard, an empty topic without a Topic Alias, or a property
+    /// a PUBLISH cannot carry.
+    ///
+    /// That includes a message carrying a Subscription Identifier: a client
+    /// may not send one (MQTT-3.3.4-6). A message received from a
+    /// subscription has them, so one republished on must have them removed
+    /// first:
     ///
     /// ```no_run
     /// # use paho_mqtt as mqtt;
@@ -898,20 +904,12 @@ impl AsyncClient {
             return Err(Error::Publish(Box::new(cause), Box::new(msg)));
         }
 
-        // A server puts Subscription Identifiers in the PUBLISH packets it
-        // sends; a client must not (MQTT-3.3.4-6), and the codec, which
-        // serves both sides, cannot tell which it is encoding for. A server
-        // that gets one disconnects with a Protocol Error. The likely way
-        // here is a received message published on unchanged.
-        if msg
-            .props
-            .contains(crate::PropertyId::SubscriptionIdentifier)
-        {
-            let cause = Error::InvalidArgument(
-                "a published message cannot carry a Subscription Identifier (MQTT-3.3.4-6); \
-                 remove it from a received message before publishing it on"
-                    .into(),
-            );
+        // The topic and the properties' context. That includes no
+        // Subscription Identifier: a server puts them in the PUBLISH packets
+        // it sends; a client must not (MQTT-3.3.4-6), and the codec, which
+        // serves both sides, cannot tell which it is encoding for, so a
+        // server that got one would disconnect with a Protocol Error.
+        if let Err(cause) = msg.check() {
             return Err(Error::Publish(Box::new(cause), Box::new(msg)));
         }
 
@@ -3580,6 +3578,44 @@ mod tests {
         // Without it, the message is accepted (and waits for a connection).
         msg.props.remove(crate::PropertyId::SubscriptionIdentifier);
         assert!(cli.try_publish(msg).is_ok());
+    }
+
+    /// A topic that isn't a topic name, or a property a PUBLISH can't carry,
+    /// is refused with the message handed back, where it used to fail the
+    /// token when the PUBLISH wouldn't encode. An empty topic passes with a
+    /// Topic Alias.
+    #[test]
+    fn test_try_publish_checks_the_message() {
+        let cli = AsyncClient::new(
+            CreateOptionsBuilder::new()
+                .server_uri("mqtt://localhost:1883")
+                .mqtt_version(MqttVersion::V5)
+                .finalize(),
+        )
+        .unwrap();
+        let refused = |msg: Message, what: &str| match cli.try_publish(msg.clone()) {
+            Err(Error::Publish(cause, back)) => {
+                assert!(
+                    matches!(&*cause, Error::InvalidArgument(m) if m.contains(what)),
+                    "{cause}"
+                );
+                assert_same(&back, &msg);
+            }
+            Ok(_) => panic!("{:?} should not have been queued", msg.topic),
+            Err(err) => panic!("expected the message back, got {err}"),
+        };
+
+        for topic in ["a/#", "a/+/b", "+", "a\0b"] {
+            refused(Message::new(topic, "x", QoS::QoS1), "topic name");
+        }
+        refused(Message::new("", "x", QoS::QoS1), "Topic Alias");
+        let mut msg = Message::new("a", "x", QoS::QoS1);
+        msg.props.push(crate::Property::ServerKeepAlive(10));
+        refused(msg, "PUBLISH cannot carry");
+
+        let mut aliased = Message::new("", "x", QoS::QoS1);
+        aliased.props.push(crate::Property::TopicAlias(1));
+        assert!(aliased.check().is_ok());
     }
 
     /// `publish` has taken the message, so its token reports the cause alone

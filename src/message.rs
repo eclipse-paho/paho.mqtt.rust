@@ -201,6 +201,68 @@ impl Message {
     pub fn dup(&self) -> bool {
         self.dup
     }
+
+    /// Checks the message for publishing, so that it can be tested before
+    /// it is published. [`AsyncClient::try_publish`] and the calls built on
+    /// it make the same checks, failing with the same error, wrapped in
+    /// [`Error::Publish`] with the message handed back.
+    ///
+    /// - The topic must be a topic name (MQTT-4.7.3-1): no wildcards (`+`,
+    ///   `#`), and no NUL (MQTT-1.5.4-2). It may be empty only with a Topic
+    ///   Alias property, which stands in for it (MQTT v5 §3.3.2.3.4).
+    /// - Each property must be one a PUBLISH may carry (§3.3.2.3); a Server
+    ///   Keep Alive, say, belongs to a CONNACK.
+    /// - It must not carry a Subscription Identifier. A server adds those to
+    ///   the messages it sends; a client must not (MQTT-3.3.4-6). A received
+    ///   message published on unchanged is the likely way to have one:
+    ///   remove it first.
+    ///
+    /// Each fails with [`Error::InvalidArgument`].
+    ///
+    /// The values of the properties aren't checked here: the client reports
+    /// an unusable Topic Alias as
+    /// [`ReasonCode::TopicAliasInvalid`](crate::ReasonCode::TopicAliasInvalid),
+    /// the code the specification gives it, which a check here would hide.
+    /// What depends on the connection is checked when publishing: that a v3
+    /// connection is given no properties, and the server's limits.
+    ///
+    /// A Will is a message too, but with rules of its own (it has no Topic
+    /// Alias, so its topic can never be empty, and it takes Will
+    /// properties); [`ConnectOptions::check`](crate::ConnectOptions::check)
+    /// checks it.
+    ///
+    /// [`AsyncClient::try_publish`]: crate::AsyncClient::try_publish
+    /// [`Error::Publish`]: crate::Error::Publish
+    /// [`Error::InvalidArgument`]: crate::Error::InvalidArgument
+    pub fn check(&self) -> Result<()> {
+        use crate::Error;
+        use paho_mqtt_codec::{PacketType, topic};
+
+        let t = &self.topic;
+        if t.contains('\0') || topic::has_wildcards(t) {
+            return Err(Error::InvalidArgument(format!(
+                "a topic name cannot hold a wildcard or a NUL (MQTT-4.7.3-1): {t:?}"
+            )));
+        }
+        if t.is_empty() && !self.props.contains(PropertyId::TopicAlias) {
+            return Err(Error::InvalidArgument(
+                "a message needs a topic, or a Topic Alias to stand in for one".into(),
+            ));
+        }
+        if self.props.check_context(PacketType::Publish).is_err() {
+            return Err(Error::InvalidArgument(
+                "the message properties hold one a PUBLISH cannot carry".into(),
+            ));
+        }
+        if self.props.contains(PropertyId::SubscriptionIdentifier) {
+            return Err(Error::InvalidArgument(
+                "a published message cannot carry a Subscription Identifier (MQTT-3.3.4-6); \
+                 remove it from a received message before publishing it on"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl From<PublishPacket> for Message {
@@ -628,6 +690,57 @@ impl From<MessageBuilder> for Option<Message> {
 mod tests {
     use super::*;
     use std::thread;
+
+    /// The topic must be a topic name, empty only with a Topic Alias; the
+    /// properties must be ones a PUBLISH carries, and not a Subscription
+    /// Identifier.
+    #[test]
+    fn test_check() {
+        use crate::{Error, Property};
+        let invalid = |msg: &Message, what: &str| matches!(msg.check(), Err(Error::InvalidArgument(ref m)) if m.contains(what));
+        let with = |topic: &str, props: Vec<Property>| {
+            let mut msg = Message::new(topic, "x", QoS::QoS1);
+            for p in props {
+                msg.props.push(p);
+            }
+            msg
+        };
+
+        assert!(Message::new("a/b", "x", QoS::QoS0).check().is_ok());
+        for topic in ["a/#", "#", "a/+", "a\0b"] {
+            assert!(invalid(&with(topic, vec![]), "topic name"), "{topic:?}");
+        }
+        assert!(invalid(&with("", vec![]), "Topic Alias"));
+        assert!(with("", vec![Property::TopicAlias(3)]).check().is_ok());
+
+        for prop in [
+            Property::ServerKeepAlive(1),
+            Property::SessionExpiryInterval(1),
+        ] {
+            assert!(
+                invalid(&with("a", vec![prop.clone()]), "PUBLISH cannot carry"),
+                "{prop:?}"
+            );
+        }
+        assert!(invalid(
+            &with("a", vec![Property::SubscriptionIdentifier(4)]),
+            "Subscription Identifier"
+        ));
+
+        // A PUBLISH's own properties pass, even with values the session
+        // judges (a Topic Alias of 0 is its to report).
+        let ok = with(
+            "a",
+            vec![
+                Property::MessageExpiryInterval(60),
+                Property::ContentType("text/plain".into()),
+                Property::ResponseTopic("r".into()),
+                Property::UserProperty("k".into(), "v".into()),
+                Property::TopicAlias(0),
+            ],
+        );
+        assert!(ok.check().is_ok());
+    }
 
     const TOPIC: &str = "test";
     const PAYLOAD: &[u8] = b"Hello world";
