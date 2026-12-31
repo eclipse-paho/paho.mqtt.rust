@@ -108,12 +108,14 @@ impl DisconnectOptions {
                 self.reason_code
             )));
         }
-        if !self.props.is_empty()
-            && !(self.props.is_valid() && self.props.check_context(PacketType::Disconnect).is_ok())
-        {
+        if !self.props.is_valid() {
             return Err(Error::InvalidArgument(
-                "the DISCONNECT properties hold one that packet cannot carry, or an invalid value"
-                    .into(),
+                "the DISCONNECT properties hold a value the specification does not allow".into(),
+            ));
+        }
+        if self.props.check_context(PacketType::Disconnect).is_err() {
+            return Err(Error::InvalidArgument(
+                "the DISCONNECT properties hold one a DISCONNECT cannot carry".into(),
             ));
         }
         Ok(())
