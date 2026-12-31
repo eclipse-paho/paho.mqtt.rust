@@ -225,36 +225,29 @@ impl TlsOptions {
         Self::default()
     }
 
-    /// Gets the path to the trust store.
+    /// Gets the path to the trust store, or `None` if none is set.
     ///
-    /// The fields of this struct are public, so new code can simply read
-    /// [`trust_store`](Self::trust_store). This accessor is kept for
-    /// compatibility with the v1.x `SslOptions` API, and clones the value
-    /// as that one did. As there, a path that isn't set is empty; the field
-    /// is `None`.
-    pub fn trust_store(&self) -> PathBuf {
-        self.trust_store.clone().unwrap_or_default()
+    /// Like the other getters, it borrows from the options rather than
+    /// copying; v1.x's returned an owned `PathBuf`, empty when not set.
+    /// Call `.map(Path::to_path_buf)` for one to keep.
+    pub fn trust_store(&self) -> Option<&Path> {
+        self.trust_store.as_deref()
     }
 
-    /// Gets the path to the key store, empty if none is set.
-    ///
-    /// See [`trust_store`](Self::trust_store) on why this clones.
-    pub fn key_store(&self) -> PathBuf {
-        self.key_store.clone().unwrap_or_default()
+    /// Gets the path to the key store, or `None` if none is set.
+    pub fn key_store(&self) -> Option<&Path> {
+        self.key_store.as_deref()
     }
 
-    /// Gets the path to the private key, empty if none is set.
-    ///
-    /// See [`trust_store`](Self::trust_store) on why this clones.
-    pub fn private_key(&self) -> PathBuf {
-        self.private_key.clone().unwrap_or_default()
+    /// Gets the path to the private key, or `None` if none is set.
+    pub fn private_key(&self) -> Option<&Path> {
+        self.private_key.as_deref()
     }
 
-    /// Gets the list of enabled cipher suites.
-    ///
-    /// See [`trust_store`](Self::trust_store) on why this clones.
-    pub fn enabled_cipher_suites(&self) -> String {
-        self.enabled_cipher_suites.clone()
+    /// Gets the list of enabled cipher suites, empty for the backend's
+    /// defaults.
+    pub fn enabled_cipher_suites(&self) -> &str {
+        &self.enabled_cipher_suites
     }
 
     /// Gets whether the server's certificate chain is verified.
@@ -262,12 +255,10 @@ impl TlsOptions {
         self.enable_server_cert_auth
     }
 
-    /// Gets the path to a directory of trusted certificates, empty if none
-    /// is set.
-    ///
-    /// See [`trust_store`](Self::trust_store) on why this clones.
-    pub fn ca_path(&self) -> PathBuf {
-        self.ca_path.clone().unwrap_or_default()
+    /// Gets the path to a directory of trusted certificates, or `None` if
+    /// none is set.
+    pub fn ca_path(&self) -> Option<&Path> {
+        self.ca_path.as_deref()
     }
 
     /// Gets whether the platform's default trust store is suppressed.
@@ -740,15 +731,15 @@ mod tests {
         assert!(refused(opts, "password"));
     }
 
-    /// The v1.x getters return an empty path for one that isn't set, as they
-    /// did, and the path for one that is.
+    /// The path getters borrow the field: `None` for a path that isn't set,
+    /// and the path for one that is.
     #[test]
-    fn test_path_getters_keep_their_v1_form() {
+    fn test_path_getters_borrow() {
         let opts = TlsOptions::default();
-        assert_eq!(opts.trust_store(), PathBuf::new());
-        assert_eq!(opts.key_store(), PathBuf::new());
-        assert_eq!(opts.private_key(), PathBuf::new());
-        assert_eq!(opts.ca_path(), PathBuf::new());
+        assert_eq!(opts.trust_store(), None);
+        assert_eq!(opts.key_store(), None);
+        assert_eq!(opts.private_key(), None);
+        assert_eq!(opts.ca_path(), None);
 
         let opts = TlsOptionsBuilder::new()
             .trust_store("/ca.crt")
@@ -756,10 +747,10 @@ mod tests {
             .private_key("/k.pem")
             .ca_path("/certs")
             .finalize();
-        assert_eq!(opts.trust_store(), PathBuf::from("/ca.crt"));
-        assert_eq!(opts.key_store(), PathBuf::from("/c.pem"));
-        assert_eq!(opts.private_key(), PathBuf::from("/k.pem"));
-        assert_eq!(opts.ca_path(), PathBuf::from("/certs"));
+        assert_eq!(opts.trust_store(), Some(Path::new("/ca.crt")));
+        assert_eq!(opts.key_store(), Some(Path::new("/c.pem")));
+        assert_eq!(opts.private_key(), Some(Path::new("/k.pem")));
+        assert_eq!(opts.ca_path(), Some(Path::new("/certs")));
     }
 
     /// ALPN names may be given as `&str` or `String`, as server URIs may.
@@ -786,18 +777,18 @@ mod tests {
     fn test_builder_conversions() {
         use crate::ConnectOptionsBuilder;
 
-        let tls = |o: &crate::ConnectOptions| o.tls.as_ref().unwrap().trust_store();
+        let tls = |o: &crate::ConnectOptions| o.tls.as_ref().unwrap().trust_store.clone();
         let opts = ConnectOptionsBuilder::new()
             .tls_options(TlsOptionsBuilder::new().trust_store("ca.crt"))
             .finalize();
-        assert_eq!(tls(&opts), PathBuf::from("ca.crt"));
+        assert_eq!(tls(&opts), Some(PathBuf::from("ca.crt")));
 
         let mut bld = TlsOptionsBuilder::new();
         bld.trust_store("ca.crt").alpn_protos(&["mqtt"]);
         let opts = ConnectOptionsBuilder::new()
             .tls_options(bld.clone())
             .finalize();
-        assert_eq!(tls(&opts), PathBuf::from("ca.crt"));
+        assert_eq!(tls(&opts), Some(PathBuf::from("ca.crt")));
 
         let owned: TlsOptions = bld.clone().into();
         let copied: TlsOptions = (&mut bld).into();
@@ -979,9 +970,8 @@ mod tests {
         assert!(empty.verify);
     }
 
-    // The accessors removed when the fields became public. They clone, as
-    // the v1.x ones did, so a call site that bound an owned value still
-    // compiles.
+    // The v1.x accessors, kept with the fields public. They borrow, where
+    // v1.x's returned owned values.
     #[test]
     fn test_accessors() {
         let opts = TlsOptionsBuilder::new()
@@ -995,11 +985,10 @@ mod tests {
             .alpn_protos(&["mqtt", "x-amzn-mqtt-ca"])
             .finalize();
 
-        let trust: PathBuf = opts.trust_store();
-        assert_eq!(PathBuf::from("ca.pem"), trust);
-        assert_eq!(PathBuf::from("client.pem"), opts.key_store());
-        assert_eq!(PathBuf::from("client.key"), opts.private_key());
-        assert_eq!(PathBuf::from("/etc/ssl/certs"), opts.ca_path());
+        assert_eq!(Some(Path::new("ca.pem")), opts.trust_store());
+        assert_eq!(Some(Path::new("client.pem")), opts.key_store());
+        assert_eq!(Some(Path::new("client.key")), opts.private_key());
+        assert_eq!(Some(Path::new("/etc/ssl/certs")), opts.ca_path());
         assert_eq!("TLS13_AES_128_GCM_SHA256", opts.enabled_cipher_suites());
         assert!(!opts.enable_server_cert_auth());
         assert!(opts.is_default_trust_store_disabled());
