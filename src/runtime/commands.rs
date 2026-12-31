@@ -332,13 +332,13 @@ pub(crate) struct ConnectParams {
     /// HTTP headers included in the WebSocket upgrade request.
     #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
     pub http_headers: HashMap<String, String>,
-    /// Proxy to tunnel a `tcp://` or `ws://` connection through; empty for a
-    /// direct one.
-    pub http_proxy: String,
-    /// Proxy to tunnel an `ssl://` or `wss://` connection through; empty for
+    /// Proxy to tunnel a `tcp://` or `ws://` connection through; `None` for
     /// a direct one.
+    pub http_proxy: Option<String>,
+    /// Proxy to tunnel an `ssl://` or `wss://` connection through; `None`
+    /// for a direct one.
     #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
-    pub https_proxy: String,
+    pub https_proxy: Option<String>,
     /// Whether the event loop should automatically reconnect on session loss.
     pub auto_reconnect: bool,
     /// Minimum backoff interval between reconnect attempts.
@@ -758,9 +758,9 @@ mod tests {
             tls_build_lock: Default::default(),
             #[cfg(any(feature = "websocket", feature = "smol-websocket"))]
             http_headers: HashMap::new(),
-            http_proxy: String::new(),
+            http_proxy: None,
             #[cfg(any(feature = "tls", feature = "openssl", feature = "smol-tls"))]
-            https_proxy: String::new(),
+            https_proxy: None,
             auto_reconnect: false,
             min_retry_interval: Duration::ZERO,
             max_retry_interval: Duration::ZERO,

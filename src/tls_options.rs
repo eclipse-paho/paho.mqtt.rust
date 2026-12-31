@@ -108,16 +108,20 @@ pub type SslVersion = TlsVersion;
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct TlsOptions {
-    /// File name of the trust store.
-    pub trust_store: PathBuf,
-    /// File name of the client's certificate chain, leaf first; see
+    /// File name of the trust store, if any.
+    ///
+    /// This and the other file names, and the password, are `None` when not
+    /// set. [`check`](Self::check) refuses `Some` holding an empty value;
+    /// the builder's setters turn an empty one into `None`.
+    pub trust_store: Option<PathBuf>,
+    /// File name of the client's certificate chain, leaf first, if any; see
     /// [`TlsOptionsBuilder::key_store`].
-    pub key_store: PathBuf,
+    pub key_store: Option<PathBuf>,
     /// File name for the private key, if not in key store.
-    pub private_key: PathBuf,
+    pub private_key: Option<PathBuf>,
     /// Password for the private key, if any; see
     /// [`TlsOptionsBuilder::private_key_password`].
-    pub private_key_password: String,
+    pub private_key_password: Option<String>,
     /// The cipher suites the client offers, empty for the backend's
     /// defaults; see [`TlsOptionsBuilder::enabled_cipher_suites`].
     pub enabled_cipher_suites: String,
@@ -142,7 +146,7 @@ pub struct TlsOptions {
     pub verify: bool,
     /// A directory of CA certificates, if specified; see
     /// [`TlsOptionsBuilder::ca_path`].
-    pub ca_path: PathBuf,
+    pub ca_path: Option<PathBuf>,
     /// The TLS error callback.
     ///
     /// Called with the error whenever a connection attempt fails with
@@ -195,15 +199,15 @@ impl Default for TlsOptions {
     /// field added later cannot default to something unsafe by omission.
     fn default() -> Self {
         Self {
-            trust_store: PathBuf::new(),
-            key_store: PathBuf::new(),
-            private_key: PathBuf::new(),
-            private_key_password: String::new(),
+            trust_store: None,
+            key_store: None,
+            private_key: None,
+            private_key_password: None,
             enabled_cipher_suites: String::new(),
             enable_server_cert_auth: true,
             version: TlsVersion::Default,
             verify: true,
-            ca_path: PathBuf::new(),
+            ca_path: None,
             #[cfg(any(feature = "tokio", feature = "smol"))]
             on_tls_error: None,
             disable_default_trust_store: false,
@@ -226,23 +230,24 @@ impl TlsOptions {
     /// The fields of this struct are public, so new code can simply read
     /// [`trust_store`](Self::trust_store). This accessor is kept for
     /// compatibility with the v1.x `SslOptions` API, and clones the value
-    /// as that one did.
+    /// as that one did. As there, a path that isn't set is empty; the field
+    /// is `None`.
     pub fn trust_store(&self) -> PathBuf {
-        self.trust_store.clone()
+        self.trust_store.clone().unwrap_or_default()
     }
 
-    /// Gets the path to the key store.
+    /// Gets the path to the key store, empty if none is set.
     ///
     /// See [`trust_store`](Self::trust_store) on why this clones.
     pub fn key_store(&self) -> PathBuf {
-        self.key_store.clone()
+        self.key_store.clone().unwrap_or_default()
     }
 
-    /// Gets the path to the private key.
+    /// Gets the path to the private key, empty if none is set.
     ///
     /// See [`trust_store`](Self::trust_store) on why this clones.
     pub fn private_key(&self) -> PathBuf {
-        self.private_key.clone()
+        self.private_key.clone().unwrap_or_default()
     }
 
     /// Gets the list of enabled cipher suites.
@@ -257,11 +262,12 @@ impl TlsOptions {
         self.enable_server_cert_auth
     }
 
-    /// Gets the path to a directory of trusted certificates.
+    /// Gets the path to a directory of trusted certificates, empty if none
+    /// is set.
     ///
     /// See [`trust_store`](Self::trust_store) on why this clones.
     pub fn ca_path(&self) -> PathBuf {
-        self.ca_path.clone()
+        self.ca_path.clone().unwrap_or_default()
     }
 
     /// Gets whether the platform's default trust store is suppressed.
@@ -284,6 +290,8 @@ impl TlsOptions {
     /// [`Error::InvalidArgument`](crate::Error::InvalidArgument), rather than
     /// each connection attempt failing, or the option being ignored:
     ///
+    /// - a file name or password set to an empty value (`Some` of an empty
+    ///   path or string), which names nothing: leave it `None` instead;
     /// - a `private_key` without the `key_store` holding the certificate it
     ///   belongs to, which the TLS backends would otherwise pass over in
     ///   silence and connect without a client certificate;
@@ -297,7 +305,29 @@ impl TlsOptions {
     /// renewed ones, and a file that can't be read fails that attempt.
     pub fn check(&self) -> crate::Result<()> {
         use crate::Error;
-        if !self.private_key.as_os_str().is_empty() && self.key_store.as_os_str().is_empty() {
+        for (name, path) in [
+            ("trust_store", &self.trust_store),
+            ("key_store", &self.key_store),
+            ("private_key", &self.private_key),
+            ("ca_path", &self.ca_path),
+        ] {
+            if path.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+                return Err(Error::InvalidArgument(format!(
+                    "the TLS option {name} is set to an empty path; leave it None instead"
+                )));
+            }
+        }
+        if self
+            .private_key_password
+            .as_ref()
+            .is_some_and(String::is_empty)
+        {
+            return Err(Error::InvalidArgument(
+                "the TLS private key password is set to an empty string; leave it None instead"
+                    .into(),
+            ));
+        }
+        if self.private_key.is_some() && self.key_store.is_none() {
             return Err(Error::InvalidArgument(
                 "TLS options name a private key but no key store (client certificate) for it"
                     .into(),
@@ -340,16 +370,12 @@ impl fmt::Debug for TlsOptions {
             disable_default_trust_store,
             protos,
         } = self;
-        let password: &dyn fmt::Debug = if private_key_password.is_empty() {
-            private_key_password
-        } else {
-            &Redacted
-        };
+        let password = private_key_password.as_ref().map(|_| Redacted);
         f.debug_struct("TlsOptions")
             .field("trust_store", trust_store)
             .field("key_store", key_store)
             .field("private_key", private_key)
-            .field("private_key_password", password)
+            .field("private_key_password", &password)
             .field("enabled_cipher_suites", enabled_cipher_suites)
             .field("enable_server_cert_auth", enable_server_cert_auth)
             .field("version", version)
@@ -364,6 +390,12 @@ impl fmt::Debug for TlsOptions {
 /////////////////////////////////////////////////////////////////////////////
 //                              Builder
 /////////////////////////////////////////////////////////////////////////////
+
+/// A path a setter was given, or `None` for an empty one, which names no
+/// file: v1.x took an empty value as not set, and still does.
+fn non_empty_path(path: &Path) -> Option<PathBuf> {
+    (!path.as_os_str().is_empty()).then(|| path.to_path_buf())
+}
 
 /// Builder to create TLS options.
 ///
@@ -400,7 +432,7 @@ impl TlsOptionsBuilder {
     where
         P: AsRef<Path>,
     {
-        self.0.trust_store = trust_store.as_ref().into();
+        self.0.trust_store = non_empty_path(trust_store.as_ref());
         self
     }
 
@@ -418,7 +450,7 @@ impl TlsOptionsBuilder {
     where
         P: AsRef<Path>,
     {
-        self.0.key_store = key_store.as_ref().into();
+        self.0.key_store = non_empty_path(key_store.as_ref());
         self
     }
 
@@ -432,7 +464,7 @@ impl TlsOptionsBuilder {
     where
         P: AsRef<Path>,
     {
-        self.0.private_key = private_key.as_ref().into();
+        self.0.private_key = non_empty_path(private_key.as_ref());
         self
     }
 
@@ -450,7 +482,8 @@ impl TlsOptionsBuilder {
     where
         S: Into<String>,
     {
-        self.0.private_key_password = private_key_password.into();
+        let password = private_key_password.into();
+        self.0.private_key_password = (!password.is_empty()).then_some(password);
         self
     }
 
@@ -540,7 +573,7 @@ impl TlsOptionsBuilder {
     where
         P: AsRef<Path>,
     {
-        self.0.ca_path = ca_path.as_ref().into();
+        self.0.ca_path = non_empty_path(ca_path.as_ref());
         self
     }
 
@@ -665,6 +698,70 @@ mod tests {
     /// A builder, or a chain of its setters, can be given wherever TLS
     /// options are taken, without `finalize()`, and converts to the same
     /// options.
+    /// A file name or password set to an empty value names nothing, so
+    /// `check` refuses it; `None` is how to leave one out. The setters turn
+    /// an empty value into `None`, as v1.x took an empty one as not set.
+    #[test]
+    fn test_empty_values_are_none_and_refused() {
+        use crate::Error;
+        let opts = TlsOptionsBuilder::new()
+            .trust_store("")
+            .key_store("")
+            .private_key("")
+            .private_key_password("")
+            .ca_path("")
+            .finalize();
+        assert_eq!(opts.trust_store, None);
+        assert_eq!(opts.key_store, None);
+        assert_eq!(opts.private_key, None);
+        assert_eq!(opts.private_key_password, None);
+        assert_eq!(opts.ca_path, None);
+        assert!(opts.check().is_ok());
+
+        let refused = |opts: TlsOptions, what: &str| matches!(opts.check(), Err(Error::InvalidArgument(m)) if m.contains(what));
+        let empty = Some(PathBuf::new());
+        for (name, set) in [
+            (
+                "trust_store",
+                (|o: &mut TlsOptions, p| o.trust_store = p) as fn(&mut TlsOptions, Option<PathBuf>),
+            ),
+            ("key_store", |o, p| o.key_store = p),
+            ("private_key", |o, p| o.private_key = p),
+            ("ca_path", |o, p| o.ca_path = p),
+        ] {
+            let mut opts = TlsOptions::default();
+            set(&mut opts, empty.clone());
+            assert!(refused(opts, name), "{name}");
+        }
+        let opts = TlsOptions {
+            private_key_password: Some(String::new()),
+            ..TlsOptions::default()
+        };
+        assert!(refused(opts, "password"));
+    }
+
+    /// The v1.x getters return an empty path for one that isn't set, as they
+    /// did, and the path for one that is.
+    #[test]
+    fn test_path_getters_keep_their_v1_form() {
+        let opts = TlsOptions::default();
+        assert_eq!(opts.trust_store(), PathBuf::new());
+        assert_eq!(opts.key_store(), PathBuf::new());
+        assert_eq!(opts.private_key(), PathBuf::new());
+        assert_eq!(opts.ca_path(), PathBuf::new());
+
+        let opts = TlsOptionsBuilder::new()
+            .trust_store("/ca.crt")
+            .key_store("/c.pem")
+            .private_key("/k.pem")
+            .ca_path("/certs")
+            .finalize();
+        assert_eq!(opts.trust_store(), PathBuf::from("/ca.crt"));
+        assert_eq!(opts.key_store(), PathBuf::from("/c.pem"));
+        assert_eq!(opts.private_key(), PathBuf::from("/k.pem"));
+        assert_eq!(opts.ca_path(), PathBuf::from("/certs"));
+    }
+
     /// ALPN names may be given as `&str` or `String`, as server URIs may.
     #[test]
     fn test_alpn_protos_takes_any_str() {
@@ -799,7 +896,7 @@ mod tests {
         let opts = TlsOptionsBuilder::new().trust_store("/ca.crt").finalize();
         assert!(opts.enable_server_cert_auth);
         assert!(opts.verify);
-        assert_eq!(opts.trust_store, PathBuf::from("/ca.crt"));
+        assert_eq!(opts.trust_store, Some(PathBuf::from("/ca.crt")));
     }
 
     /// The two switches are independent: waiving the name check keeps the
@@ -822,13 +919,13 @@ mod tests {
     #[test]
     fn test_default_leaves_every_other_field_empty() {
         let opts = TlsOptions::default();
-        assert_eq!(opts.trust_store, PathBuf::new());
-        assert_eq!(opts.key_store, PathBuf::new());
-        assert_eq!(opts.private_key, PathBuf::new());
-        assert!(opts.private_key_password.is_empty());
+        assert_eq!(opts.trust_store, None);
+        assert_eq!(opts.key_store, None);
+        assert_eq!(opts.private_key, None);
+        assert!(opts.private_key_password.is_none());
         assert!(opts.enabled_cipher_suites.is_empty());
         assert_eq!(opts.version, TlsVersion::Default);
-        assert_eq!(opts.ca_path, PathBuf::new());
+        assert_eq!(opts.ca_path, None);
         #[cfg(any(feature = "tokio", feature = "smol"))]
         assert!(opts.on_tls_error.is_none());
         assert!(!opts.disable_default_trust_store);
@@ -855,8 +952,8 @@ mod tests {
 
         let back: TlsOptions =
             serde_json::from_str(&serde_json::to_string(&opts).unwrap()).unwrap();
-        assert_eq!(back.trust_store, PathBuf::from("/ca.crt"));
-        assert_eq!(back.key_store, PathBuf::from("/client.pem"));
+        assert_eq!(back.trust_store, Some(PathBuf::from("/ca.crt")));
+        assert_eq!(back.key_store, Some(PathBuf::from("/client.pem")));
         assert!(back.enable_server_cert_auth);
         assert!(!back.verify);
         assert_eq!(back.protos, vec!["mqtt".to_string()]);
@@ -873,7 +970,7 @@ mod tests {
     #[test]
     fn test_serde_partial_input_keeps_verification_on() {
         let opts: TlsOptions = serde_json::from_str(r#"{"trust_store":"/ca.crt"}"#).unwrap();
-        assert_eq!(opts.trust_store, PathBuf::from("/ca.crt"));
+        assert_eq!(opts.trust_store, Some(PathBuf::from("/ca.crt")));
         assert!(opts.enable_server_cert_auth);
         assert!(opts.verify);
 

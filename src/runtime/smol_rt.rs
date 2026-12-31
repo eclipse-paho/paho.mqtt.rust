@@ -253,14 +253,14 @@ impl SmolReader {
 ///
 /// See [`super::proxy`]; the tunnel is transparent once established, so
 /// MQTT, a TLS handshake or a WebSocket upgrade runs over it unchanged.
-async fn tcp_maybe_proxied(proxy_uri: &str, host: &str, port: u16) -> Result<TcpStream> {
+async fn tcp_maybe_proxied(proxy_uri: Option<&str>, host: &str, port: u16) -> Result<TcpStream> {
     use super::proxy;
 
-    if proxy_uri.is_empty() {
+    let Some(proxy_uri) = proxy_uri else {
         let tcp = TcpStream::connect((host, port)).await?;
         tcp.set_nodelay(true)?;
         return Ok(tcp);
-    }
+    };
 
     let proxy = proxy::Proxy::parse(proxy_uri)?;
     let mut tcp = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
@@ -298,7 +298,7 @@ impl Backend for SmolBackend {
     async fn open(addr: &ServerAddr, p: &ConnectParams) -> Result<(Self::Reader, Self::Writer)> {
         let conn: Box<dyn Connection> = match addr {
             ServerAddr::Tcp { host, port } => Box::new(TcpConnection::new(
-                tcp_maybe_proxied(&p.http_proxy, host, *port).await?,
+                tcp_maybe_proxied(p.http_proxy.as_deref(), host, *port).await?,
             )),
             #[cfg(feature = "smol-tls")]
             ServerAddr::Tls { host, port } => {
@@ -308,7 +308,7 @@ impl Backend for SmolBackend {
                 let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
                     .map_err(|_| invalid_server_name(host))?
                     .to_owned();
-                let tcp = tcp_maybe_proxied(&p.https_proxy, host.as_str(), *port).await?;
+                let tcp = tcp_maybe_proxied(p.https_proxy.as_deref(), host.as_str(), *port).await?;
                 let tls_stream = connector
                     .connect(server_name, tcp)
                     .await
@@ -321,7 +321,7 @@ impl Backend for SmolBackend {
             ServerAddr::Ws { host, port, path } => {
                 let url = format!("ws://{}{}", super::commands::host_port(host, *port), path);
                 let request = build_ws_request(&url, &p.http_headers)?;
-                let tcp = tcp_maybe_proxied(&p.http_proxy, host.as_str(), *port).await?;
+                let tcp = tcp_maybe_proxied(p.http_proxy.as_deref(), host.as_str(), *port).await?;
                 let (ws, _) = async_tungstenite::client_async_with_config(
                     request,
                     tcp,
@@ -339,7 +339,7 @@ impl Backend for SmolBackend {
                 let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
                     .map_err(|_| invalid_server_name(host))?
                     .to_owned();
-                let tcp = tcp_maybe_proxied(&p.https_proxy, host.as_str(), *port).await?;
+                let tcp = tcp_maybe_proxied(p.https_proxy.as_deref(), host.as_str(), *port).await?;
                 let tls_stream = connector
                     .connect(server_name, tcp)
                     .await

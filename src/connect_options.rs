@@ -123,10 +123,13 @@ pub struct ConnectOptions {
     pub auth_handler: Option<AuthHandler>,
     /// HTTP headers for websocket connections
     pub http_headers: HashMap<String, String>,
-    /// The HTTP proxy for `tcp://` and `ws://` connections, if any
-    pub http_proxy: String,
-    /// The HTTP proxy for `ssl://` and `wss://` connections, if any
-    pub https_proxy: String,
+    /// The HTTP proxy for `tcp://` and `ws://` connections, if any.
+    /// [`check`](Self::check) refuses `Some` of an empty string; the
+    /// builder's setter turns an empty one into `None`.
+    pub http_proxy: Option<String>,
+    /// The HTTP proxy for `ssl://` and `wss://` connections, if any; as for
+    /// [`http_proxy`](Self::http_proxy).
+    pub https_proxy: Option<String>,
 }
 
 impl ConnectOptions {
@@ -263,6 +266,7 @@ impl ConnectOptions {
     /// - Advanced auth must be configured for both client and server.
     /// - With auto-reconnect on, `max_retry_interval` must be at least
     ///   `min_retry_interval`.
+    /// - A proxy, if set, must not be an empty string.
     /// - TLS options must pass [`TlsOptions::check`].
     /// - HTTP headers for a WebSocket connection must be valid HTTP. This is
     ///   checked only in a build with a WebSocket feature, since without one
@@ -277,6 +281,16 @@ impl ConnectOptions {
 
             if any_secure && !self.has_tls_options() {
                 return Err(Error::MissingTlsOptions);
+            }
+        }
+        for (name, proxy) in [
+            ("http_proxy", &self.http_proxy),
+            ("https_proxy", &self.https_proxy),
+        ] {
+            if proxy.as_ref().is_some_and(String::is_empty) {
+                return Err(Error::InvalidArgument(format!(
+                    "{name} is set to an empty string; leave it None for a direct connection"
+                )));
             }
         }
         if let Some(tls) = &self.tls {
@@ -515,8 +529,8 @@ impl Default for ConnectOptions {
             props: Properties::default(),
             auth_handler: None,
             http_headers: HashMap::new(),
-            http_proxy: String::new(),
-            https_proxy: String::new(),
+            http_proxy: None,
+            https_proxy: None,
         }
     }
 }
@@ -569,8 +583,8 @@ impl fmt::Debug for ConnectOptions {
                     .map(|k| (k, Redacted))
                     .collect::<HashMap<_, _>>(),
             )
-            .field("http_proxy", &redact_userinfo(http_proxy))
-            .field("https_proxy", &redact_userinfo(https_proxy))
+            .field("http_proxy", &http_proxy.as_deref().map(redact_userinfo))
+            .field("https_proxy", &https_proxy.as_deref().map(redact_userinfo))
             .finish()
     }
 }
@@ -1266,7 +1280,8 @@ impl ConnectOptionsBuilder {
     where
         S: Into<String>,
     {
-        self.0.http_proxy = proxy.into();
+        let proxy = proxy.into();
+        self.0.http_proxy = (!proxy.is_empty()).then_some(proxy);
         self
     }
 
@@ -1292,7 +1307,8 @@ impl ConnectOptionsBuilder {
     where
         S: Into<String>,
     {
-        self.0.https_proxy = proxy.into();
+        let proxy = proxy.into();
+        self.0.https_proxy = (!proxy.is_empty()).then_some(proxy);
         self
     }
 
@@ -1422,7 +1438,7 @@ mod tests {
             "http://<redacted>@proxy.example:3128",
             "<redacted>@proxy.example:3129",
             "password: Some(<redacted>)",
-            "private_key_password: <redacted>",
+            "private_key_password: Some(<redacted>)",
             "\"/client.key\"",
         ] {
             assert!(dbg.contains(shown), "{shown:?} not in {dbg}");
@@ -1430,11 +1446,11 @@ mod tests {
 
         let dbg = format!("{:?}", ConnectOptions::new());
         assert!(dbg.contains("password: None"), "{dbg}");
-        assert!(dbg.contains("http_proxy: \"\""), "{dbg}");
+        assert!(dbg.contains("http_proxy: None"), "{dbg}");
 
-        // An empty key password shows as empty, so a log tells the two apart.
+        // An unset key password shows as `None`, so a log tells the two apart.
         let dbg = format!("{:?}", TlsOptions::default());
-        assert!(dbg.contains("private_key_password: \"\""), "{dbg}");
+        assert!(dbg.contains("private_key_password: None"), "{dbg}");
     }
 
     #[test]
@@ -1484,6 +1500,38 @@ mod tests {
         assert_eq!(5, opts.mqtt_version_raw());
         assert!(!opts.clean_session());
         assert!(opts.clean_start());
+    }
+
+    /// An empty proxy is `None` from the builder, and refused by `check` if
+    /// written into the field directly.
+    #[test]
+    fn test_empty_proxy_is_none_and_refused() {
+        let opts = ConnectOptionsBuilder::new()
+            .http_proxy("")
+            .https_proxy("")
+            .finalize();
+        assert_eq!(opts.http_proxy, None);
+        assert_eq!(opts.https_proxy, None);
+        assert!(opts.check().is_ok());
+
+        let opts = ConnectOptionsBuilder::new()
+            .http_proxy("http://proxy:3128")
+            .finalize();
+        assert_eq!(opts.http_proxy.as_deref(), Some("http://proxy:3128"));
+
+        for https in [false, true] {
+            let mut opts = ConnectOptions::new();
+            if https {
+                opts.https_proxy = Some(String::new());
+            } else {
+                opts.http_proxy = Some(String::new());
+            }
+            let name = if https { "https_proxy" } else { "http_proxy" };
+            assert!(
+                matches!(opts.check(), Err(Error::InvalidArgument(ref m)) if m.contains(name)),
+                "{name}"
+            );
+        }
     }
 
     // Each server URI must parse; a bad one fails the check, as it would
@@ -1637,7 +1685,7 @@ mod tests {
         assert_eq!(back.server_uris.len(), 2);
         assert!(back.auto_reconnect);
         assert_eq!(back.min_retry_interval, Duration::from_secs(2));
-        assert_eq!(back.http_proxy, "http://proxy:8080");
+        assert_eq!(back.http_proxy.as_deref(), Some("http://proxy:8080"));
         assert_eq!(back.mqtt_version, opts.mqtt_version);
         assert!(back.auth_handler.is_none(), "a handler cannot be read back");
     }

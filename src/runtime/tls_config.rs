@@ -528,11 +528,11 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
     // The certificates the user named, in `trust_store` and `ca_path`.
     let mut named = Vec::new();
 
-    if !tls.trust_store.as_os_str().is_empty() {
-        for cert in read_pem_certs(&tls.trust_store)? {
+    if let Some(trust_store) = &tls.trust_store {
+        for cert in read_pem_certs(trust_store)? {
             root_store
                 .add(cert.clone())
-                .map_err(|e| bad_file_err(&tls.trust_store, e))?;
+                .map_err(|e| bad_file_err(trust_store, e))?;
             named.push(cert);
         }
     }
@@ -540,8 +540,8 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
     // ca_path: load every certificate in each file of the directory; pass
     // over unreadable and non-PEM files so that mixed-content directories
     // work, logging each, and damaged entries, keeping the rest of the file.
-    if !tls.ca_path.as_os_str().is_empty() {
-        for entry in std::fs::read_dir(&tls.ca_path).map_err(Error::Io)? {
+    if let Some(ca_path) = &tls.ca_path {
+        for entry in std::fs::read_dir(ca_path).map_err(Error::Io)? {
             let path = entry.map_err(Error::Io)?.path();
             if !path.is_file() {
                 continue;
@@ -643,13 +643,9 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
     };
 
     // ---- Client authentication ----
-    let mut config = if !tls.key_store.as_os_str().is_empty() {
-        let certs = read_pem_certs(&tls.key_store)?;
-        let key_path = if !tls.private_key.as_os_str().is_empty() {
-            &tls.private_key
-        } else {
-            &tls.key_store
-        };
+    let mut config = if let Some(key_store) = &tls.key_store {
+        let certs = read_pem_certs(key_store)?;
+        let key_path = tls.private_key.as_ref().unwrap_or(key_store);
         let key = read_pem_private_key(key_path)?;
 
         wants_client
@@ -774,8 +770,8 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
 
     // Explicit CA certificate file: every certificate in it, read by us so
     // that a missing file is an `Error::Io`, as it is with rustls.
-    if !tls.trust_store.as_os_str().is_empty() {
-        for cert in read_certs(&tls.trust_store)? {
+    if let Some(trust_store) = &tls.trust_store {
+        for cert in read_certs(trust_store)? {
             builder
                 .cert_store_mut()
                 .add_cert(cert)
@@ -786,8 +782,8 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
     // CA certificate directory — load every certificate in each PEM file,
     // as the rustls backend does (a bundle holds several); skip non-PEM
     // files, logging each.
-    if !tls.ca_path.as_os_str().is_empty() {
-        for entry in std::fs::read_dir(&tls.ca_path).map_err(Error::Io)? {
+    if let Some(ca_path) = &tls.ca_path {
+        for entry in std::fs::read_dir(ca_path).map_err(Error::Io)? {
             let path = entry.map_err(Error::Io)?.path();
             if !path.is_file() {
                 continue;
@@ -858,8 +854,8 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
     // by OpenSSL from a path: OpenSSL's own loader sends only the first
     // certificate of the chain, and prompts on the terminal for the
     // password of an encrypted key that has none set.
-    if !tls.key_store.as_os_str().is_empty() {
-        let mut certs = read_certs(&tls.key_store)?.into_iter();
+    if let Some(key_store) = &tls.key_store {
+        let mut certs = read_certs(key_store)?.into_iter();
         if let Some(leaf) = certs.next() {
             builder.set_certificate(&leaf).map_err(config_err)?;
         }
@@ -869,12 +865,8 @@ pub(crate) fn make_openssl_config(tls: &crate::TlsOptions) -> Result<openssl::ss
             builder.add_extra_chain_cert(cert).map_err(config_err)?;
         }
 
-        let key_path = if !tls.private_key.as_os_str().is_empty() {
-            &tls.private_key
-        } else {
-            &tls.key_store
-        };
-        let key = read_private_key(key_path, &tls.private_key_password)?;
+        let key_path = tls.private_key.as_ref().unwrap_or(key_store);
+        let key = read_private_key(key_path, tls.private_key_password.as_deref().unwrap_or(""))?;
         // OpenSSL refuses a key of the certificate's type that doesn't match
         // it, but files a key of another type in a slot of its own; only
         // `check_private_key` catches that one, as "no certificate assigned".

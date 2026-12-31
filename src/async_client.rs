@@ -622,10 +622,8 @@ impl AsyncClient {
         // A proxy URI is otherwise read only when a connection is opened, so
         // a bad one would fail every attempt — auto-reconnect's included —
         // rather than this call.
-        for uri in [&opts.http_proxy, &opts.https_proxy] {
-            if !uri.is_empty() {
-                crate::runtime::proxy::Proxy::parse(uri)?;
-            }
+        for uri in [&opts.http_proxy, &opts.https_proxy].into_iter().flatten() {
+            crate::runtime::proxy::Proxy::parse(uri)?;
         }
 
         let keep_alive_secs = opts.keep_alive_secs();
