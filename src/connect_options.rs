@@ -1312,6 +1312,19 @@ impl From<&mut ConnectOptionsBuilder> for Option<ConnectOptions> {
     }
 }
 
+/// Lets a builder be given by value for the optional options that
+/// `connect()` takes, on the async and the blocking client: one held in a
+/// variable, `cli.connect(builder)`, which moves rather than copies, or one
+/// with no setters called, `cli.connect(ConnectOptionsBuilder::new_v5())`.
+///
+/// It builds the options as [`finalize`](ConnectOptionsBuilder::finalize)
+/// does, so a Will Delay Interval set on the builder goes into the Will.
+impl From<ConnectOptionsBuilder> for Option<ConnectOptions> {
+    fn from(builder: ConnectOptionsBuilder) -> Self {
+        Some(builder.into())
+    }
+}
+
 /////////////////////////////////////////////////////////////////////////////
 //                              Unit Tests
 /////////////////////////////////////////////////////////////////////////////
@@ -1988,6 +2001,24 @@ mod tests {
         .expect("Some");
         assert_eq!(opts.keep_alive_interval, Duration::from_secs(5));
         assert_eq!(opts.props.get_session_expiry_interval(), Some(120));
+
+        // A builder by value, as `connect()` takes it: one with no setters
+        // called, and one held in a variable, which moves.
+        let opts = take(ConnectOptionsBuilder::new_v5()).expect("Some");
+        assert_eq!(opts.mqtt_version, Some(MqttVersion::V5));
+        let mut bld = ConnectOptionsBuilder::new_v5();
+        bld.clean_start(false);
+        assert!(!take(bld).expect("Some").clean_start());
+
+        // That builds the options as `finalize()` does, so a Will Delay
+        // Interval held by the builder goes into the Will.
+        let mut bld = ConnectOptionsBuilder::new_v5();
+        bld.will_delay_interval(30)
+            .will_message(Message::new("status/me", "gone", QoS::QoS1));
+        let opts = take(bld).expect("Some");
+        let will = opts.will.as_ref().expect("a Will");
+        assert_eq!(will.props.get_u32(PropertyId::WillDelayInterval), Some(30));
+        assert!(!opts.props.contains(PropertyId::WillDelayInterval));
 
         // The forms that worked before still do.
         assert!(take(None).is_none());

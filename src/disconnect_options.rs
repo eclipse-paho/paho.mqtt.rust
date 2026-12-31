@@ -313,6 +313,18 @@ impl From<&mut DisconnectOptionsBuilder> for Option<DisconnectOptions> {
     }
 }
 
+/// Lets a builder be given by value for the optional options that
+/// [`AsyncClient::disconnect`](crate::AsyncClient::disconnect) and
+/// [`Client::disconnect`](crate::Client::disconnect) take: one held in a
+/// variable, `cli.disconnect(builder)`, which moves rather than copies, or
+/// one with no setters called,
+/// `cli.disconnect(DisconnectOptionsBuilder::new())`.
+impl From<DisconnectOptionsBuilder> for Option<DisconnectOptions> {
+    fn from(builder: DisconnectOptionsBuilder) -> Self {
+        Some(builder.0)
+    }
+}
+
 /////////////////////////////////////////////////////////////////////////////
 //                              Unit Tests
 /////////////////////////////////////////////////////////////////////////////
@@ -519,6 +531,16 @@ mod tests {
         .expect("Some");
         assert_eq!(opts.reason_code, ReasonCode::DisconnectWithWillMessage);
         assert_eq!(opts.props.get_session_expiry_interval(), Some(60));
+
+        // A builder by value, as `disconnect()` takes it: one with no
+        // setters called, and one held in a variable, which moves.
+        let opts = take(DisconnectOptionsBuilder::new()).expect("Some");
+        assert_eq!(opts.reason_code, ReasonCode::NormalDisconnection);
+        let mut bld = DisconnectOptionsBuilder::new();
+        bld.publish_will_message().reason_string("bye");
+        let opts = take(bld).expect("Some");
+        assert_eq!(opts.reason_code, ReasonCode::DisconnectWithWillMessage);
+        assert_eq!(opts.props.get_reason_string().as_deref(), Some("bye"));
 
         // The forms that worked before still do.
         assert!(take(None).is_none());
