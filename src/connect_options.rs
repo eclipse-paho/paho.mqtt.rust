@@ -194,6 +194,37 @@ impl ConnectOptions {
         }
     }
 
+    /// Checks the Will the way the CONNECT encoder would. Its topic is a
+    /// topic name (MQTT-4.7.3-1, §3.1.3.3): not empty, since unlike a
+    /// PUBLISH it has no Topic Alias to stand in for it, with no wildcards,
+    /// and no NUL (MQTT-1.5.4-2). Its properties must have valid values and
+    /// be ones a Will may carry (v5 §3.1.3.2): a Topic Alias or a
+    /// Subscription Identifier, say, belongs to a PUBLISH, not a Will.
+    fn check_will(will: &Message) -> Result<()> {
+        let topic = &will.topic;
+        if topic.contains('\0') || paho_mqtt_codec::topic::validate_name(topic).is_err() {
+            return Err(Error::InvalidArgument(format!(
+                "the Will topic must be a topic name: not empty, with no wildcards \
+                 (MQTT-4.7.3-1): {topic:?}"
+            )));
+        }
+        if !will.props.is_valid() {
+            return Err(Error::InvalidArgument(
+                "the Will properties hold a value the specification does not allow".into(),
+            ));
+        }
+        if will
+            .props
+            .check_context(paho_mqtt_codec::PropertyContext::Will)
+            .is_err()
+        {
+            return Err(Error::InvalidArgument(
+                "the Will properties hold one a Will cannot carry".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Checks the options for values that cannot work, so that they can be
     /// tested before connecting. `connect()` makes the same checks, failing
     /// with the same error, before anything is sent.
@@ -209,7 +240,11 @@ impl ConnectOptions {
     /// - If you specify a secure URI ("tls://", "wss://", etc), you must
     ///   supply TLS options.
     /// - No v5 properties in a v3 connection.
-    /// - v5 properties, if present, must be valid
+    /// - v5 properties, if present, must be valid, and ones a CONNECT may
+    ///   carry.
+    /// - The Will, if any, must have a topic that is a valid topic name (not
+    ///   empty, no wildcards), and properties with valid values that a Will
+    ///   may carry.
     /// - Advanced auth must be configured for both client and server.
     /// - With auto-reconnect on, `max_retry_interval` must be at least
     ///   `min_retry_interval`.
@@ -272,13 +307,27 @@ impl ConnectOptions {
             ));
         }
 
-        // A property the specification does not allow would be refused when
-        // the CONNECT is encoded, failing the connect token; `check` is where
-        // a configuration mistake is supposed to surface.
+        // A property the specification does not allow, or one a CONNECT
+        // cannot carry (v5 §3.1.2.11), would be refused when the CONNECT is
+        // encoded, failing the connect token; `check` is where a
+        // configuration mistake is supposed to surface.
         if !self.props.is_valid() {
             return Err(Error::InvalidArgument(
                 "the connect properties hold a value the specification does not allow".into(),
             ));
+        }
+        if self
+            .props
+            .check_context(paho_mqtt_codec::PacketType::Connect)
+            .is_err()
+        {
+            return Err(Error::InvalidArgument(
+                "the connect properties hold one a CONNECT cannot carry".into(),
+            ));
+        }
+
+        if let Some(will) = &self.will {
+            Self::check_will(will)?;
         }
 
         // Enhanced authentication needs both halves: a method for the broker
@@ -1591,6 +1640,69 @@ mod tests {
         let mut good = Properties::new();
         good.try_push(Property::ReceiveMaximum(20)).unwrap();
         let opts = ConnectOptionsBuilder::new_v5().properties(good).finalize();
+        assert!(opts.check().is_ok());
+    }
+
+    /// A connect property a CONNECT can't carry is refused, as it is in the
+    /// disconnect properties.
+    #[test]
+    fn test_check_rejects_properties_out_of_context() {
+        let props = Properties::from(vec![Property::ContentType("text/plain".into())]);
+        let opts = ConnectOptionsBuilder::new_v5().properties(props).finalize();
+        assert!(
+            matches!(opts.check(), Err(Error::InvalidArgument(m)) if m.contains("CONNECT cannot carry"))
+        );
+    }
+
+    /// The Will is checked as the CONNECT encoder would check it: its topic
+    /// is a topic name, and its properties are valid ones a Will may carry.
+    #[test]
+    fn test_check_will() {
+        let check = |will: Message| {
+            ConnectOptionsBuilder::new_v5()
+                .will_message(will)
+                .finalize()
+                .check()
+        };
+        let will = |topic: &str, props: Vec<Property>| {
+            crate::MessageBuilder::new()
+                .topic(topic)
+                .payload("gone")
+                .properties(props)
+                .finalize()
+        };
+        let invalid = |res: Result<()>, what: &str| matches!(res, Err(Error::InvalidArgument(ref m)) if m.contains(what));
+
+        for topic in ["", "a/#", "a/+/b", "a\0b"] {
+            assert!(
+                invalid(check(will(topic, vec![])), "Will topic"),
+                "{topic:?}"
+            );
+        }
+        for prop in [Property::TopicAlias(1), Property::SubscriptionIdentifier(1)] {
+            assert!(
+                invalid(check(will("a", vec![prop.clone()])), "a Will cannot carry"),
+                "{prop:?}"
+            );
+        }
+        let mut props = Properties::new();
+        props.push(Property::MessageExpiryInterval(0));
+        props.push(Property::PayloadFormatIndicator(7));
+        let mut bad = will("a", vec![]);
+        bad.props = props;
+        assert!(invalid(check(bad), "a value"));
+
+        let good = vec![
+            Property::WillDelayInterval(10),
+            Property::MessageExpiryInterval(60),
+            Property::ContentType("text/plain".into()),
+            Property::UserProperty("k".into(), "v".into()),
+        ];
+        assert!(check(will("status/me", good)).is_ok());
+        // A v3 Will with a good topic and no properties passes.
+        let opts = ConnectOptionsBuilder::new_v3()
+            .will_message(will("status/me", vec![]))
+            .finalize();
         assert!(opts.check().is_ok());
     }
 

@@ -52,6 +52,7 @@ const QOS: mqtt::QoS = mqtt::QOS_1;
 fn add(args: &[f64]) -> f64 {
     args.iter().sum()
 }
+
 fn mult(args: &[f64]) -> f64 {
     args.iter().product()
 }
