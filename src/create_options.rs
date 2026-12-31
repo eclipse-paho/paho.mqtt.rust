@@ -351,6 +351,23 @@ impl CreateOptions {
         }
     }
 
+    /// Create a new set of create options for an MQTT v5 client with the
+    /// specified URL and Client ID.
+    ///
+    /// v5 is the default, so this is the same as [`new`](Self::new); it
+    /// names the version for code that wants to say so, as
+    /// [`ConnectOptions::new_v5`](crate::ConnectOptions::new_v5) does.
+    pub fn new_v5<U, C>(server_uri: U, client_id: C) -> Self
+    where
+        U: Into<String>,
+        C: Into<String>,
+    {
+        Self {
+            mqtt_version: MqttVersion::V5,
+            ..Self::new(server_uri, client_id)
+        }
+    }
+
     /// Gets the MQTT protocol version used when creating the client.
     ///
     /// This version is used by the client as the default when connecting.
@@ -494,6 +511,30 @@ impl From<CreateOptionsBuilder> for CreateOptions {
 
 /// Builder to construct client creation options.
 ///
+/// Unlike the connect, disconnect, subscribe, and TLS options builders,
+/// whose setters take `&mut self` and whose `finalize()` copies the options
+/// out, this one is consumed: each setter takes the builder and returns it,
+/// and [`finalize`](Self::finalize) and the `create_*` functions take it.
+/// That is because the options hold what can't be copied, the
+/// [`user_data`](Self::user_data) and a
+/// [`user_persistence`](Self::user_persistence) store, which belong to the
+/// one client made from them. A builder that is finished can't be used
+/// again, and the compiler says so.
+///
+/// To set an option only in some cases, assign the builder back:
+///
+/// ```
+/// use paho_mqtt as mqtt;
+///
+/// # let client_id: Option<&str> = Some("client1");
+/// let mut builder = mqtt::CreateOptionsBuilder::new().server_uri("mqtt://my_server:1883");
+/// if let Some(id) = client_id {
+///     builder = builder.client_id(id);
+/// }
+/// let opts = builder.finalize();
+/// # assert_eq!(opts.client_id, "client1");
+/// ```
+///
 /// # Examples
 ///
 /// ```
@@ -525,6 +566,18 @@ impl CreateOptionsBuilder {
     /// with; the connect options can still ask for a different one.
     pub fn new_v3() -> Self {
         Self::default().mqtt_version(MqttVersion::V3_1_1)
+    }
+
+    /// Creates a client create options builder for an MQTT v5 client.
+    ///
+    /// v5 is the default, so this is the same as [`new`](Self::new); it
+    /// names the version for code that wants to say so, as
+    /// [`ConnectOptionsBuilder::new_v5`](crate::ConnectOptionsBuilder::new_v5)
+    /// does. As with [`new_v3`](Self::new_v3), this is the version the
+    /// *client* is created with; the connect options can still ask for a
+    /// different one.
+    pub fn new_v5() -> Self {
+        Self::default().mqtt_version(MqttVersion::V5)
     }
 
     /// Sets the the URI to the MQTT broker.
@@ -1055,6 +1108,20 @@ mod tests {
             MqttVersion::V5,
             CreateOptionsBuilder::new().finalize().mqtt_version
         );
+    }
+
+    // The v5 counterparts name the default version, matching the connect
+    // options' `new_v5()`.
+    #[test]
+    fn test_new_v5() {
+        let opts = CreateOptions::new_v5("tcp://localhost:1883", "myid");
+        assert_eq!(MqttVersion::V5, opts.mqtt_version);
+        assert_eq!("tcp://localhost:1883", &opts.server_uri);
+        assert_eq!("myid", &opts.client_id);
+
+        let opts = CreateOptionsBuilder::new_v5().client_id("me").finalize();
+        assert_eq!(MqttVersion::V5, opts.mqtt_version);
+        assert_eq!("me", &opts.client_id);
     }
 
     // The accessors removed when the field became public.

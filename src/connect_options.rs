@@ -617,7 +617,10 @@ pub(crate) fn redact_userinfo(uri: &str) -> std::borrow::Cow<'_, str> {
 /// Besides the options, it holds a Will Delay Interval set with
 /// [`will_delay`](Self::will_delay), which is put into the Will when the
 /// options are built, so that it may be set before or after the Will.
-#[derive(Default, Clone)]
+///
+/// Its `Debug` output is that of [`ConnectOptions`], which leaves out the
+/// password and other secrets, followed by that Will Delay Interval.
+#[derive(Default, Clone, Debug)]
 pub struct ConnectOptionsBuilder(ConnectOptions, Option<u32>);
 
 impl ConnectOptionsBuilder {
@@ -1976,6 +1979,24 @@ mod tests {
             .will_delay_interval(30)
             .finalize();
         assert!(matches!(opts.check(), Err(Error::WrongMqttVersion)));
+    }
+
+    /// The builder's `Debug` is the options', with the password redacted,
+    /// and then the Will delay it holds.
+    #[test]
+    fn test_builder_debug_redacts_password() {
+        let mut bld = ConnectOptionsBuilder::new_v5();
+        bld.user_name("me")
+            .password("s3cret")
+            .will_delay_interval(30);
+        let dbg = format!("{bld:?}");
+        assert!(
+            dbg.starts_with("ConnectOptionsBuilder(ConnectOptions {"),
+            "{dbg}"
+        );
+        assert!(dbg.contains("\"me\""), "{dbg}");
+        assert!(!dbg.contains("s3cret"), "{dbg}");
+        assert!(dbg.ends_with("Some(30))"), "{dbg}");
     }
 
     #[test]
