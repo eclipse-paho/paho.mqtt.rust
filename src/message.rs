@@ -513,6 +513,10 @@ impl MessageBuilder {
 
     /// Sets the collection of properties for the message.
     ///
+    /// This replaces the whole collection, including any property a named
+    /// setter has set. To merge properties into those already set instead,
+    /// use [`insert_properties`](Self::insert_properties).
+    ///
     /// # Arguments
     ///
     /// `props` The collection of properties to include with the message:
@@ -525,6 +529,28 @@ impl MessageBuilder {
         P: Into<Properties>,
     {
         self.0.props = props.into();
+        self
+    }
+
+    /// Merges `props` into the properties already set, rather than
+    /// replacing them as [`properties`](Self::properties) does.
+    ///
+    /// Each property is added with
+    /// [`Properties::insert`](crate::Properties::insert): one that may
+    /// appear only once replaces any already there with the same
+    /// identifier, in its place, and a user property is added after those
+    /// already set. So, unlike `properties()`, it can come after the named
+    /// property setters without losing what they set.
+    ///
+    /// `props` takes what [`properties`](Self::properties) does. Like every
+    /// message property, these are MQTT v5 only.
+    pub fn insert_properties<P>(mut self, props: P) -> Self
+    where
+        P: Into<Properties>,
+    {
+        for prop in props.into() {
+            self.0.props.insert(prop);
+        }
         self
     }
 
@@ -934,6 +960,39 @@ mod tests {
 
         // `Display` uses the lossy form, so any message can be printed.
         assert_eq!(msg.to_string(), "test: ok\u{FFFD}no");
+    }
+
+    /// `insert_properties` merges into what the named setters set, where
+    /// `properties` would replace it.
+    #[test]
+    fn test_builder_insert_properties_merges() {
+        let msg = MessageBuilder::new()
+            .topic("t")
+            .content_type("text/plain")
+            .message_expiry(Duration::from_secs(30))
+            .insert_properties(vec![
+                Property::MessageExpiryInterval(60),
+                Property::ResponseTopic("r".into()),
+            ])
+            .finalize();
+        let ids: Vec<_> = msg.props.iter().map(Property::property_id).collect();
+        assert_eq!(
+            ids,
+            [
+                PropertyId::ContentType,
+                PropertyId::MessageExpiryInterval,
+                PropertyId::ResponseTopic
+            ]
+        );
+        assert_eq!(msg.props.get_message_expiry_interval(), Some(60));
+        assert_eq!(msg.props.get_content_type().as_deref(), Some("text/plain"));
+
+        let msg = MessageBuilder::new()
+            .topic("t")
+            .content_type("text/plain")
+            .properties(vec![Property::ResponseTopic("r".into())])
+            .finalize();
+        assert_eq!(msg.props.get_content_type(), None);
     }
 
     #[test]

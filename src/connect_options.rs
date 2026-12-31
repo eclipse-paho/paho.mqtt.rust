@@ -1014,6 +1014,10 @@ impl ConnectOptionsBuilder {
 
     /// Sets the collection of properties for the connections.
     ///
+    /// This replaces the whole collection, including any property a named
+    /// setter has set. To merge properties into those already set instead,
+    /// use [`insert_properties`](Self::insert_properties).
+    ///
     /// Properties are MQTT v5 only, and — unlike the v1.x client — setting
     /// them does not switch the options to v5. A non-empty collection on a v3
     /// connection fails the connect token with
@@ -1032,6 +1036,28 @@ impl ConnectOptionsBuilder {
         P: Into<Properties>,
     {
         self.0.props = props.into();
+        self
+    }
+
+    /// Merges `props` into the properties already set, rather than
+    /// replacing them as [`properties`](Self::properties) does.
+    ///
+    /// Each property is added with
+    /// [`Properties::insert`](crate::Properties::insert): one that may
+    /// appear only once replaces any already there with the same
+    /// identifier, in its place, and a user property is added after those
+    /// already set. So, unlike `properties()`, it can come after the named
+    /// property setters without losing what they set.
+    ///
+    /// `props` takes what [`properties`](Self::properties) does. Like every
+    /// connect property, these are MQTT v5 only.
+    pub fn insert_properties<P>(&mut self, props: P) -> &mut Self
+    where
+        P: Into<Properties>,
+    {
+        for prop in props.into() {
+            self.0.props.insert(prop);
+        }
         self
     }
 
@@ -2050,6 +2076,42 @@ mod tests {
         assert!(dbg.contains("\"me\""), "{dbg}");
         assert!(!dbg.contains("s3cret"), "{dbg}");
         assert!(dbg.ends_with("Some(30))"), "{dbg}");
+    }
+
+    /// `insert_properties` merges: what a named setter set survives, a
+    /// property allowed once replaces the one there in its place, and a user
+    /// property is added. `properties` still replaces the lot.
+    #[test]
+    fn test_insert_properties_merges() {
+        let mut bld = ConnectOptionsBuilder::new_v5();
+        bld.session_expiry_interval(10)
+            .receive_maximum(5)
+            .user_property("a", "1")
+            .insert_properties(vec![
+                Property::ReceiveMaximum(20),
+                Property::UserProperty("b".into(), "2".into()),
+                Property::TopicAliasMaximum(8),
+            ]);
+        let opts = bld.finalize();
+        let ids: Vec<_> = opts.props.iter().map(Property::property_id).collect();
+        assert_eq!(
+            ids,
+            [
+                PropertyId::SessionExpiryInterval,
+                PropertyId::ReceiveMaximum,
+                PropertyId::UserProperty,
+                PropertyId::UserProperty,
+                PropertyId::TopicAliasMaximum,
+            ]
+        );
+        assert_eq!(opts.props.get_session_expiry_interval(), Some(10));
+        assert_eq!(opts.props.get_receive_maximum(), Some(20));
+        let users: Vec<_> = opts.props.user_iter().collect();
+        assert_eq!(users, [("a", "1"), ("b", "2")]);
+        assert!(opts.props.is_valid());
+
+        let opts = bld.properties(vec![Property::ReceiveMaximum(1)]).finalize();
+        assert_eq!(opts.props.len(), 1);
     }
 
     #[test]

@@ -168,6 +168,10 @@ impl DisconnectOptionsBuilder {
 
     /// Sets the collection of properties for the disconnect.
     ///
+    /// This replaces the whole collection, including any property a named
+    /// setter has set. To merge properties into those already set instead,
+    /// use [`insert_properties`](Self::insert_properties).
+    ///
     /// # Arguments
     ///
     /// * `props` The collection of properties to include with the
@@ -177,6 +181,28 @@ impl DisconnectOptionsBuilder {
         P: Into<Properties>,
     {
         self.0.props = props.into();
+        self
+    }
+
+    /// Merges `props` into the properties already set, rather than
+    /// replacing them as [`properties`](Self::properties) does.
+    ///
+    /// Each property is added with
+    /// [`Properties::insert`](crate::Properties::insert): one that may
+    /// appear only once replaces any already there with the same
+    /// identifier, in its place, and a user property is added after those
+    /// already set. So, unlike `properties()`, it can come after the named
+    /// property setters without losing what they set.
+    ///
+    /// `props` takes what [`properties`](Self::properties) does. Like every
+    /// disconnect property, these are MQTT v5 only.
+    pub fn insert_properties<P>(&mut self, props: P) -> &mut Self
+    where
+        P: Into<Properties>,
+    {
+        for prop in props.into() {
+            self.0.props.insert(prop);
+        }
         self
     }
 
@@ -495,6 +521,33 @@ mod tests {
         assert_eq!(opts.props.get_reason_string().as_deref(), Some("bye"));
         assert_eq!(opts.props.len(), 2);
         assert!(opts.props.is_valid());
+    }
+
+    /// `insert_properties` merges into what the named setters set, rather
+    /// than replacing it.
+    #[test]
+    fn test_insert_properties_merges() {
+        use crate::PropertyId;
+        let mut bld = DisconnectOptionsBuilder::new();
+        bld.reason_string("bye")
+            .session_expiry_interval(60)
+            .insert_properties(vec![
+                Property::SessionExpiryInterval(0),
+                Property::UserProperty("k".into(), "v".into()),
+            ]);
+        let opts = bld.finalize();
+        let ids: Vec<_> = opts.props.iter().map(Property::property_id).collect();
+        assert_eq!(
+            ids,
+            [
+                PropertyId::ReasonString,
+                PropertyId::SessionExpiryInterval,
+                PropertyId::UserProperty
+            ]
+        );
+        assert_eq!(opts.props.get_reason_string().as_deref(), Some("bye"));
+        assert_eq!(opts.props.get_session_expiry_interval(), Some(0));
+        assert!(opts.check().is_ok());
     }
 
     #[test]
