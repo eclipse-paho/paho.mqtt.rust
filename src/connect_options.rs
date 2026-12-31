@@ -26,7 +26,7 @@
 //! MQTT broker/server.
 
 use crate::{
-    Error, Message, Properties, PropertyId, Result, TlsOptions,
+    Error, Message, Properties, Property, PropertyId, Result, TlsOptions,
     auth::{AuthChallenge, AuthHandler},
 };
 use paho_mqtt_codec::types::*;
@@ -34,6 +34,19 @@ use std::{collections::HashMap, fmt, time::Duration};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+
+/// Converts a session expiry to the whole seconds of the Session Expiry
+/// Interval, as the codec's `try_push_session_expiry` does: a fraction of a
+/// second rounds up, so the session lasts at least as long as asked and a
+/// non-zero duration never becomes the 0 that ends it with the connection;
+/// anything beyond `u32::MAX` seconds is `u32::MAX`, which the
+/// specification defines as never expiring (MQTT-3.1.2.11.2).
+pub(crate) fn session_expiry_secs(expiry: Duration) -> u32 {
+    let secs = expiry
+        .as_secs()
+        .saturating_add(u64::from(expiry.subsec_nanos() != 0));
+    u32::try_from(secs).unwrap_or(u32::MAX)
+}
 
 /// The default keep alive interval for MQTT (TCP) & MQTTS (TLS) connections.
 const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(60);
@@ -1013,7 +1026,7 @@ impl ConnectOptionsBuilder {
     /// message: anything that converts into [`Properties`] — a collection,
     /// `None` or `Some`, a [`PropertiesBuilder`](crate::PropertiesBuilder)
     /// without `finalize()`, or a `Vec`, array or slice of
-    /// [`Property`](crate::Property). `None` clears them.
+    /// [`Property`]. `None` clears them.
     pub fn properties<P>(&mut self, props: P) -> &mut Self
     where
         P: Into<Properties>,
@@ -1039,10 +1052,7 @@ impl ConnectOptionsBuilder {
     /// [`Error::WrongMqttVersion`]. A v3 session is kept or not by
     /// [`clean_session`](Self::clean_session) alone.
     pub fn session_expiry(&mut self, expiry: Duration) -> &mut Self {
-        self.0.props.remove(PropertyId::SessionExpiryInterval);
-        // It fails only on a repeat, and the one there was just removed.
-        let _ = self.0.props.try_push_session_expiry(expiry);
-        self
+        self.session_expiry_interval(session_expiry_secs(expiry))
     }
 
     /// Sets how long the server keeps the session after the connection
@@ -1055,8 +1065,7 @@ impl ConnectOptionsBuilder {
     /// Expiry Interval already in the connect properties, should be called
     /// after [`properties`](Self::properties), and is MQTT v5 only.
     pub fn session_expiry_interval(&mut self, secs: u32) -> &mut Self {
-        self.0.props.remove(PropertyId::SessionExpiryInterval);
-        self.0.props.push_session_expiry_interval(secs);
+        self.0.props.insert(Property::SessionExpiryInterval(secs));
         self
     }
 
@@ -1101,8 +1110,7 @@ impl ConnectOptionsBuilder {
     /// which replaces the whole collection, and is MQTT v5 only: on a v3
     /// connection the connect fails with [`Error::WrongMqttVersion`].
     pub fn receive_maximum(&mut self, max: u16) -> &mut Self {
-        self.0.props.remove(PropertyId::ReceiveMaximum);
-        self.0.props.push_receive_maximum(max);
+        self.0.props.insert(Property::ReceiveMaximum(max));
         self
     }
 
@@ -1116,8 +1124,7 @@ impl ConnectOptionsBuilder {
     /// [`receive_maximum`](Self::receive_maximum) for what the connect
     /// property setters have in common.
     pub fn maximum_packet_size(&mut self, max: u32) -> &mut Self {
-        self.0.props.remove(PropertyId::MaximumPacketSize);
-        self.0.props.push_maximum_packet_size(max);
+        self.0.props.insert(Property::MaximumPacketSize(max));
         self
     }
 
@@ -1131,8 +1138,7 @@ impl ConnectOptionsBuilder {
     /// See [`receive_maximum`](Self::receive_maximum) for what the connect
     /// property setters have in common.
     pub fn topic_alias_maximum(&mut self, max: u16) -> &mut Self {
-        self.0.props.remove(PropertyId::TopicAliasMaximum);
-        self.0.props.push_topic_alias_maximum(max);
+        self.0.props.insert(Property::TopicAliasMaximum(max));
         self
     }
 
@@ -1145,8 +1151,9 @@ impl ConnectOptionsBuilder {
     /// [`receive_maximum`](Self::receive_maximum) for what the connect
     /// property setters have in common.
     pub fn request_problem_info(&mut self, request: bool) -> &mut Self {
-        self.0.props.remove(PropertyId::RequestProblemInformation);
-        self.0.props.push_request_problem_information(request);
+        self.0
+            .props
+            .insert(Property::RequestProblemInformation(u8::from(request)));
         self
     }
 
@@ -1160,8 +1167,9 @@ impl ConnectOptionsBuilder {
     /// See [`receive_maximum`](Self::receive_maximum) for what the connect
     /// property setters have in common.
     pub fn request_response_info(&mut self, request: bool) -> &mut Self {
-        self.0.props.remove(PropertyId::RequestResponseInformation);
-        self.0.props.push_request_response_information(request);
+        self.0
+            .props
+            .insert(Property::RequestResponseInformation(u8::from(request)));
         self
     }
 
@@ -1277,8 +1285,7 @@ impl ConnectOptionsBuilder {
                 Some(will) => &mut will.props,
                 None => &mut opts.props,
             };
-            props.remove(PropertyId::WillDelayInterval);
-            props.push_will_delay_interval(secs);
+            props.insert(Property::WillDelayInterval(secs));
         }
         opts
     }
@@ -1721,6 +1728,51 @@ mod tests {
             .will_message(will("status/me", vec![]))
             .finalize();
         assert!(opts.check().is_ok());
+    }
+
+    /// A session expiry rounds a fraction of a second up, and saturates at
+    /// `u32::MAX`, never expiring, as the codec's Duration setter does.
+    #[test]
+    fn test_session_expiry_secs() {
+        assert_eq!(session_expiry_secs(Duration::ZERO), 0);
+        assert_eq!(session_expiry_secs(Duration::from_nanos(1)), 1);
+        assert_eq!(session_expiry_secs(Duration::from_millis(1500)), 2);
+        assert_eq!(session_expiry_secs(Duration::from_secs(90)), 90);
+        let max = Duration::from_secs(u64::from(u32::MAX));
+        assert_eq!(session_expiry_secs(max), u32::MAX);
+        assert_eq!(session_expiry_secs(max + Duration::from_nanos(1)), u32::MAX);
+        assert_eq!(session_expiry_secs(Duration::MAX), u32::MAX);
+
+        let mut codec = Properties::new();
+        for d in [Duration::from_millis(1500), Duration::MAX] {
+            codec.clear();
+            codec.try_push_session_expiry(d).unwrap();
+            assert_eq!(
+                codec.get_session_expiry_interval(),
+                Some(session_expiry_secs(d))
+            );
+        }
+    }
+
+    /// A property setter replaces the value in place: the property keeps its
+    /// position, and the list has one of it.
+    #[test]
+    fn test_property_setters_replace_in_place() {
+        let mut bld = ConnectOptionsBuilder::new_v5();
+        bld.session_expiry_interval(10)
+            .receive_maximum(5)
+            .session_expiry(Duration::from_secs(60));
+        let opts = bld.finalize();
+        let ids: Vec<_> = opts.props.iter().map(Property::property_id).collect();
+        assert_eq!(
+            ids,
+            [
+                PropertyId::SessionExpiryInterval,
+                PropertyId::ReceiveMaximum
+            ]
+        );
+        assert_eq!(opts.props.get_session_expiry_interval(), Some(60));
+        assert!(opts.props.is_valid());
     }
 
     // The keep-alive goes on the wire as whole seconds, so the conversion

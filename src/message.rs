@@ -21,7 +21,7 @@
 
 use crate::{
     QoS, Result,
-    properties::{Properties, PropertyId},
+    properties::{Properties, Property, PropertyId},
 };
 use bytes::{Bytes, BytesMut};
 use paho_mqtt_codec::Publish as PublishPacket;
@@ -518,7 +518,7 @@ impl MessageBuilder {
     /// `props` The collection of properties to include with the message:
     /// anything that converts into [`Properties`] — a collection, `None` or
     /// `Some`, a [`PropertiesBuilder`](crate::PropertiesBuilder) without
-    /// `finalize()`, or a `Vec`, array or slice of [`Property`](crate::Property).
+    /// `finalize()`, or a `Vec`, array or slice of [`Property`].
     /// `None` clears them.
     pub fn properties<P>(mut self, props: P) -> Self
     where
@@ -556,8 +556,7 @@ impl MessageBuilder {
     /// Message Expiry Interval already set, should be called after
     /// [`properties`](Self::properties), and is MQTT v5 only.
     pub fn message_expiry_interval(mut self, secs: u32) -> Self {
-        self.0.props.remove(PropertyId::MessageExpiryInterval);
-        self.0.props.push_message_expiry_interval(secs);
+        self.0.props.insert(Property::MessageExpiryInterval(secs));
         self
     }
 
@@ -592,8 +591,9 @@ impl MessageBuilder {
     /// [`message_expiry`](Self::message_expiry) for what the property
     /// setters have in common.
     pub fn content_type<S: Into<String>>(mut self, content_type: S) -> Self {
-        self.0.props.remove(PropertyId::ContentType);
-        self.0.props.push_content_type(content_type);
+        self.0
+            .props
+            .insert(Property::ContentType(content_type.into()));
         self
     }
 
@@ -604,8 +604,7 @@ impl MessageBuilder {
     /// [`message_expiry`](Self::message_expiry) for what the property
     /// setters have in common.
     pub fn response_topic<S: Into<String>>(mut self, topic: S) -> Self {
-        self.0.props.remove(PropertyId::ResponseTopic);
-        self.0.props.push_response_topic(topic);
+        self.0.props.insert(Property::ResponseTopic(topic.into()));
         self
     }
 
@@ -616,8 +615,7 @@ impl MessageBuilder {
     /// [`message_expiry`](Self::message_expiry) for what the property
     /// setters have in common.
     pub fn correlation_data<B: Into<Bytes>>(mut self, data: B) -> Self {
-        self.0.props.remove(PropertyId::CorrelationData);
-        self.0.props.push_correlation_data(data);
+        self.0.props.insert(Property::CorrelationData(data.into()));
         self
     }
 
@@ -631,9 +629,10 @@ impl MessageBuilder {
     /// [`message_expiry`](Self::message_expiry) for what the property
     /// setters have in common.
     pub fn payload_format_utf8(mut self, utf8: bool) -> Self {
-        self.0.props.remove(PropertyId::PayloadFormatIndicator);
         if utf8 {
-            self.0.props.push_payload_format_indicator(1);
+            self.0.props.insert(Property::PayloadFormatIndicator(1));
+        } else {
+            self.0.props.remove(PropertyId::PayloadFormatIndicator);
         }
         self
     }

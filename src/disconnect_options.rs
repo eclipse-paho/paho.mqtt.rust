@@ -24,7 +24,7 @@
 //! This contains the structures to define the options for disconnecting from
 //! the MQTT broker/server.
 
-use crate::{Properties, PropertyId, ReasonCode};
+use crate::{Properties, Property, ReasonCode};
 use std::time::Duration;
 
 #[cfg(feature = "serde")]
@@ -190,8 +190,7 @@ impl DisconnectOptionsBuilder {
     /// collection, and is MQTT v5 only: on a v3 connection the disconnect
     /// fails with [`Error::WrongMqttVersion`](crate::Error::WrongMqttVersion).
     pub fn reason_string<S: Into<String>>(&mut self, reason: S) -> &mut Self {
-        self.0.props.remove(PropertyId::ReasonString);
-        self.0.props.push_reason_string(reason);
+        self.0.props.insert(Property::ReasonString(reason.into()));
         self
     }
 
@@ -230,10 +229,7 @@ impl DisconnectOptionsBuilder {
     /// set, should be called after [`properties`](Self::properties), and is
     /// MQTT v5 only.
     pub fn session_expiry(&mut self, expiry: Duration) -> &mut Self {
-        self.0.props.remove(PropertyId::SessionExpiryInterval);
-        // It fails only on a repeat, and the one there was just removed.
-        let _ = self.0.props.try_push_session_expiry(expiry);
-        self
+        self.session_expiry_interval(crate::connect_options::session_expiry_secs(expiry))
     }
 
     /// Changes how long the server keeps the session after this disconnect,
@@ -242,8 +238,7 @@ impl DisconnectOptionsBuilder {
     /// The same as [`session_expiry`](Self::session_expiry), including what
     /// it may not do; zero ends the session now and `u32::MAX` never expires.
     pub fn session_expiry_interval(&mut self, secs: u32) -> &mut Self {
-        self.0.props.remove(PropertyId::SessionExpiryInterval);
-        self.0.props.push_session_expiry_interval(secs);
+        self.0.props.insert(Property::SessionExpiryInterval(secs));
         self
     }
 
