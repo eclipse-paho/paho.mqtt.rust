@@ -591,10 +591,18 @@ impl Property {
 /// Tracks which non-repeatable property identifiers have been seen while
 /// walking a property list, and whether the list has been found invalid.
 ///
-/// Identifiers are all below 0x2B, so one bit each; bits for repeatable
-/// identifiers are simply never set. Bit 63 is the "invalid" flag, kept
-/// here rather than in a separate field so [`Properties`] stays small
-/// enough to embed in error types.
+/// Property Identifiers are all below 43 (0x2B), so there's more than
+/// enough room in a 64-bit int to record a bit for each. We only record
+/// bits for non-repeatable identifiers. The repeatable ones are never set.
+///
+/// The bitfields are simply:
+///
+/// ```text
+/// bit = 1u64 << (id as u8)
+/// ```
+///
+/// Bit 63 is the "invalid" flag, kept here rather than in a separate field
+/// so [`Properties`] stays small enough to embed in error types.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct SeenIds(u64);
 
@@ -629,6 +637,21 @@ impl SeenIds {
     fn is_invalid(&self) -> bool {
         self.0 & Self::INVALID != 0
     }
+
+    fn clear(&mut self) {
+        self.0 = 0;
+    }
+}
+
+/// Bitmask of property identifiers (bit `n` = identifier `n`).
+const fn ids(list: &[PropertyId]) -> u64 {
+    let mut mask = 0u64;
+    let mut i = 0;
+    while i < list.len() {
+        mask |= 1 << (list[i] as u8);
+        i += 1;
+    }
+    mask
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -1205,7 +1228,7 @@ impl Properties {
     pub fn clear(&mut self) {
         self.props.clear();
         self.payload_size = 0;
-        self.seen = SeenIds::default();
+        self.seen.clear();
     }
 
     /// Recomputes the cached wire size and seen-identifier set from the
@@ -1650,17 +1673,6 @@ impl From<PacketType> for PropertyContext {
     fn from(ty: PacketType) -> Self {
         Self::Packet(ty)
     }
-}
-
-/// Bitmask of property identifiers (bit `n` = identifier `n`).
-const fn ids(list: &[PropertyId]) -> u64 {
-    let mut mask = 0u64;
-    let mut i = 0;
-    while i < list.len() {
-        mask |= 1 << (list[i] as u8);
-        i += 1;
-    }
-    mask
 }
 
 /////////////////////////////////////////////////////////////////////////////

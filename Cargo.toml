@@ -52,14 +52,12 @@ fips = ["aws-lc", "rustls?/fips"]
 # directly; without a backend it is a compile error.
 _runtime = []
 
-# Builds the command-line tools in `src/bin`: `paho_dump_store`, which
-# prints what a client's persistence log holds.
+# Builds the command-line utilities in `src/bin`
 utils = []
 
 [dependencies]
 paho-mqtt-codec = { version = "0.1", path = "paho-mqtt-codec" }
 bytes = "1"
-# Only the runtime uses it, so a build with no backend leaves it out.
 futures = { version = "0.3", optional = true }
 async-channel = "2.5"
 crossbeam-channel = "0.5"
@@ -196,12 +194,6 @@ required-features = ["_runtime"]
 name = "tls_publish"
 required-features = ["_runtime"]
 
-# Needs a rustls feature with it as well (`tls` or `smol-tls`), which the
-# library itself insists on.
-[[example]]
-name = "fips_publish"
-required-features = ["fips"]
-
 [[example]]
 name = "topic_alias_publish"
 required-features = ["_runtime"]
@@ -213,3 +205,10 @@ required-features = ["_runtime"]
 [[example]]
 name = "ws_publish"
 required-features = ["_runtime"]
+
+# Needs a rustls feature with it as well (`tls` or `smol-tls`), which the
+# library itself insists on.
+[[example]]
+name = "fips_publish"
+required-features = ["fips"]
+

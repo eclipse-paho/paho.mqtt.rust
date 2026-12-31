@@ -73,7 +73,7 @@ use std::time::Duration;
 /// [`Shared(n)`]: RuntimeMode::Shared
 /// [`ApplicationRuntime`]: RuntimeMode::ApplicationRuntime
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum RuntimeMode {
     /// Automatically select the runtime (default).
     ///
