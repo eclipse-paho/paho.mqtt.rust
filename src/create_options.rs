@@ -186,20 +186,20 @@ pub enum RuntimeMode {
 /// The options for creating an MQTT client.
 /// This can be constructed using a
 /// [`CreateOptionsBuilder`].
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
-#[derive(Debug)]
 ///
 /// The type is `#[non_exhaustive]`, so that a field can be added without a
 /// breaking change: outside this crate, start from the builder or
 /// [`Default`] and set the public fields, rather than writing a struct
 /// literal.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[derive(Debug)]
 #[non_exhaustive]
 pub struct CreateOptions {
     /// The URI of the remote MQTT broker.
     /// This can be used when there's a single server URI.
     /// Alternately, for a High Availability setup, a list of server URIs
-    /// can bep specified in the connect options.
+    /// can be specified in the connect options.
     pub server_uri: String,
     /// The client identifier passed to the server when the client connects.
     /// This can be empty, in which case the server will assign a random,
@@ -580,16 +580,21 @@ impl CreateOptionsBuilder {
         Self::default().mqtt_version(MqttVersion::V5)
     }
 
-    /// Sets the the URI to the MQTT broker.
+    /// Sets the URI of the MQTT broker.
     /// Alternately, the application can specify multiple servers via the
     /// connect options.
     ///
     /// # Arguments
     ///
     /// `server_uri` The URI string to specify the server in the form
-    ///              _protocol://host:port_, where the protocol can be
-    ///              _tcp_ or _ssl_, and the host can be an IP address
-    ///              or domain name. An IPv6 address goes in brackets, as
+    ///              _protocol://host:port_, where the protocol is one of
+    ///              _tcp_ or _mqtt_ (plain TCP, port 1883 by default),
+    ///              _ssl_, _mqtts_, or _tls_ (TLS, port 8883), _ws_
+    ///              (WebSocket, port 80), or _wss_ (WebSocket over TLS,
+    ///              port 443); with no protocol, plain TCP. A Unix-domain
+    ///              socket, on Unix, is _unix://path_. TLS and WebSocket
+    ///              need the build features that provide them. The host
+    ///              can be an IP address or domain name. An IPv6 address goes in brackets, as
     ///              in any URI: `tcp://[::1]:1883`. A WebSocket URI may go
     ///              on with a path and query (`ws://host/mqtt?a=1`), which
     ///              are sent in its HTTP request; any other may not. The

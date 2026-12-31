@@ -58,9 +58,6 @@ const DEFAULT_KEEP_ALIVE_INTERVAL_WS: Duration = Duration::from_secs(45);
 // ConnectOptions
 
 /// The options for connecting to an MQTT broker.
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
-#[derive(Clone)]
 ///
 /// Its `Debug` output leaves out the secrets it may hold, so that options
 /// can be logged: the password, the values of the HTTP headers, the user
@@ -71,6 +68,9 @@ const DEFAULT_KEEP_ALIVE_INTERVAL_WS: Duration = Duration::from_secs(45);
 /// breaking change: outside this crate, start from the builder or
 /// [`Default`] and set the public fields, rather than writing a struct
 /// literal.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct ConnectOptions {
     /// The maximum time that should pass without communications between
@@ -102,7 +102,8 @@ pub struct ConnectOptions {
     /// the `new_v3()` and `new_v5()` constructors, and
     /// `with_mqtt_version()`, choose one.
     pub mqtt_version: Option<MqttVersion>,
-    /// Whether the server should automatically reconnect on a connection lost.
+    /// Whether the client should automatically reconnect when the connection
+    /// is lost.
     pub auto_reconnect: bool,
     /// The minimum retry interval for auto reconnects. Resolution in sec.
     pub min_retry_interval: Duration,

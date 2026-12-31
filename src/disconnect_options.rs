@@ -174,8 +174,11 @@ impl DisconnectOptionsBuilder {
     ///
     /// # Arguments
     ///
-    /// * `props` The collection of properties to include with the
-    ///   disconnect message.
+    /// `props` The collection of properties to include with the disconnect
+    /// message: anything that converts into [`Properties`] — a collection,
+    /// `None` or `Some`, a [`PropertiesBuilder`](crate::PropertiesBuilder)
+    /// without `finalize()`, or a `Vec`, array or slice of [`Property`].
+    /// `None` clears them.
     pub fn properties<P>(&mut self, props: P) -> &mut Self
     where
         P: Into<Properties>,

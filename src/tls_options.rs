@@ -98,14 +98,14 @@ pub type SslVersion = TlsVersion;
 /// [`enable_server_cert_auth`](Self::enable_server_cert_auth) and
 /// [`verify`](Self::verify) start `true`. The v1.x client checked the
 /// chain by default but not the host name; `verify(false)` restores that.
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
-#[derive(Clone)]
 ///
 /// The type is `#[non_exhaustive]`, so that a field can be added without a
 /// breaking change: outside this crate, start from the builder or
 /// [`Default`] and set the public fields, rather than writing a struct
 /// literal.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct TlsOptions {
     /// File name of the trust store.

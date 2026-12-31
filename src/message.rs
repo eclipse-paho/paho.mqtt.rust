@@ -495,8 +495,8 @@ impl MessageBuilder {
     ///
     /// # Arguments
     ///
-    /// `retained` Set true if the message should be retained by the broker,
-    ///            false if not.
+    /// `retain` Set true if the message should be retained by the broker,
+    ///          false if not.
     pub fn retain(mut self, retain: bool) -> Self {
         self.0.retain = retain;
         self
