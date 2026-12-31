@@ -1131,6 +1131,53 @@ impl Properties {
         self.push(Property::UserProperty(key.into(), val.into()))
     }
 
+    /// Sets a user property, replacing the value of one with the same key.
+    ///
+    /// If a user property with `key` is present, its value is replaced in
+    /// place, keeping its position, and the old value is returned. If not,
+    /// `(key, value)` is added at the end, as by
+    /// [`push_user`](Self::push_user), and `None` is returned. It is
+    /// [`insert`](Self::insert) for user properties, where the key, not the
+    /// identifier, decides what is replaced.
+    ///
+    /// Keys need not be unique (§3.3.2.3.7), so if the list already holds
+    /// more than one user property with `key`, only the first is replaced;
+    /// take them out first with [`remove_user`](Self::remove_user) to leave
+    /// just one.
+    ///
+    /// ```
+    /// use paho_mqtt_codec::Properties;
+    ///
+    /// let mut props = Properties::new();
+    /// assert_eq!(props.insert_user("region", "us-east"), None);
+    /// props.push_user("trace-id", "abc123");
+    ///
+    /// // The same key replaces the value, where it was.
+    /// assert_eq!(props.insert_user("region", "eu-west"), Some("us-east".to_string()));
+    /// let users: Vec<_> = props.user_iter().collect();
+    /// assert_eq!(users, [("region", "eu-west"), ("trace-id", "abc123")]);
+    /// ```
+    pub fn insert_user<K, V>(&mut self, key: K, value: V) -> Option<String>
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let key = key.into();
+        let value = value.into();
+        let found = self.props.iter_mut().find_map(|p| match p {
+            Property::UserProperty(k, v) if *k == key => Some(v),
+            _ => None,
+        });
+        let Some(old) = found else {
+            self.push_user(key, value);
+            return None;
+        };
+        // A user property is always valid and sets no seen-identifier bit,
+        // so only the cached size changes.
+        self.payload_size = self.payload_size - old.len() + value.len();
+        Some(core::mem::replace(old, value))
+    }
+
     /// Iterates over the user properties as key/value pairs, in order.
     ///
     /// Keys are not unique: an application may send the same key more than
@@ -4229,6 +4276,34 @@ mod tests {
         let users: Vec<_> = p.user_iter().collect();
         assert_eq!(users, [("k", "1"), ("k", "2")]);
         assert!(p.is_valid());
+    }
+
+    /// `insert_user` replaces the first value with the key, in place, and
+    /// adds a key not yet present; the cached size follows both.
+    #[test]
+    fn test_insert_user() {
+        let mut p = Properties::new();
+        p.push(Property::ContentType("text/plain".into()));
+        assert_eq!(p.insert_user("a", "1"), None);
+        assert_eq!(p.insert_user(String::from("b"), String::from("2")), None);
+        assert_eq!(p.len(), 3);
+
+        assert_eq!(p.insert_user("a", "longer value"), Some("1".to_string()));
+        assert_eq!(p.len(), 3);
+        let users: Vec<_> = p.user_iter().collect();
+        assert_eq!(users, [("a", "longer value"), ("b", "2")]);
+
+        // Only the first of a repeated key is replaced.
+        p.push_user("b", "3");
+        assert_eq!(p.insert_user("b", "x"), Some("2".to_string()));
+        let users: Vec<_> = p.user_iter().collect();
+        assert_eq!(users, [("a", "longer value"), ("b", "x"), ("b", "3")]);
+        assert!(p.is_valid());
+
+        // The cached size is what a fresh count gives.
+        let size = p.payload_size;
+        p.rebuild_cache();
+        assert_eq!(p.payload_size, size);
     }
 
     /// A bad value still marks the list invalid, whether added or replacing;
