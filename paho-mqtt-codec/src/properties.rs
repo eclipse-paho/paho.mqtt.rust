@@ -743,6 +743,70 @@ impl Properties {
         Ok(())
     }
 
+    /// Sets `prop`, replacing the one already there with the same
+    /// identifier, if any, and returning it.
+    ///
+    /// For an identifier that may appear only once, a property already in
+    /// the collection is replaced in place, keeping its position, and is
+    /// returned; if there is none, `prop` is added at the end, as by
+    /// [`push`](Self::push), and `None` is returned. For one that may
+    /// repeat ([`PropertyId::is_repeatable`]: a user property, or a
+    /// Subscription Identifier, which repeats in a PUBLISH), `prop` is
+    /// always added at the end and `None` returned; take the others out
+    /// first with [`remove`](Self::remove) or
+    /// [`remove_user`](Self::remove_user) to replace them.
+    ///
+    /// So unlike `push`, it never makes the collection invalid by repeating
+    /// an identifier. A value out of range for its identifier (see
+    /// [`Property::validate`]) still marks the collection invalid, as `push`
+    /// does, and replacing the property that made it invalid with a valid
+    /// one makes it valid again. If a list built with `push` already holds
+    /// a forbidden repeat, only the first of them is replaced.
+    ///
+    /// ```
+    /// use paho_mqtt_codec::{Properties, Property, PropertyId};
+    ///
+    /// let mut props = Properties::new();
+    /// assert_eq!(props.insert(Property::ContentType("text/plain".into())), None);
+    /// props.push_user("k", "v");
+    ///
+    /// // A second Content Type replaces the first, where it was.
+    /// let old = props.insert(Property::ContentType("application/json".into()));
+    /// assert_eq!(old, Some(Property::ContentType("text/plain".into())));
+    /// assert_eq!(props.iter().next(), Some(&Property::ContentType("application/json".into())));
+    ///
+    /// // A user property may repeat, so it is added.
+    /// assert_eq!(props.insert(Property::UserProperty("k".into(), "w".into())), None);
+    /// assert_eq!(props.len(), 3);
+    /// assert!(props.is_valid());
+    /// ```
+    pub fn insert(&mut self, prop: Property) -> Option<Property> {
+        let id = prop.property_id();
+        let pos = if id.is_repeatable() {
+            None
+        } else {
+            self.props.iter().position(|p| p.property_id() == id)
+        };
+        let Some(pos) = pos else {
+            self.push(prop);
+            return None;
+        };
+
+        self.payload_size =
+            self.payload_size - self.props[pos].encoded_size() + prop.encoded_size();
+        let new_is_valid = prop.validate().is_ok();
+        let old = core::mem::replace(&mut self.props[pos], prop);
+        // The identifier's bit is already set. The invalid flag doesn't say
+        // which property set it, so if the list was invalid, the property
+        // just replaced may have been the cause; recompute it then.
+        if !new_is_valid {
+            self.seen.mark_invalid();
+        } else if self.seen.is_invalid() {
+            self.rebuild_cache();
+        }
+        Some(old)
+    }
+
     /// Returns `false` if the list holds a property the specification does
     /// not allow on its own — a value out of range for its identifier, or a
     /// repeat of an identifier that may not repeat.
@@ -4098,6 +4162,112 @@ mod tests {
         p.try_push(Property::SubscriptionIdentifier(2)).unwrap();
         assert_eq!(p.len(), 4);
         assert!(p.is_valid());
+    }
+
+    /// `insert` replaces a property that may appear only once in place,
+    /// returning the old one, and adds one that isn't there yet at the end.
+    #[test]
+    fn test_insert_replaces_a_single_property_in_place() {
+        let mut p = Properties::new();
+        assert_eq!(p.insert(Property::MessageExpiryInterval(10)), None);
+        assert_eq!(p.insert(Property::ContentType("a".into())), None);
+        assert_eq!(p.insert(Property::ResponseTopic("r".into())), None);
+        let size = p.encoded_size(MqttVersion::V5);
+
+        let old = p.insert(Property::ContentType("longer".into()));
+        assert_eq!(old, Some(Property::ContentType("a".into())));
+        let ids: Vec<_> = p.iter().map(Property::property_id).collect();
+        assert_eq!(
+            ids,
+            [
+                PropertyId::MessageExpiryInterval,
+                PropertyId::ContentType,
+                PropertyId::ResponseTopic
+            ]
+        );
+        assert_eq!(p.get_str(PropertyId::ContentType), Some("longer"));
+        assert_eq!(p.len(), 3);
+        assert!(p.is_valid());
+
+        // The cached size follows the change, matching a list built afresh.
+        assert_eq!(
+            p.encoded_size(MqttVersion::V5),
+            size + "longer".len() - "a".len()
+        );
+        let fresh: Properties = p.iter().cloned().collect();
+        assert_eq!(
+            p.encoded_size(MqttVersion::V5),
+            fresh.encoded_size(MqttVersion::V5)
+        );
+        assert_eq!(p, fresh);
+    }
+
+    /// An identifier that may repeat is always added at the end.
+    #[test]
+    fn test_insert_adds_the_repeatable_identifiers() {
+        let mut p = Properties::new();
+        p.push_user("k", "1");
+        assert_eq!(
+            p.insert(Property::UserProperty("k".into(), "2".into())),
+            None
+        );
+        assert_eq!(p.insert(Property::SubscriptionIdentifier(1)), None);
+        assert_eq!(p.insert(Property::SubscriptionIdentifier(2)), None);
+        assert_eq!(p.len(), 4);
+        let users: Vec<_> = p.user_iter().collect();
+        assert_eq!(users, [("k", "1"), ("k", "2")]);
+        assert!(p.is_valid());
+    }
+
+    /// A bad value still marks the list invalid, whether added or replacing;
+    /// replacing the bad property with a good one makes the list valid again.
+    #[test]
+    fn test_insert_tracks_validity() {
+        let mut p = Properties::new();
+        assert_eq!(p.insert(Property::TopicAlias(0)), None);
+        assert!(!p.is_valid());
+        assert_eq!(
+            p.insert(Property::TopicAlias(5)),
+            Some(Property::TopicAlias(0))
+        );
+        assert!(p.is_valid());
+
+        assert_eq!(
+            p.insert(Property::TopicAlias(0)),
+            Some(Property::TopicAlias(5))
+        );
+        assert!(!p.is_valid());
+
+        // A list made invalid by something else stays invalid.
+        let mut p = Properties::new();
+        p.push(Property::ReceiveMaximum(0));
+        p.push(Property::ContentType("a".into()));
+        p.insert(Property::ContentType("b".into()));
+        assert!(!p.is_valid());
+        assert_eq!(p.len(), 2);
+    }
+
+    /// In a list that `push` gave a forbidden repeat, only the first is
+    /// replaced; the list stays invalid for the repeat.
+    #[test]
+    fn test_insert_replaces_the_first_of_a_repeat() {
+        let mut p = Properties::new();
+        p.push(Property::ContentType("a".into()));
+        p.push(Property::ContentType("b".into()));
+        assert!(!p.is_valid());
+        assert_eq!(
+            p.insert(Property::ContentType("c".into())),
+            Some(Property::ContentType("a".into()))
+        );
+        let types: Vec<_> = p.get_all(PropertyId::ContentType).cloned().collect();
+        assert_eq!(
+            types,
+            [
+                Property::ContentType("c".into()),
+                Property::ContentType("b".into())
+            ]
+        );
+        assert!(!p.is_valid());
     }
 
     /// `is_valid` reports what `push` recorded silently, and tracks removal.

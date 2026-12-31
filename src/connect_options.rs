@@ -30,9 +30,10 @@ use crate::{
     auth::{AuthChallenge, AuthHandler},
 };
 use paho_mqtt_codec::types::*;
+use std::{collections::HashMap, fmt, time::Duration};
+
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt, time::Duration};
 
 /// The default keep alive interval for MQTT (TCP) & MQTTS (TLS) connections.
 const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(60);
