@@ -591,8 +591,15 @@ impl TlsOptionsBuilder {
     /// Each name must be 1 to 255 bytes, which is what the protocol can
     /// carry (RFC 7301); otherwise `connect()` fails with
     /// [`Error::InvalidArgument`](crate::Error).
-    pub fn alpn_protos(&mut self, protos: &[&str]) -> &mut Self {
-        self.0.protos = protos.iter().map(|s| String::from(*s)).collect();
+    ///
+    /// Like [`ConnectOptionsBuilder::server_uris`](crate::ConnectOptionsBuilder::server_uris),
+    /// it takes a slice of anything that is `AsRef<str>`, so a `Vec<String>`
+    /// works as well as `&["mqtt"]`.
+    pub fn alpn_protos<T>(&mut self, protos: &[T]) -> &mut Self
+    where
+        T: AsRef<str>,
+    {
+        self.0.protos = protos.iter().map(|s| s.as_ref().to_string()).collect();
         self
     }
 
@@ -658,6 +665,26 @@ mod tests {
     /// A builder, or a chain of its setters, can be given wherever TLS
     /// options are taken, without `finalize()`, and converts to the same
     /// options.
+    /// ALPN names may be given as `&str` or `String`, as server URIs may.
+    #[test]
+    fn test_alpn_protos_takes_any_str() {
+        let want = ["mqtt".to_string(), "x-amzn-mqtt-ca".to_string()];
+        let strs = ["mqtt", "x-amzn-mqtt-ca"];
+        let owned: Vec<String> = strs.iter().map(|s| s.to_string()).collect();
+
+        for opts in [
+            TlsOptionsBuilder::new().alpn_protos(&strs).finalize(),
+            TlsOptionsBuilder::new().alpn_protos(&owned).finalize(),
+            TlsOptionsBuilder::new().alpn_protos(&want).finalize(),
+        ] {
+            assert_eq!(opts.alpn_protos(), want);
+        }
+        let none = TlsOptionsBuilder::new()
+            .alpn_protos(&[] as &[&str])
+            .finalize();
+        assert!(none.alpn_protos().is_empty());
+    }
+
     #[test]
     fn test_builder_conversions() {
         use crate::ConnectOptionsBuilder;
