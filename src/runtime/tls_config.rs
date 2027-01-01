@@ -494,8 +494,8 @@ fn filter_cipher_suites(
 /// * `trust_store` — PEM file of trusted CA certificates.
 /// * `ca_path` — directory of PEM CA certificate files (all files loaded).
 /// * `key_store` / `private_key` — client certificate and private key.
-/// * `private_key_password` — ignored: rustls can't read an encrypted key,
-///   which is refused whether or not a password is set.
+/// * `private_key_password` — decrypts an encrypted PKCS#8 key
+///   (`ENCRYPTED PRIVATE KEY`, PBES2); see [`read_pem_private_key`].
 /// * `enable_server_cert_auth` — when `false`, installs [`NoCertVerifier`].
 /// * `version` — the lowest allowed TLS protocol version; TLS 1.0 and 1.1
 ///   are not supported by rustls and fall back to TLS 1.2 with a warning.
@@ -646,7 +646,8 @@ pub(crate) fn make_tls_config(tls: &crate::TlsOptions) -> Result<StdArc<rustls::
     let mut config = if let Some(key_store) = &tls.key_store {
         let certs = read_pem_certs(key_store)?;
         let key_path = tls.private_key.as_ref().unwrap_or(key_store);
-        let key = read_pem_private_key(key_path)?;
+        let password = tls.private_key_password.as_deref().unwrap_or("");
+        let key = read_pem_private_key(key_path, password)?;
 
         wants_client
             .with_client_auth_cert(certs, key)
@@ -682,31 +683,114 @@ fn read_pem_certs(path: &std::path::Path) -> Result<Vec<CertificateDer<'static>>
     Ok(certs)
 }
 
+/// How to turn a key that rustls cannot read into one that it can.
+#[cfg(any(feature = "tls", feature = "smol-tls"))]
+const CONVERT_KEY: &str = "convert it with `openssl pkcs8 -topk8 -v2 aes-256-cbc`";
+
 /// Reads the first private key in a PEM file, for rustls: PKCS#8, PKCS#1
 /// (RSA), or SEC1 (EC).
 ///
-/// A file that can't be read is an `Error::Io`. An encrypted key is
-/// `Unsupported`, as rustls can't decrypt one. It is recognised by its PEM
-/// markers before parsing, since the parser takes an encrypted PKCS#8 key
-/// for no key at all, and the older PEM encryption for damaged base64.
+/// rustls takes only plaintext keys, so an encrypted PKCS#8 key
+/// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, PBES2 with PBKDF2 (HMAC-SHA-1
+/// or SHA-2) or scrypt and AES-CBC or 3DES-CBC: what
+/// `openssl pkcs8 -topk8 -v2 aes-256-cbc` writes, and the default of
+/// OpenSSL 3) is decrypted here with `password`; see
+/// [`decrypt_private_key`]. A key that is not encrypted is used as it is,
+/// whether or not a password is set, as OpenSSL does.
+///
+/// A file that can't be read is an `Error::Io`. An encrypted key without a
+/// password, or one the password does not decrypt, is `Config`; the older
+/// PEM encryption (`Proc-Type: 4,ENCRYPTED` headers) and the PBES1 /
+/// PKCS#12 schemes are `Unsupported`. An encrypted key is recognised by its
+/// PEM markers before parsing, since the parser takes an encrypted PKCS#8
+/// key for no key at all, and the older PEM encryption for damaged base64.
 #[cfg(any(feature = "tls", feature = "smol-tls"))]
-fn read_pem_private_key(path: &std::path::Path) -> Result<PrivateKeyDer<'static>> {
+fn read_pem_private_key(path: &std::path::Path, password: &str) -> Result<PrivateKeyDer<'static>> {
     let pem = std::fs::read(path).map_err(Error::Io)?;
 
-    let holds = |marker: &[u8]| pem.windows(marker.len()).any(|w| w == marker);
-    if holds(b"-----BEGIN ENCRYPTED PRIVATE KEY-----") || holds(b"Proc-Type: 4,ENCRYPTED") {
-        let msg = format!(
-            "{}: the private key is encrypted, which rustls can't read; \
-             decrypt it, or build with the `openssl` feature",
-            path.display()
+    let find = |marker: &[u8]| pem.windows(marker.len()).position(|w| w == marker);
+    if let Some(start) = find(b"-----BEGIN ENCRYPTED PRIVATE KEY-----") {
+        return decrypt_private_key(path, &pem[start..], password);
+    }
+    if find(b"Proc-Type: 4,ENCRYPTED").is_some() {
+        let why = format!(
+            "the private key is encrypted in the legacy OpenSSL format \
+             (Proc-Type: 4,ENCRYPTED), which rustls can't read; {CONVERT_KEY}, \
+             or build with the `openssl` feature"
         );
-        return Err(TlsError::new(TlsErrorKind::Unsupported, msg).into());
+        return Err(unsupported_key_err(path, why));
     }
 
     PrivateKeyDer::from_pem_slice(&pem).map_err(|e| match e {
         rustls::pki_types::pem::Error::NoItemsFound => bad_file_err(path, "no private key found"),
         e => bad_file_err(path, e),
     })
+}
+
+/// A private key in a form that rustls, or this build, can't read.
+#[cfg(any(feature = "tls", feature = "smol-tls"))]
+fn unsupported_key_err(path: &std::path::Path, why: impl std::fmt::Display) -> Error {
+    TlsError::new(
+        TlsErrorKind::Unsupported,
+        format!("{}: {why}", path.display()),
+    )
+    .into()
+}
+
+/// Decrypts an encrypted PKCS#8 key with `password`. `pem` starts at the
+/// key's `-----BEGIN ENCRYPTED PRIVATE KEY-----` line, and `path` is the
+/// file it came from, for the errors.
+#[cfg(any(feature = "tls", feature = "smol-tls"))]
+fn decrypt_private_key(
+    path: &std::path::Path,
+    pem: &[u8],
+    password: &str,
+) -> Result<PrivateKeyDer<'static>> {
+    const END: &[u8] = b"-----END ENCRYPTED PRIVATE KEY-----";
+
+    if password.is_empty() {
+        return Err(bad_file_err(
+            path,
+            "the private key is encrypted and no private_key_password is set",
+        ));
+    }
+    let end = pem
+        .windows(END.len())
+        .position(|w| w == END)
+        .map(|i| i + END.len())
+        .ok_or_else(|| bad_file_err(path, "the encrypted private key has no END line"))?;
+    let (_, der) = pkcs8::der::pem::decode_vec(&pem[..end]).map_err(|e| {
+        bad_file_err(
+            path,
+            format!("the encrypted private key is not valid PEM: {e}"),
+        )
+    })?;
+    // A scheme pkcs5 does not know at all (such as the PKCS#12 PBEs of
+    // `openssl pkcs8 -topk8` in OpenSSL 1.x) fails already here.
+    let info = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der.as_slice()).map_err(|e| {
+        let why = format!(
+            "the encrypted private key is not PKCS#8 with a supported \
+             encryption scheme ({e}); {CONVERT_KEY}"
+        );
+        unsupported_key_err(path, why)
+    })?;
+    let key = info.decrypt(password).map_err(|e| match e {
+        pkcs8::Error::EncryptedPrivateKey(
+            pkcs8::pkcs5::Error::UnsupportedAlgorithm { .. }
+            | pkcs8::pkcs5::Error::NoPbes1CryptSupport,
+        ) => {
+            let why = format!(
+                "the private key's encryption scheme is not supported \
+                 (PBES2 with AES-CBC or 3DES-CBC is); {CONVERT_KEY}"
+            );
+            unsupported_key_err(path, why)
+        }
+        _ => bad_file_err(
+            path,
+            "the private key could not be decrypted: wrong private key password?",
+        ),
+    })?;
+    Ok(PrivateKeyDer::Pkcs8(key.as_bytes().to_vec().into()))
 }
 
 /// Builds an OpenSSL [`SslConnector`] from [`TlsOptions`](crate::TlsOptions).
@@ -1279,18 +1363,15 @@ mod tests {
         assert!(msg.ends_with(": no private key found"), "{msg}");
     }
 
-    // An encrypted key, in either PEM form, is `Unsupported`, password or
-    // not, with a message saying what to do. It is recognised by its
-    // markers, so the encrypted contents here are made up.
+    // A key in the older PEM encryption is `Unsupported`, password or not,
+    // with a message saying what to do. It is recognised by its markers, so
+    // the encrypted contents here are made up.
     #[test]
-    fn test_encrypted_private_key_is_unsupported() {
+    fn test_legacy_encrypted_private_key_is_unsupported() {
         let (cert, key) = cert_and_key("client.invalid");
         let cert = write(cert.as_bytes());
-        let pkcs8 = "-----BEGIN ENCRYPTED PRIVATE KEY-----\n\
-                     MIGbMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAhOoQhvWVS4KgICCAAw\n\
-                     -----END ENCRYPTED PRIVATE KEY-----\n";
-        // The older form, an encrypted SEC1 key: the base64 body would not
-        // parse, since the headers precede it.
+        // An encrypted SEC1 key: the base64 body would not parse, since the
+        // headers precede it.
         let body: String = key.lines().filter(|l| !l.starts_with("-----")).collect();
         let legacy = format!(
             "-----BEGIN EC PRIVATE KEY-----\n\
@@ -1298,17 +1379,16 @@ mod tests {
              DEK-Info: AES-256-CBC,8B1F1B0D2D0C0E3A4F5E6D7C8B9A0F1E\n\n\
              {body}\n-----END EC PRIVATE KEY-----\n"
         );
-        for pem in [pkcs8.to_string(), legacy] {
-            let key = write(pem.as_bytes());
-            for password in ["", "secret"] {
-                let tls = client_opts(&cert, &key)
-                    .private_key_password(password)
-                    .finalize();
-                let (kind, msg) = tls_err(&tls);
-                assert_eq!(kind, TlsErrorKind::Unsupported, "{msg}");
-                assert!(msg.contains("encrypted"), "{msg}");
-                assert!(msg.contains("`openssl` feature"), "{msg}");
-            }
+        let key = write(legacy.as_bytes());
+        for password in ["", "secret"] {
+            let tls = client_opts(&cert, &key)
+                .private_key_password(password)
+                .finalize();
+            let (kind, msg) = tls_err(&tls);
+            assert_eq!(kind, TlsErrorKind::Unsupported, "{msg}");
+            assert!(msg.contains("encrypted"), "{msg}");
+            assert!(msg.contains("openssl pkcs8"), "{msg}");
+            assert!(msg.contains("`openssl` feature"), "{msg}");
         }
     }
 

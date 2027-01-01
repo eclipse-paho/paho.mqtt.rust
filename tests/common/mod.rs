@@ -351,6 +351,9 @@ pub struct TestCerts {
     /// PEM file holding that certificate's private key, for
     /// `TlsOptions::private_key`.
     pub client_key_file: tempfile::TempPath,
+    /// That private key as PKCS#8 DER, for tests that store it another way
+    /// (encrypted, say).
+    pub client_key_der: Vec<u8>,
     /// PEM file holding a client certificate signed by an intermediate CA,
     /// followed by the intermediate, which the CA signed: a chain the
     /// server can check only if the client sends all of it.
@@ -484,6 +487,7 @@ impl TestCerts {
             intermediate_file: write(int_cert.pem()),
             client_cert_file: write(client_cert.pem()),
             client_key_file: write(client_key.serialize_pem()),
+            client_key_der: client_key.serialize_der(),
             client_chain_file: write(chain_cert.pem() + &int_cert.pem()),
             client_chain_key_file: write(chain_key.serialize_pem()),
             ca_der: ca_cert.der().to_vec(),
