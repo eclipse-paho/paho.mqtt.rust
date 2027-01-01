@@ -108,8 +108,12 @@ pub enum Durability {
 ///
 /// The persistence type can be created from any string, OS string, or path,
 /// owned or by reference, to indicate file persistence to that directory.
+///
+/// It is `#[non_exhaustive]`, so more kinds of store may be added; a `match`
+/// on it outside this crate needs a wildcard arm.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Default)]
+#[non_exhaustive]
 pub enum PersistenceType {
     /// Messages are persisted to files in the current working directory.
     File,
