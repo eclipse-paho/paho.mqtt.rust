@@ -1081,6 +1081,10 @@ struct InflightPublish {
     /// persistence, whose original token is long gone.
     tx: Completer<PublishResponse>,
     phase: PublishPhase,
+    /// What a successful PUBREC said, held for the token until the PUBCOMP
+    /// arrives. `None` if it was a plain `Success` with no properties, as
+    /// most are, so the usual exchange allocates nothing for it.
+    pubrec: Option<Box<(ReasonCode, Properties)>>,
     /// `false` while the message is queued for a free window slot; only sent
     /// messages count against the in-flight limit.
     sent: bool,
@@ -1213,6 +1217,7 @@ impl SessionState {
         let rec = InflightPublish {
             tx,
             phase,
+            pubrec: None,
             sent,
             seq,
         };
@@ -3068,6 +3073,9 @@ impl<B: Backend> Session<B> {
                     let inflight = self.state.mark_sent(rec.packet_id).expect("checked above");
                     inflight.phase = PublishPhase::AwaitingPubComp;
                     inflight.seq = order;
+                    if rec.reason_code != ReasonCode::Success || !rec.properties.is_empty() {
+                        inflight.pubrec = Some(Box::new((rec.reason_code, rec.properties)));
+                    }
                     self.queue_reply(&Packet::PubRel(PubAck::new(rec.packet_id)))?;
                     self.persist_last_frame(rec.packet_id, order);
                 } else {
@@ -3086,12 +3094,17 @@ impl<B: Backend> Session<B> {
             }
 
             // ---- QoS 2 outbound: PUBCOMP → resolve token ----
+            // The PUBREC had the broker's verdict on the message, so on
+            // success its reason code is the one reported.
             Packet::PubComp(comp) => {
                 self.check_publish_ack(PacketType::PubComp, comp.packet_id)?;
                 if let Some(rec) = self.state.remove(comp.packet_id) {
                     self.persist_remove(b's', comp.packet_id);
-                    rec.tx
-                        .complete(publish_outcome(comp.reason_code, comp.properties));
+                    let mut res = publish_outcome(comp.reason_code, comp.properties);
+                    if let (Ok(rsp), Some(pubrec)) = (&mut res, rec.pubrec) {
+                        (rsp.reason_code, rsp.pubrec_properties) = *pubrec;
+                    }
+                    rec.tx.complete(res);
                 }
                 self.drain_deferred()?;
             }

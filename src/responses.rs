@@ -172,7 +172,8 @@ impl ConnectResponse {
 /// Response data for a completed PUBLISH operation.
 ///
 /// For QoS 0 the token resolves immediately with defaults. For QoS 1 the data
-/// comes from the PUBACK packet; for QoS 2 from the PUBCOMP.
+/// comes from the PUBACK packet. QoS 2 has two acknowledgements, the PUBREC
+/// and then the PUBCOMP, and the response reports both.
 ///
 /// A response is only produced for a *successful* acknowledgement. When the
 /// broker answers with an error reason code (0x80 and above — `NotAuthorized`,
@@ -188,10 +189,18 @@ impl ConnectResponse {
 /// fields, rather than writing a struct literal.
 #[non_exhaustive]
 pub struct PublishResponse {
-    /// Reason code from PUBACK or PUBCOMP (MQTT v5 only). `Success` on v3.
+    /// Reason code from the PUBACK (QoS 1) or the PUBREC (QoS 2). MQTT v5
+    /// only; `Success` on v3.
+    ///
+    /// For QoS 2 it is the PUBREC that says what became of the message. The
+    /// only success code a PUBCOMP can carry is `Success`.
     pub reason_code: ReasonCode,
-    /// MQTT v5 properties. Empty on v3.
+    /// MQTT v5 properties from the PUBACK (QoS 1) or the PUBCOMP (QoS 2).
+    /// Empty on v3.
     pub properties: Properties,
+    /// MQTT v5 properties from the PUBREC (QoS 2 only). Empty for the other
+    /// QoS levels, and on v3.
+    pub pubrec_properties: Properties,
 }
 
 impl PublishResponse {
@@ -199,15 +208,18 @@ impl PublishResponse {
     /// `ReasonString`). Diagnostic only — never for programmatic decisions.
     ///
     /// These responses report only success, so a server rarely sends one.
+    /// For QoS 2 this is the PUBCOMP's; any from the PUBREC is in
+    /// [`pubrec_properties`](Self::pubrec_properties).
     pub fn reason_string(&self) -> Option<&str> {
         self.properties.get_str(PropertyId::ReasonString)
     }
 
-    /// Create a new response
+    /// Create a new response, with no PUBREC properties.
     pub fn new(reason_code: ReasonCode, properties: Properties) -> Self {
         Self {
             reason_code,
             properties,
+            pubrec_properties: Properties::new(),
         }
     }
 }
@@ -405,10 +417,17 @@ mod tests {
         let pub_resp = PublishResponse {
             reason_code: ReasonCode::NoMatchingSubscribers,
             properties: Properties::new(),
+            pubrec_properties: [Property::ReasonString("nobody".into())]
+                .into_iter()
+                .collect(),
         };
         let back: PublishResponse =
             serde_json::from_str(&serde_json::to_string(&pub_resp).unwrap()).unwrap();
         assert_eq!(back.reason_code, ReasonCode::NoMatchingSubscribers);
+        assert_eq!(
+            back.pubrec_properties.get_str(PropertyId::ReasonString),
+            Some("nobody")
+        );
 
         let sub = SubscribeResponse {
             reason_codes: vec![ReasonCode::GrantedQos1, ReasonCode::NotAuthorized],

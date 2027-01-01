@@ -32,7 +32,7 @@ use crate::{
     AsyncClient, AsyncReceiver, ConnectOptions, ConnectResponse, ConnectionState, CreateOptions,
     DeliveryToken, DisconnectCause, DisconnectOptions, Error, Event, Message, MqttVersion,
     Properties, PublishResponse, QoS, Result, SubscribeOptions, SubscribeResponse, SyncReceiver,
-    UserData,
+    UnsubscribeResponse, UserData,
 };
 use std::time::Duration;
 
@@ -310,9 +310,8 @@ impl Client {
     /// * `topic` The topic to unsubscribe. It must match a topic from a
     ///   previous subscribe.
     ///
-    pub fn unsubscribe(&self, topic: &str) -> Result<()> {
-        self.cli.unsubscribe(topic).wait_for(self.timeout)?;
-        Ok(())
+    pub fn unsubscribe(&self, topic: &str) -> Result<UnsubscribeResponse> {
+        self.cli.unsubscribe(topic).wait_for(self.timeout)
     }
 
     /// Unsubscribes from a single topic.
@@ -323,33 +322,39 @@ impl Client {
     ///   previous subscribe.
     /// * `props` MQTT v5 properties for the unsubscribe.
     ///
-    pub fn unsubscribe_with_options<S, P>(&self, topic: S, props: P) -> Result<()>
+    pub fn unsubscribe_with_options<S, P>(&self, topic: S, props: P) -> Result<UnsubscribeResponse>
     where
         S: Into<String>,
         P: Into<Properties>,
     {
         self.cli
             .unsubscribe_with_options(topic, props)
-            .wait_for(self.timeout)?;
-        Ok(())
+            .wait_for(self.timeout)
     }
 
     /// Unsubscribes from multiple topics simultaneously.
+    ///
+    /// On v5 this returns `Ok` even if the server refused some of the topics,
+    /// or all of them. Check each of the response's `reason_codes` with
+    /// `ReasonCode::is_err()`.
     ///
     /// # Arguments
     ///
     /// * `topic` The topics to unsubscribe. Each must match a topic from a
     ///   previous subscribe.
     ///
-    pub fn unsubscribe_many<T>(&self, topics: &[T]) -> Result<()>
+    pub fn unsubscribe_many<T>(&self, topics: &[T]) -> Result<UnsubscribeResponse>
     where
         T: AsRef<str>,
     {
-        self.cli.unsubscribe_many(topics).wait_for(self.timeout)?;
-        Ok(())
+        self.cli.unsubscribe_many(topics).wait_for(self.timeout)
     }
 
     /// Unsubscribes from multiple topics simultaneously.
+    ///
+    /// On v5 this returns `Ok` even if the server refused some of the topics,
+    /// or all of them. Check each of the response's `reason_codes` with
+    /// `ReasonCode::is_err()`.
     ///
     /// # Arguments
     ///
@@ -357,15 +362,18 @@ impl Client {
     ///   previous subscribe.
     /// * `props` MQTT v5 properties for the unsubscribe.
     ///
-    pub fn unsubscribe_many_with_options<T, P>(&self, topics: &[T], props: P) -> Result<()>
+    pub fn unsubscribe_many_with_options<T, P>(
+        &self,
+        topics: &[T],
+        props: P,
+    ) -> Result<UnsubscribeResponse>
     where
         T: AsRef<str>,
         P: Into<Properties>,
     {
         self.cli
             .unsubscribe_many_with_options(topics, props)
-            .wait_for(self.timeout)?;
-        Ok(())
+            .wait_for(self.timeout)
     }
 
     /// Starts the client consuming messages.

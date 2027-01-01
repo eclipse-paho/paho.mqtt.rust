@@ -77,7 +77,9 @@ impl Message {
     ///
     /// * `topic` The topic on which the message is published.
     /// * `payload` The binary payload of the message
-    /// * `qos` The quality of service for message delivery (0, 1, or 2)
+    /// * `qos` The quality of service for message delivery, as a [`QoS`] value
+    ///   (`QOS_0`, `QOS_1`, or `QOS_2`). To use an integer, convert it with
+    ///   `QoS::try_from()`.
     pub fn new<S, V, Q>(topic: S, payload: V, qos: Q) -> Self
     where
         S: Into<String>,
@@ -98,7 +100,9 @@ impl Message {
     ///
     /// * `topic` The topic on which the message is published.
     /// * `payload` The binary payload of the message
-    /// * `qos` The quality of service for message delivery (0, 1, or 2)
+    /// * `qos` The quality of service for message delivery, as a [`QoS`] value
+    ///   (`QOS_0`, `QOS_1`, or `QOS_2`). To use an integer, convert it with
+    ///   `QoS::try_from()`.
     pub fn new_retained<S, V, Q>(topic: S, payload: V, qos: Q) -> Self
     where
         S: Into<String>,

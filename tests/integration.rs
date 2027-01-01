@@ -1392,6 +1392,77 @@ fn test_ack_error_codes_policy() {
     broker.join().unwrap();
 }
 
+/// The synchronous client reports the per-filter codes of an
+/// `unsubscribe_many()`, which are the only sign that a filter was refused.
+#[test]
+fn test_sync_unsubscribe_reports_codes() {
+    let (uri, broker) = refusing_broker();
+    let cli = mqtt::Client::new(uri).unwrap();
+    cli.connect(mqtt::ConnectOptions::new_v5())
+        .expect("connect");
+
+    let res = cli.unsubscribe(topic!("denied"));
+    assert!(not_authorized(&res), "unsubscribe: {res:?}");
+
+    let rsp = cli
+        .unsubscribe_many(&[topic!("a"), topic!("b")])
+        .expect("unsubscribe_many resolves Ok");
+    assert_eq!(rsp.reason_codes, vec![mqtt::ReasonCode::NotAuthorized; 2]);
+
+    cli.disconnect(None).ok();
+    broker.join().unwrap();
+}
+
+/// A QoS 2 token reports both acknowledgements: the reason code and
+/// properties of the PUBREC, and the properties of the PUBCOMP.
+#[test]
+fn test_qos2_response_includes_pubrec() {
+    use mqtt::{
+        PropertyId, ReasonCode,
+        paho_mqtt_codec::{ConnAck, Packet, Properties, Property, PubAck},
+    };
+
+    let reason =
+        |s: &str| -> Properties { [Property::ReasonString(s.into())].into_iter().collect() };
+    let broker = common::spawn_broker(move |pkt| match pkt {
+        Packet::Connect(_) => vec![Packet::ConnAck(ConnAck::new(false, ReasonCode::Success))],
+        Packet::Publish(p) => vec![Packet::PubRec(PubAck::with_properties(
+            p.packet_id.unwrap(),
+            ReasonCode::NoMatchingSubscribers,
+            reason("from pubrec"),
+        ))],
+        Packet::PubRel(rel) => vec![Packet::PubComp(PubAck::with_properties(
+            rel.packet_id,
+            ReasonCode::Success,
+            reason("from pubcomp"),
+        ))],
+        _ => vec![],
+    });
+
+    let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
+    cli.connect(mqtt::ConnectOptions::new_v5())
+        .wait()
+        .expect("connect");
+
+    let rsp = cli
+        .publish(mqtt::Message::new(topic!("qos2"), "x", mqtt::QOS_2))
+        .wait_for(Duration::from_secs(5))
+        .expect("publish");
+    assert_eq!(rsp.reason_code, ReasonCode::NoMatchingSubscribers);
+    assert_eq!(
+        rsp.pubrec_properties.get_str(PropertyId::ReasonString),
+        Some("from pubrec")
+    );
+    assert_eq!(
+        rsp.properties.get_str(PropertyId::ReasonString),
+        Some("from pubcomp")
+    );
+
+    cli.disconnect(None).wait().ok();
+    drop(cli);
+    broker.join();
+}
+
 /////////////////////////////////////////////////////////////////////////////
 // WebSocket over TLS
 /////////////////////////////////////////////////////////////////////////////
