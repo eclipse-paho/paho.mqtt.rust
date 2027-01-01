@@ -19,16 +19,18 @@
  *    Frank Pagliughi - initial implementation and documentation
  *******************************************************************************/
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
-use std::sync::Arc;
 use std::{
     fmt,
     path::{Path, PathBuf},
 };
-
 use crate::connect_options::Redacted;
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use std::sync::Arc;
+
 #[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::{AsyncClient, TlsError, TlsErrorCallback};
+
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 

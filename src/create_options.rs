@@ -20,14 +20,16 @@
  *    Frank Pagliughi - initial implementation and documentation
  *******************************************************************************/
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
-use crate::{AsyncClient, Client, Result};
 use crate::{
     ClientPersistence, Durability, MqttVersion, PersistenceType, UserData, UserPersistence,
 };
+use std::time::Duration;
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use crate::{AsyncClient, Client, Result};
+
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 
 /////////////////////////////////////////////////////////////////////////////
 //                            RuntimeMode
