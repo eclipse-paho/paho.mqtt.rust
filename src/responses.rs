@@ -31,13 +31,8 @@ use crate::{Properties, PropertyId, QoS, ReasonCode};
 use serde::{Deserialize, Serialize};
 
 /// Response data from a CONNECT → CONNACK exchange.
-///
-/// The type is `#[non_exhaustive]`, so that a field can be added without a
-/// breaking change: outside this crate, start from [`Default`] and set the public
-/// fields, rather than writing a struct literal.
 #[derive(Clone, Default, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[non_exhaustive]
 pub struct ConnectResponse {
     /// The URI of the server.
     pub server_uri: String,
@@ -182,13 +177,8 @@ impl ConnectResponse {
 /// [`Error::ReasonCode`](crate::Error::ReasonCode) carrying that code and the
 /// acknowledgement's properties, so `reason_code` here is always a success
 /// code (`Success` or `NoMatchingSubscribers`).
-///
-/// The type is `#[non_exhaustive]`, so that a field can be added without a
-/// breaking change: outside this crate, start from [`new`](Self::new) or [`Default`] and set the public
-/// fields, rather than writing a struct literal.
 #[derive(Clone, Default, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[non_exhaustive]
 pub struct PublishResponse {
     /// Reason code from the PUBACK (QoS 1) or the PUBREC (QoS 2). MQTT v5
     /// only; `Success` on v3.
@@ -235,13 +225,8 @@ impl PublishResponse {
 /// may succeed for some filters and fail for others, so it always resolves
 /// `Ok` and `reason_codes` must be inspected per filter — check each code
 /// with `ReasonCode::is_err()`.
-///
-/// The type is `#[non_exhaustive]`, so that a field can be added without a
-/// breaking change: outside this crate, start from [`new`](Self::new) or [`Default`] and set the public
-/// fields, rather than writing a struct literal.
 #[derive(Clone, Default, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[non_exhaustive]
 pub struct SubscribeResponse {
     /// Per-topic reason codes from the SUBACK.
     ///
@@ -277,13 +262,8 @@ impl SubscribeResponse {
 /// [`unsubscribe_many`](crate::AsyncClient::unsubscribe_many) always
 /// resolves `Ok` with the per-filter codes. On v3 there are no codes, so an
 /// unsubscribe never fails once acknowledged.
-///
-/// The type is `#[non_exhaustive]`, so that a field can be added without a
-/// breaking change: outside this crate, start from [`new`](Self::new) or [`Default`] and set the public
-/// fields, rather than writing a struct literal.
 #[derive(Clone, Default, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[non_exhaustive]
 pub struct UnsubscribeResponse {
     /// Per-topic reason codes from the UNSUBACK (MQTT v5 only). Empty on v3.
     pub reason_codes: Vec<ReasonCode>,

@@ -5,7 +5,7 @@
 //
 
 /*******************************************************************************
- * Copyright (c) 2019-2026 Frank Pagliughi <fpagliughi@mindspring.com>
+ * Copyright (c) 2019-2027 Frank Pagliughi <fpagliughi@mindspring.com>
  *
  * All rights reserved. This program and the accompanying materials
  * are made available under the terms of the Eclipse Public License v2.0
@@ -138,15 +138,9 @@ impl TryFrom<u8> for RetainHandling {
 /// Defaults for each of these keep the original v3 behavior. They are MQTT
 /// v5 only: on a v3 connection a subscribe with any of them changed from
 /// its default fails with [`Error::WrongMqttVersion`].
-///
-/// The type is `#[non_exhaustive]`, so that a field can be added without a
-/// breaking change: outside this crate, start from the builder or
-/// [`Default`] and set the public fields, rather than writing a struct
-/// literal.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct SubscribeOptions {
     /// Whether the client should receive its own published messages.
     /// Set to `true` to prevent this from happening.

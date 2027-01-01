@@ -4,7 +4,7 @@
 //
 
 /*******************************************************************************
- * Copyright (c) 2017-2026 Frank Pagliughi <fpagliughi@mindspring.com>
+ * Copyright (c) 2017-2027 Frank Pagliughi <fpagliughi@mindspring.com>
  *
  * All rights reserved. This program and the accompanying materials
  * are made available under the terms of the Eclipse Public License v2.0
@@ -31,15 +31,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 /// The collection of options for disconnecting from the client.
-///
-/// The type is `#[non_exhaustive]`, so that a field can be added without a
-/// breaking change: outside this crate, start from the builder or
-/// [`Default`] and set the public fields, rather than writing a struct
-/// literal.
 #[derive(Debug, Default, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
-#[non_exhaustive]
 pub struct DisconnectOptions {
     /// A delay to disconnect to allow any in-flight messages to complete.
     /// This has a resolution of milliseconds.
