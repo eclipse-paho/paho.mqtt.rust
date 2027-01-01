@@ -5,7 +5,7 @@
 //
 
 /*******************************************************************************
- * Copyright (c) 2017-2026 Frank Pagliughi <fpagliughi@mindspring.com>
+ * Copyright (c) 2017-2027 Frank Pagliughi <fpagliughi@mindspring.com>
  *
  * All rights reserved. This program and the accompanying materials
  * are made available under the terms of the Eclipse Public License v2.0
@@ -1333,11 +1333,6 @@ impl ConnectOptionsBuilder {
         self
     }
 
-    /// Finalize the builder to create the connect options.
-    pub fn finalize(&self) -> ConnectOptions {
-        Self::build(self.0.clone(), self.1)
-    }
-
     /// Puts a Will Delay Interval set on the builder into the Will.
     ///
     /// With no Will it goes into the connect properties instead, where it
@@ -1352,6 +1347,26 @@ impl ConnectOptionsBuilder {
             props.insert(Property::WillDelayInterval(secs));
         }
         opts
+    }
+
+    /// Finalize the builder to create the connect options.
+    pub fn finalize(&self) -> ConnectOptions {
+        Self::build(self.0.clone(), self.1)
+    }
+
+    /// Takes the connect options out of the builder, leaving it in its default
+    /// state.
+    ///
+    /// The options are those [`finalize`](Self::finalize) would return, but
+    /// moved rather than copied. The builder can be used again, starting from
+    /// the defaults.
+    ///
+    /// That includes the protocol version: a builder made with
+    /// [`new_v5`](Self::new_v5), say, goes back to choosing none, as from
+    /// [`new`](Self::new). A Will Delay Interval set on the builder goes into
+    /// the Will, as with `finalize`, and is cleared from the builder.
+    pub fn take(&mut self) -> ConnectOptions {
+        std::mem::take(self).into()
     }
 }
 
@@ -2305,5 +2320,39 @@ mod tests {
             .receive_maximum(10)
             .finalize();
         assert!(matches!(opts.check(), Err(Error::WrongMqttVersion)));
+    }
+
+    /// `take` gives what `finalize` would, Will Delay Interval included,
+    /// moving rather than copying, and resets the whole builder.
+    #[test]
+    fn test_take() {
+        let mut bld = ConnectOptionsBuilder::new_v5();
+        bld.user_name(NAME)
+            .password(PSWD)
+            .will_message(crate::Message::new("will", "bye", QoS1))
+            .will_delay_interval(30);
+
+        let name_ptr = bld.0.user_name.as_ref().unwrap().as_ptr();
+        let expected = format!("{:?}", bld.finalize());
+
+        let opts = bld.take();
+        assert_eq!(format!("{opts:?}"), expected);
+        assert_eq!(opts.user_name.as_ref().unwrap().as_ptr(), name_ptr);
+        assert_eq!(opts.password.as_deref(), Some(PSWD.as_bytes()));
+        let will = opts.will.as_ref().unwrap();
+        assert_eq!(will.props.get_will_delay_interval(), Some(30));
+
+        // Nothing is left behind: not the version, nor the Will delay.
+        assert_eq!(bld.1, None);
+        assert_eq!(
+            format!("{:?}", bld.finalize()),
+            format!("{:?}", ConnectOptions::default())
+        );
+
+        // The builder can be used again, and `take` ends a chain.
+        let opts = bld.user_name("other").take();
+        assert_eq!(opts.user_name.as_deref(), Some("other"));
+        assert_eq!(opts.mqtt_version, None);
+        assert!(opts.will.is_none());
     }
 }

@@ -313,6 +313,16 @@ impl DisconnectOptionsBuilder {
         self.session_expiry_interval(days.saturating_mul(86_400))
     }
 
+    /// Takes the disconnect options out of the builder, leaving it in its
+    /// default state.
+    ///
+    /// The options are those [`finalize`](Self::finalize) would return, but
+    /// moved rather than copied. The builder can be used again, starting
+    /// from the defaults.
+    pub fn take(&mut self) -> DisconnectOptions {
+        std::mem::take(self).into()
+    }
+
     /// Finalize the builder to create the disconnect options.
     pub fn finalize(&self) -> DisconnectOptions {
         self.0.clone()
@@ -638,5 +648,24 @@ mod tests {
         let users: Vec<_> = opts.props.user_iter().collect();
         assert_eq!(users, [("k", "1"), ("k", "2")]);
         assert_eq!(opts.props.get_reason_string().as_deref(), Some("bye"));
+    }
+
+    /// `take` moves the options out and leaves the builder at its defaults.
+    #[test]
+    fn test_take() {
+        let mut bld = DisconnectOptionsBuilder::new();
+        bld.timeout(Duration::from_secs(5))
+            .publish_will_message()
+            .reason_string("bye");
+
+        let opts = bld.take();
+        assert_eq!(opts.timeout, Duration::from_secs(5));
+        assert_eq!(opts.reason_code, ReasonCode::DisconnectWithWillMessage);
+        assert_eq!(opts.props.get_reason_string().as_deref(), Some("bye"));
+
+        let opts = bld.take();
+        assert_eq!(opts.timeout, DisconnectOptions::default().timeout);
+        assert_eq!(opts.reason_code, ReasonCode::NormalDisconnection);
+        assert!(opts.props.is_empty());
     }
 }

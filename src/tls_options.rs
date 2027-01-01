@@ -4,7 +4,7 @@
 //
 
 /*******************************************************************************
- * Copyright (c) 2017-2026 Frank Pagliughi <fpagliughi@mindspring.com>
+ * Copyright (c) 2017-2027 Frank Pagliughi <fpagliughi@mindspring.com>
  *
  * All rights reserved. This program and the accompanying materials
  * are made available under the terms of the Eclipse Public License v2.0
@@ -633,6 +633,19 @@ impl TlsOptionsBuilder {
     pub fn finalize(&self) -> TlsOptions {
         self.0.clone()
     }
+
+    /// Takes the TLS options out of the builder, leaving it in its default
+    /// state.
+    ///
+    /// The options are those [`finalize`](Self::finalize) would return, but
+    /// moved rather than copied. The builder can be used again, starting from
+    /// the defaults.
+    ///
+    /// The defaults verify the broker's certificate, so a builder that had
+    /// turned that off has it on again.
+    pub fn take(&mut self) -> TlsOptions {
+        std::mem::take(self).into()
+    }
 }
 
 /// Takes the options a builder holds, the same as
@@ -995,5 +1008,28 @@ mod tests {
         assert!(!opts.enable_server_cert_auth());
         assert!(opts.is_default_trust_store_disabled());
         assert_eq!(["mqtt", "x-amzn-mqtt-ca"], opts.alpn_protos());
+    }
+
+    /// `take` moves the options out and leaves the builder at its defaults,
+    /// which verify the broker.
+    #[test]
+    fn test_take() {
+        let mut bld = TlsOptionsBuilder::new();
+        bld.trust_store("ca.pem")
+            .private_key_password("secret")
+            .enable_server_cert_auth(false)
+            .verify(false);
+
+        let opts = bld.take();
+        assert_eq!(Some(Path::new("ca.pem")), opts.trust_store());
+        assert_eq!(Some("secret"), opts.private_key_password.as_deref());
+        assert!(!opts.enable_server_cert_auth);
+        assert!(!opts.verify);
+
+        let opts = bld.take();
+        assert_eq!(None, opts.trust_store());
+        assert_eq!(None, opts.private_key_password);
+        assert!(opts.enable_server_cert_auth);
+        assert!(opts.verify);
     }
 }

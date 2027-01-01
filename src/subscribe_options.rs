@@ -330,6 +330,16 @@ impl SubscribeOptionsBuilder {
         self
     }
 
+    /// Takes the subscribe options out of the builder, leaving it in its
+    /// default state.
+    ///
+    /// The options are those [`finalize`](Self::finalize) would return, but
+    /// moved rather than copied. The builder can be used again, starting
+    /// from the defaults.
+    pub fn take(&mut self) -> SubscribeOptions {
+        std::mem::take(self).into()
+    }
+
     /// Finalizes the builder to create the subscribe options.
     pub fn finalize(&self) -> SubscribeOptions {
         self.0
@@ -574,5 +584,17 @@ mod tests {
         assert_eq!(take(b), expected);
         assert_eq!(b.finalize(), expected);
         assert_ne!(take(b), SubscribeOptions::default());
+    }
+
+    /// `take` returns the options and leaves the builder at its defaults.
+    #[test]
+    fn test_take() {
+        let mut bld = SubscribeOptionsBuilder::new();
+        bld.no_local(true)
+            .retain_handling(RetainHandling::SendRetainedOnNew);
+
+        let expected = SubscribeOptions::new(true, false, RetainHandling::SendRetainedOnNew);
+        assert_eq!(bld.take(), expected);
+        assert_eq!(bld.finalize(), SubscribeOptions::default());
     }
 }
