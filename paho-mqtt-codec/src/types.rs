@@ -58,9 +58,6 @@ impl MqttVersion {
     /// The latest v3 revision, v3.1.1.
     /// Clients should typically use this for v3 connections.
     pub const V3: MqttVersion = Self::V3_1_1;
-    /// Default: (currently v5)
-    #[allow(non_upper_case_globals)]
-    pub const Default: MqttVersion = Self::V5;
 
     /// The protocol name carried in CONNECT for this version.
     pub fn protocol_name(self) -> &'static str {
@@ -209,7 +206,7 @@ mod tests {
         assert_eq!(MqttVersion::V3_1_1 as u8, 4);
         assert_eq!(MqttVersion::V5 as u8, 5);
         assert_eq!(MqttVersion::V3, MqttVersion::V3_1_1);
-        assert_eq!(MqttVersion::Default, MqttVersion::default());
+        assert_eq!(MqttVersion::default(), MqttVersion::V5);
     }
 
     #[test]

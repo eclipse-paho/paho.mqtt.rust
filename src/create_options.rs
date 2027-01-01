@@ -445,7 +445,7 @@ impl Default for CreateOptions {
             persist_qos0: true,
             persistence_durability: Durability::default(),
             persist_timeout: Duration::from_secs(30),
-            mqtt_version: MqttVersion::Default,
+            mqtt_version: MqttVersion::default(),
             persistence: PersistenceType::default(),
             user_data: None,
             runtime_mode: RuntimeMode::default(),
