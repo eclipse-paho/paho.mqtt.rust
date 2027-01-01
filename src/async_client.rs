@@ -860,7 +860,7 @@ impl AsyncClient {
     /// # use paho_mqtt as mqtt;
     /// # fn main() -> mqtt::Result<()> {
     /// # let cli = mqtt::AsyncClient::new("mqtt://localhost:1883")?;
-    /// let mut msg = mqtt::Message::new("data", "payload", mqtt::QOS_1);
+    /// let mut msg = mqtt::Message::new("data", "payload", mqtt::QoS1);
     /// while let Err(mqtt::Error::Publish(cause, returned)) = cli.try_publish(msg) {
     ///     eprintln!("could not queue the message: {cause}");
     ///     msg = *returned; // ... and try again later
@@ -2779,7 +2779,7 @@ mod tests {
             cli.remove_message_callback();
         });
 
-        let msg = Message::new("t", "p", crate::QOS_0);
+        let msg = Message::new("t", "p", crate::QoS0);
         cli.dispatch_event(crate::runtime::Event::MessageArrived(msg.clone()));
         cli.dispatch_event(crate::runtime::Event::MessageArrived(msg));
 
@@ -3375,7 +3375,7 @@ mod tests {
     /// A message carrying the protocol's own bookkeeping, to prove the one
     /// handed back is the one given rather than a rebuild that lost fields.
     fn marked_message() -> Message {
-        let mut msg = Message::new_retained("data/t", "payload", crate::QOS_2);
+        let mut msg = Message::new_retained("data/t", "payload", crate::QoS2);
         msg.dup = true;
         msg.msgid = Some(7);
         msg
@@ -3419,14 +3419,14 @@ mod tests {
         let bld = crate::MessageBuilder::new()
             .topic("data/b")
             .payload("built")
-            .qos(crate::QOS_1)
+            .qos(crate::QoS1)
             .content_type("text/plain");
         match cli.try_publish(bld) {
             Err(Error::Publish(cause, back)) => {
                 assert!(matches!(*cause, Error::Disconnected), "{cause}");
                 assert_eq!(back.topic(), "data/b");
                 assert_eq!(back.payload(), b"built");
-                assert_eq!(back.qos(), crate::QOS_1);
+                assert_eq!(back.qos(), crate::QoS1);
                 assert_eq!(
                     back.properties().get_content_type().as_deref(),
                     Some("text/plain")
@@ -3661,7 +3661,7 @@ mod tests {
     fn dispatch_one_of_each(cli: &AsyncClient) {
         use crate::runtime::Event as Ev;
         cli.dispatch_event(Ev::Connected(crate::ConnectResponse::default()));
-        cli.dispatch_event(Ev::MessageArrived(Message::new("t", "p", crate::QOS_0)));
+        cli.dispatch_event(Ev::MessageArrived(Message::new("t", "p", crate::QoS0)));
         cli.dispatch_event(lost());
     }
 
@@ -3705,7 +3705,7 @@ mod tests {
         cli.dispatch_event(crate::runtime::Event::MessageArrived(Message::new(
             "t",
             "p",
-            crate::QOS_0,
+            crate::QoS0,
         )));
 
         assert_eq!(*calls.lock().unwrap(), 1, "the callback");
@@ -3727,7 +3727,7 @@ mod tests {
         cli.dispatch_event(crate::runtime::Event::MessageArrived(Message::new(
             "t",
             "p",
-            crate::QOS_0,
+            crate::QoS0,
         )));
 
         assert_eq!(*calls.lock().unwrap(), 1, "the callback still runs");
@@ -3788,7 +3788,7 @@ mod tests {
         cli.dispatch_event(crate::runtime::Event::MessageArrived(Message::new(
             "t",
             "p",
-            crate::QOS_0,
+            crate::QoS0,
         )));
         cli.dispatch_event(lost());
 

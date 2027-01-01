@@ -1407,7 +1407,7 @@ impl From<ConnectOptionsBuilder> for Option<ConnectOptions> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Property, QOS_1, TlsOptionsBuilder};
+    use crate::{Property, QoS1, TlsOptionsBuilder};
 
     const NAME: &str = "some-random-name";
     const PSWD: &str = "some-random-password";
@@ -1579,7 +1579,7 @@ mod tests {
     // first. Options that choose v3 are checked as before.
     #[test]
     fn test_check_without_a_version() {
-        let will = Message::new("t", "gone", crate::QOS_1);
+        let will = Message::new("t", "gone", crate::QoS1);
         let mut will_v5 = will.clone();
         will_v5.props.push_message_expiry_interval(60);
 
@@ -1626,7 +1626,7 @@ mod tests {
 
     #[test]
     fn test_set_and_clear() {
-        let msg = Message::new("lwt", "disconnected", QOS_1);
+        let msg = Message::new("lwt", "disconnected", QoS1);
         let ssl = TlsOptions::default();
 
         // user_name: set then clear
@@ -1677,7 +1677,7 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn test_serde_round_trip() {
-        let msg = Message::new("lwt", "gone", QOS_1);
+        let msg = Message::new("lwt", "gone", QoS1);
         let opts = ConnectOptionsBuilder::new()
             .keep_alive_interval(Duration::from_secs(45))
             .clean_start(false)

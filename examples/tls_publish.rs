@@ -115,7 +115,7 @@ fn main() -> mqtt::Result<()> {
         let msg = mqtt::MessageBuilder::new()
             .topic("test")
             .payload("Hello Rust MQTT secure world!")
-            .qos(mqtt::QOS_1)
+            .qos(mqtt::QoS1)
             .finalize();
 
         cli.publish(msg).await?;

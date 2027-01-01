@@ -78,7 +78,7 @@ impl Message {
     /// * `topic` The topic on which the message is published.
     /// * `payload` The binary payload of the message
     /// * `qos` The quality of service for message delivery, as a [`QoS`] value
-    ///   (`QOS_0`, `QOS_1`, or `QOS_2`). To use an integer, convert it with
+    ///   (`QoS0`, `QoS1`, or `QoS2`). To use an integer, convert it with
     ///   `QoS::try_from()`.
     pub fn new<S, V, Q>(topic: S, payload: V, qos: Q) -> Self
     where
@@ -101,7 +101,7 @@ impl Message {
     /// * `topic` The topic on which the message is published.
     /// * `payload` The binary payload of the message
     /// * `qos` The quality of service for message delivery, as a [`QoS`] value
-    ///   (`QOS_0`, `QOS_1`, or `QOS_2`). To use an integer, convert it with
+    ///   (`QoS0`, `QoS1`, or `QoS2`). To use an integer, convert it with
     ///   `QoS::try_from()`.
     pub fn new_retained<S, V, Q>(topic: S, payload: V, qos: Q) -> Self
     where
@@ -321,16 +321,16 @@ impl fmt::Display for Message {
 /// # Examples
 ///
 /// ```
-/// use paho_mqtt::{Message, QOS_1};
+/// use paho_mqtt::{Message, QoS1};
 ///
 /// let buf = vec![0u8, 1, 2, 3];
 /// let text = String::from("hello");
 ///
 /// // All of these are accepted.
-/// let _ = Message::new("data", b"literal", QOS_1);
-/// let _ = Message::new("data", &buf[..], QOS_1);
-/// let _ = Message::new("text", text.as_str(), QOS_1);
-/// let _ = Message::new("text", text, QOS_1);
+/// let _ = Message::new("data", b"literal", QoS1);
+/// let _ = Message::new("data", &buf[..], QoS1);
+/// let _ = Message::new("text", text.as_str(), QoS1);
+/// let _ = Message::new("text", text, QoS1);
 /// ```
 pub trait IntoPayload {
     /// Converts the value into a message payload.

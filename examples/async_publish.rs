@@ -53,7 +53,7 @@ fn main() {
 
         // Create a message and publish it
         println!("Publishing a message on the topic 'test'");
-        let msg = mqtt::Message::new("test", "Hello Rust MQTT world!", mqtt::QOS_1);
+        let msg = mqtt::Message::new("test", "Hello Rust MQTT world!", mqtt::QoS1);
         cli.publish(msg).await?;
 
         // Disconnect from the broker

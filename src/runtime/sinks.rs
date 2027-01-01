@@ -285,11 +285,11 @@ pub(crate) fn chain(first: Option<Parked>, second: Option<Parked>) -> Option<Par
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Disconnect, Error, QOS_1, ReasonCode};
+    use crate::{Disconnect, Error, QoS1, ReasonCode};
     use std::sync::Arc;
 
     fn msg(topic: &str) -> Message {
-        Message::new(topic, "payload", QOS_1)
+        Message::new(topic, "payload", QoS1)
     }
 
     /// Every sink receives every message, each in the shape it asked for.

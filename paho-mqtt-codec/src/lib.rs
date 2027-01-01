@@ -134,7 +134,7 @@ pub use properties::{
 pub use publish::{PubAck, PubComp, PubRec, PubRel, Publish, PublishBuilder};
 pub use reason_code::ReasonCode;
 pub use subscribe::{RetainHandling, SubAck, Subscribe, Subscription};
-pub use types::{MqttVersion, QOS_0, QOS_1, QOS_2, QoS};
+pub use types::{MqttVersion, QoS, QoS0, QoS1, QoS2};
 pub use unsubscribe::{UnsubAck, Unsubscribe};
 
 // The guides in `doc/`, compiled only by `cargo test --doc` so that their

@@ -47,7 +47,7 @@
 //! # {
 //! let cli = mqtt::Client::new("mqtt://localhost:1883")?;
 //! cli.connect(None)?;
-//! cli.publish(mqtt::Message::new("test", "Hello world!", mqtt::QOS_1))?;
+//! cli.publish(mqtt::Message::new("test", "Hello world!", mqtt::QoS1))?;
 //! cli.disconnect(None)?;
 //! # }
 //! # Ok(())
@@ -224,7 +224,7 @@ extern crate log;
 /// use mqtt::bytes::Bytes;
 ///
 /// let payload = Bytes::from_static(b"reused without copying");
-/// let msg = mqtt::Message::new("data", payload.clone(), mqtt::QOS_1);
+/// let msg = mqtt::Message::new("data", payload.clone(), mqtt::QoS1);
 /// assert_eq!(msg.payload(), &payload[..]);
 /// ```
 pub use bytes;
@@ -237,7 +237,7 @@ pub use crossbeam_channel::{self as sync_channel, Receiver as SyncReceiver};
 
 /// Re-export the codec
 pub use paho_mqtt_codec::{
-    self, Disconnect, MqttVersion, QOS_0, QOS_1, QOS_2, QoS, ReasonCode, topic as topic_rules,
+    self, Disconnect, MqttVersion, QoS, QoS0, QoS1, QoS2, ReasonCode, topic as topic_rules,
 };
 
 /// MQTT v5 enhanced authentication
@@ -323,7 +323,7 @@ pub mod server_response {
 #[doc(hidden)]
 /// The v1.x home of the version and QoS types, now from the codec.
 pub mod types {
-    pub use paho_mqtt_codec::{MqttVersion, QOS_0, QOS_1, QOS_2, QoS};
+    pub use paho_mqtt_codec::{MqttVersion, QoS, QoS0, QoS1, QoS2};
 }
 
 #[doc(hidden)]
@@ -424,14 +424,14 @@ mod tests {
             reason_code::ReasonCode,
             server_response::ConnectResponse,
             ssl_options::{SslOptions, SslOptionsBuilder, SslVersion},
-            types::{MqttVersion, QOS_1, QoS},
+            types::{MqttVersion, QoS, QoS1},
         };
 
         let res: Result<()> = Err(Error::Disconnected);
         assert!(res.is_err());
         let _store: Box<dyn ClientPersistence> = Box::new(MemPersistence::new());
         assert_eq!(ConnectResponse::default().reason_code, ReasonCode::Success);
-        assert_eq!(QOS_1, QoS::QoS1);
+        assert_eq!(QoS1, QoS::QoS1);
         assert_eq!(MqttVersion::V5 as u8, 5);
 
         let tls: SslOptions = SslOptionsBuilder::new()

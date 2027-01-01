@@ -47,9 +47,9 @@ async fn main() -> mqtt::Result<()> {
         .finalize();
 
     cli.connect(conn_opts).await?;
-    cli.subscribe("test/#", mqtt::QOS_1).await?;
+    cli.subscribe("test/#", mqtt::QoS1).await?;
 
-    cli.publish(mqtt::Message::new("test/hello", "Hello world!", mqtt::QOS_1))
+    cli.publish(mqtt::Message::new("test/hello", "Hello world!", mqtt::QoS1))
         .await?;
 
     // `None` arrives if the connection drops; the client reconnects if
@@ -72,7 +72,7 @@ fn main() -> mqtt::Result<()> {
     let cli = mqtt::Client::new("mqtt://localhost:1883")?;
 
     cli.connect(None)?;
-    cli.publish(mqtt::Message::new("test/hello", "Hello world!", mqtt::QOS_1))?;
+    cli.publish(mqtt::Message::new("test/hello", "Hello world!", mqtt::QoS1))?;
     cli.disconnect(None)?;
     Ok(())
 }
@@ -273,7 +273,7 @@ Most application code needs little or no change. The client types, builders, tok
 
 **API changes**
 
-- `QOS_0`/`QOS_1`/`QOS_2` are `QoS` values rather than integers, so code passing them is unaffected. The `MQTT_VERSION_*` constants are gone: name the version with its `MqttVersion` variant, such as `MqttVersion::V5` or `MqttVersion::V3_1_1`. Code passing integers needs `QoS::try_from(n)?` or `MqttVersion::try_from(n)?`, with `n` a `u8`. The old lossy conversions, which turned an invalid number into a default, are gone.
+- `QoS0`/`QoS1`/`QoS2` are `QoS` values rather than integers, so code passing them is unaffected. The `MQTT_VERSION_*` constants are gone: name the version with its `MqttVersion` variant, such as `MqttVersion::V5` or `MqttVersion::V3_1_1`. Code passing integers needs `QoS::try_from(n)?` or `MqttVersion::try_from(n)?`, with `n` a `u8`. The old lossy conversions, which turned an invalid number into a default, are gone.
 - `Properties`, `Property`, `PropertyId`, `PropertyType`, `ReasonCode`, `QoS`, and `MqttVersion` are re-exported from `paho-mqtt-codec` and documented there.
 - Per-operation success/failure callbacks are removed. Await the token, or use the connection-state callbacks and the event stream.
 - An acknowledgement carrying an error reason code now fails the operation's token with `Error::ReasonCode`, for `publish`, `subscribe`, and `unsubscribe`. The `*_many` calls still return `Ok` with one code per topic, since they can succeed partially.

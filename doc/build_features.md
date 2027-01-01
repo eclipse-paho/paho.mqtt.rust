@@ -202,6 +202,8 @@ MQTT goes in binary WebSocket frames. A packet may be as large over WebSocket as
 
 `serde` adds `Serialize` and `Deserialize` to `Message`, the response types, and the options types (`CreateOptions`, `ConnectOptions`, `DisconnectOptions`, `SubscribeOptions`, `TlsOptions`). It also turns on the codec's `serde` feature, for the property, reason-code, QoS, and version types, and on `bytes/serde` for payloads.
 
+A `QoS` is written as `"QoS0"`, `"QoS1"`, or `"QoS2"`. So that data from other MQTT libraries and tools reads too, a human-readable format (JSON, TOML, YAML) may also give it as `"AtMostOnce"`, `"AtLeastOnce"`, or `"ExactlyOnce"`, or as the integer `0`, `1`, or `2`: `{"qos": 1}` reads. A compact format (bincode, postcard, CBOR) reads it as it was written.
+
 Fields that hold code rather than data are skipped: the authentication handler, user data, and the TLS error callback, which come back as `None` when deserialized. A user-supplied persistence store (`PersistenceType::User`) cannot be written out at all, so serializing options that hold one is an error rather than a silent change to no persistence.
 
 `serde` needs no backend, so it combines with `default-features = false` for a crate that reads and writes client configuration without linking a runtime.

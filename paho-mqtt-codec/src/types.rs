@@ -21,7 +21,7 @@
 //! MQTT support types.
 //!
 //! Each concept is an enum ([`MqttVersion`], [`QoS`]). `QoS` also has a few
-//! named constants of the same type (`QOS_0`, `QOS_1`, `QOS_2`) as a second
+//! named constants of the same type (`QoS0`, `QoS1`, `QoS2`) as a second
 //! spelling. The constants exist for compatibility with the Paho MQTT Rust
 //! client's earlier v1 API, whose values came from the Paho C library.
 //! New code should typically prefer the enum variants for safety.
@@ -107,24 +107,111 @@ impl fmt::Display for MqttVersion {
 /// and [`ExactlyOnce`](Self::ExactlyOnce) associated constants are a second
 /// spelling of the three variants, for application that prefer them.
 ///
-/// With the `serde` feature, a value serializes under the variant name —
-/// `"QoS0"`, `"QoS1"`, `"QoS2"` — and deserializes from either spelling, so
-/// data written by a version of this crate that named the variants
-/// `AtMostOnce` and so on still reads.
+/// With the `serde` feature, a value serializes under the variant name:
+/// `"QoS0"`, `"QoS1"`, `"QoS2"`. It deserializes from more than that, so
+/// that data written by other MQTT libraries and tools reads too. A
+/// human-readable format such as JSON, TOML, or YAML may give the variant
+/// name, the word form (`"AtMostOnce"`, `"AtLeastOnce"`, `"ExactlyOnce"`),
+/// or the QoS as an integer, `0`, `1`, or `2`. A compact format such as
+/// bincode or postcard reads the variant as written, by its index, which is
+/// the QoS level.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 #[repr(u8)]
 pub enum QoS {
     /// At most once (fire and forget).
     #[default]
-    #[cfg_attr(feature = "serde", serde(alias = "AtMostOnce"))]
     QoS0 = 0,
     /// At least once (acknowledged delivery).
-    #[cfg_attr(feature = "serde", serde(alias = "AtLeastOnce"))]
     QoS1 = 1,
     /// Exactly once (assured delivery).
-    #[cfg_attr(feature = "serde", serde(alias = "ExactlyOnce"))]
     QoS2 = 2,
+}
+
+/// The names a `QoS` deserializes from: the variants, then the word forms.
+#[cfg(feature = "serde")]
+const QOS_NAMES: &[&str] = &[
+    "QoS0",
+    "QoS1",
+    "QoS2",
+    "AtMostOnce",
+    "AtLeastOnce",
+    "ExactlyOnce",
+];
+
+/// Reads a `QoS` from a name or an integer, whichever the format offers.
+#[cfg(feature = "serde")]
+struct QoSVisitor;
+
+#[cfg(feature = "serde")]
+impl<'de> serde::de::Visitor<'de> for QoSVisitor {
+    type Value = QoS;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a QoS: 0, 1, or 2, or a name such as \"QoS1\" or \"AtLeastOnce\"")
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<QoS, E> {
+        u8::try_from(v)
+            .ok()
+            .and_then(|v| QoS::try_from(v).ok())
+            .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Unsigned(v), &self))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<QoS, E> {
+        u64::try_from(v)
+            .map_err(|_| E::invalid_value(serde::de::Unexpected::Signed(v), &self))
+            .and_then(|v| self.visit_u64(v))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<QoS, E> {
+        match v {
+            "QoS0" | "AtMostOnce" => Ok(QoS::QoS0),
+            "QoS1" | "AtLeastOnce" => Ok(QoS::QoS1),
+            "QoS2" | "ExactlyOnce" => Ok(QoS::QoS2),
+            _ => Err(E::unknown_variant(v, QOS_NAMES)),
+        }
+    }
+
+    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<QoS, E> {
+        match core::str::from_utf8(v) {
+            Ok(s) => self.visit_str(s),
+            Err(_) => Err(E::invalid_value(serde::de::Unexpected::Bytes(v), &self)),
+        }
+    }
+
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<QoS, A::Error> {
+        use serde::de::VariantAccess;
+        let (QoSVariant(qos), variant) = data.variant()?;
+        variant.unit_variant()?;
+        Ok(qos)
+    }
+}
+
+/// A variant identifier: a name, or an index, which for `QoS` is the level.
+#[cfg(feature = "serde")]
+struct QoSVariant(QoS);
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for QoSVariant {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_identifier(QoSVisitor).map(QoSVariant)
+    }
+}
+
+/// Written by hand so that a human-readable format may also give an integer,
+/// which a derived implementation can't accept alongside the names. A
+/// compact format can't say what comes next, so it is read as the derived
+/// implementation would, as an enum variant.
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for QoS {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if d.is_human_readable() {
+            d.deserialize_any(QoSVisitor)
+        } else {
+            d.deserialize_enum("QoS", &QOS_NAMES[..3], QoSVisitor)
+        }
+    }
 }
 
 impl QoS {
@@ -140,13 +227,16 @@ impl QoS {
 }
 
 /// Quality of Service Zero: At most once.
-pub const QOS_0: QoS = QoS::QoS0;
+#[allow(non_upper_case_globals)]
+pub const QoS0: QoS = QoS::QoS0;
 
 /// Quality of Service One: At least once.
-pub const QOS_1: QoS = QoS::QoS1;
+#[allow(non_upper_case_globals)]
+pub const QoS1: QoS = QoS::QoS1;
 
 /// Quality of Service Two: Exactly once.
-pub const QOS_2: QoS = QoS::QoS2;
+#[allow(non_upper_case_globals)]
+pub const QoS2: QoS = QoS::QoS2;
 
 impl fmt::Display for QoS {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -237,10 +327,10 @@ mod tests {
 
     #[test]
     fn test_qos_constants() {
-        assert_eq!(QOS_0, QoS::AtMostOnce);
-        assert_eq!(QOS_1, QoS::AtLeastOnce);
-        assert_eq!(QOS_2, QoS::ExactlyOnce);
-        assert_eq!(QOS_1, QoS::QoS1);
+        assert_eq!(QoS0, QoS::AtMostOnce);
+        assert_eq!(QoS1, QoS::AtLeastOnce);
+        assert_eq!(QoS2, QoS::ExactlyOnce);
+        assert_eq!(QoS1, QoS::QoS1);
     }
 
     // ---- serde representation ----
@@ -263,8 +353,8 @@ mod tests {
         );
     }
 
-    /// Both spellings deserialize, so data written when the variants were
-    /// named `AtMostOnce` and so on still reads.
+    /// Both spellings deserialize, so data that names the QoS the other way
+    /// still reads.
     #[test]
     #[cfg(feature = "serde")]
     fn test_qos_deserializes_from_either_spelling() {
@@ -279,6 +369,53 @@ mod tests {
             assert_eq!(serde_json::from_str::<QoS>(json).unwrap(), qos, "{json}");
         }
         assert!(serde_json::from_str::<QoS>("\"AtSomePoint\"").is_err());
+    }
+
+    /// A human-readable format may give the QoS as an integer; anything
+    /// but 0, 1, or 2, or a value of another type, is refused.
+    #[test]
+    #[cfg(feature = "serde")]
+    fn test_qos_deserializes_from_an_integer() {
+        for (json, qos) in [("0", QoS::QoS0), ("1", QoS::QoS1), ("2", QoS::QoS2)] {
+            assert_eq!(serde_json::from_str::<QoS>(json).unwrap(), qos, "{json}");
+        }
+        for json in ["3", "-1", "256", "1.0", "true", "null", "\"1\""] {
+            assert!(serde_json::from_str::<QoS>(json).is_err(), "{json}");
+        }
+
+        // In a struct, as a configuration file would give it.
+        #[derive(serde::Deserialize)]
+        struct Sub {
+            qos: QoS,
+        }
+        let sub: Sub = serde_json::from_str(r#"{"qos": 2}"#).unwrap();
+        assert_eq!(sub.qos, QoS::QoS2);
+    }
+
+    /// A compact format (CBOR here, which serde treats as not
+    /// human-readable) reads the variant as written, and a name by either
+    /// spelling. Whether it also takes an integer is up to the format's own
+    /// handling of enums: CBOR's doesn't.
+    #[test]
+    #[cfg(feature = "serde")]
+    fn test_qos_in_a_compact_format() {
+        use alloc::vec::Vec;
+
+        fn cbor<T: Serialize>(v: &T) -> Vec<u8> {
+            let mut buf = Vec::new();
+            ciborium::into_writer(v, &mut buf).unwrap();
+            buf
+        }
+        for qos in [QoS::QoS0, QoS::QoS1, QoS::QoS2] {
+            let buf = cbor(&qos);
+            assert_eq!(ciborium::from_reader::<QoS, _>(&buf[..]).unwrap(), qos);
+        }
+        for (name, qos) in [("AtMostOnce", QoS::QoS0), ("ExactlyOnce", QoS::QoS2)] {
+            let buf = cbor(&name);
+            assert_eq!(ciborium::from_reader::<QoS, _>(&buf[..]).unwrap(), qos);
+        }
+        let buf = cbor(&"QoS3");
+        assert!(ciborium::from_reader::<QoS, _>(&buf[..]).is_err());
     }
 
     #[test]

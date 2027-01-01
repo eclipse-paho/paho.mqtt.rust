@@ -40,7 +40,7 @@ use std::{env, process, thread, time::Duration};
 
 // The topics to which we subscribe.
 const TOPICS: &[&str] = &["test", "hello"];
-const QOS: &[mqtt::QoS] = &[mqtt::QOS_1, mqtt::QOS_1];
+const QOS: &[mqtt::QoS] = &[mqtt::QoS1, mqtt::QoS1];
 
 // Min & max reconnect backoff times (2x each time till max).
 const MIN_RECONNECT: Duration = Duration::from_secs(1);
@@ -95,7 +95,7 @@ fn main() {
     let lwt = mqtt::Message::new(
         "test/lwt",
         "[LWT] Async subscriber lost connection",
-        mqtt::QOS_1,
+        mqtt::QoS1,
     );
 
     let conn_opts = mqtt::ConnectOptionsBuilder::new_v3()

@@ -48,7 +48,7 @@ fn main() -> mqtt::Result<()> {
     let rsp = cli.connect(opts)?;
     if !rsp.session_present {
         // A new session: the server has no subscriptions for us yet.
-        cli.subscribe("sensors/#", mqtt::QOS_1)?;
+        cli.subscribe("sensors/#", mqtt::QoS1)?;
     }
     Ok(())
 }
@@ -95,7 +95,7 @@ fn main() -> mqtt::Result<()> {
     let rsp = cli.connect(opts)?;
     println!("Session present: {}", rsp.session_present);
     if !rsp.session_present {
-        cli.subscribe("sensors/#", mqtt::QOS_1)?;
+        cli.subscribe("sensors/#", mqtt::QoS1)?;
     }
 
     // ... later, when this client ID is retired for good: a clean session
@@ -237,7 +237,7 @@ fn main() -> mqtt::Result<()> {
 
     // Keep the session for an hour; the next connection resumes it.
     assert!(!connect(&cli, true, 3600)?);
-    cli.subscribe("demo/#", mqtt::QOS_1)?;
+    cli.subscribe("demo/#", mqtt::QoS1)?;
     cli.disconnect(None)?;
     assert!(connect(&cli, false, 3600)?); // the subscription is still there
     cli.disconnect(None)?;
@@ -267,13 +267,13 @@ fn main() -> mqtt::Result<()> {
     // Subscribe at QoS 1, then go away. The server keeps the session.
     let cli = mqtt::Client::new(create)?;
     cli.connect(opts())?;
-    cli.subscribe("demo/queue", mqtt::QOS_1)?;
+    cli.subscribe("demo/queue", mqtt::QoS1)?;
     cli.disconnect(None)?;
 
     // Someone publishes while we're gone.
     let publisher = mqtt::Client::new("tcp://localhost:1883")?;
     publisher.connect(None)?;
-    publisher.publish(mqtt::Message::new("demo/queue", "while you were away", mqtt::QOS_1))?;
+    publisher.publish(mqtt::Message::new("demo/queue", "while you were away", mqtt::QoS1))?;
     publisher.disconnect(None)?;
 
     // Come back: the session is resumed, and the message is waiting.
@@ -387,7 +387,7 @@ use paho_mqtt as mqtt;
 use std::time::Duration;
 
 fn main() {
-    let will = mqtt::Message::new("status/gateway-17", "offline", mqtt::QOS_1);
+    let will = mqtt::Message::new("status/gateway-17", "offline", mqtt::QoS1);
     let _opts = mqtt::ConnectOptionsBuilder::new_v5()
         .clean_start(false)
         .session_expiry_hours(1) // must be at least the delay, or the delay is cut short
@@ -421,7 +421,7 @@ fn main() -> mqtt::Result<()> {
     // Runs after every successful connect, the reconnects included.
     cli.set_connected_callback(|cli, rsp| {
         if !rsp.session_present {
-            cli.subscribe("sensors/#", mqtt::QOS_1);
+            cli.subscribe("sensors/#", mqtt::QoS1);
         }
     });
 

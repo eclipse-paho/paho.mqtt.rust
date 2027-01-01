@@ -48,7 +48,7 @@ use std::{env, process, sync::RwLock, thread, time::Duration};
 
 // The topics to which we subscribe.
 const DFLT_TOPICS: &[&str] = &["requests/subscription/add", "test", "hello"];
-const QOS: mqtt::QoS = mqtt::QOS_1;
+const QOS: mqtt::QoS = mqtt::QoS1;
 
 // The type we'll use to keep our dynamic list of topics inside the
 // MQTT client. Since we want to update it after creating the client,
@@ -132,7 +132,7 @@ fn main() {
     let lwt = mqtt::Message::new(
         "test/lwt",
         "[LWT] Dynamic subscriber lost connection",
-        mqtt::QOS_1,
+        mqtt::QoS1,
     );
 
     // The connect options. Defaults to an MQTT v3.x connection.

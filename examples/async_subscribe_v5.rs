@@ -46,7 +46,7 @@ use std::{env, process, time::Duration};
 const DEFAULT_TOPIC: &str = "test";
 
 /// The QoS for the subscription(s)
-const QOS: mqtt::QoS = mqtt::QOS_1;
+const QOS: mqtt::QoS = mqtt::QoS1;
 
 const RECONN_RETRY_PERIOD: Duration = Duration::from_secs(1);
 
@@ -98,7 +98,7 @@ fn main() {
         let lwt = mqtt::Message::new(
             "test/lwt",
             "[LWT] Async subscriber v5 lost connection",
-            mqtt::QOS_1,
+            mqtt::QoS1,
         );
 
         // Connect with MQTT v5 and a persistent server session (no clean start).

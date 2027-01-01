@@ -59,7 +59,7 @@ fn main() -> mqtt::Result<()> {
 
     let client_id = format!("mqttrs_chat-{}-{}", chat_user, chat_group);
 
-    const QOS: mqtt::QoS = mqtt::QOS_1;
+    const QOS: mqtt::QoS = mqtt::QoS1;
 
     // The LWT is broadcast to the group if our connection is lost.
     // The connect options delay it, to give us a chance to reconnect.

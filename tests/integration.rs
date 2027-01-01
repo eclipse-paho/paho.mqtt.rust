@@ -203,8 +203,8 @@ fn test_ipv6_literal_uri() {
             .wait_for(TIMEOUT)
             .unwrap_or_else(|e| panic!("{uri}: connect failed: {e}"));
         let topic = topic!("ipv6");
-        cli.subscribe(topic, mqtt::QOS_1).wait_for(TIMEOUT).unwrap();
-        cli.publish(mqtt::Message::new(topic, uri, mqtt::QOS_1))
+        cli.subscribe(topic, mqtt::QoS1).wait_for(TIMEOUT).unwrap();
+        cli.publish(mqtt::Message::new(topic, uri, mqtt::QoS1))
             .wait_for(TIMEOUT)
             .unwrap();
         let msg = rx.recv_timeout(TIMEOUT).unwrap().unwrap();
@@ -268,7 +268,7 @@ fn test_publish_subscribe_v3_1() {
     .wait()
     .expect("sub connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(topic, mqtt::QOS_1)
+    sub.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
 
@@ -280,7 +280,7 @@ fn test_publish_subscribe_v3_1() {
         .wait()
         .expect("pub connect failed");
     pub_cli
-        .publish(mqtt::Message::new(topic, "hello 3.1", mqtt::QOS_1))
+        .publish(mqtt::Message::new(topic, "hello 3.1", mqtt::QoS1))
         .wait()
         .expect("publish failed");
 
@@ -324,7 +324,7 @@ fn test_publish_qos0() {
     let cli = mqtt::AsyncClient::new(HOST).unwrap();
     cli.connect(None).wait().expect("connect failed");
 
-    let msg = mqtt::Message::new(topic!("pub_qos0"), "hello qos0", mqtt::QOS_0);
+    let msg = mqtt::Message::new(topic!("pub_qos0"), "hello qos0", mqtt::QoS0);
     cli.publish(msg).wait().expect("publish qos0 failed");
 
     cli.disconnect(None).wait().expect("disconnect failed");
@@ -335,7 +335,7 @@ fn test_publish_qos1() {
     let cli = mqtt::AsyncClient::new(HOST).unwrap();
     cli.connect(None).wait().expect("connect failed");
 
-    let msg = mqtt::Message::new(topic!("pub_qos1"), "hello qos1", mqtt::QOS_1);
+    let msg = mqtt::Message::new(topic!("pub_qos1"), "hello qos1", mqtt::QoS1);
     cli.publish(msg).wait().expect("publish qos1 failed");
 
     cli.disconnect(None).wait().expect("disconnect failed");
@@ -346,7 +346,7 @@ fn test_publish_qos2() {
     let cli = mqtt::AsyncClient::new(HOST).unwrap();
     cli.connect(None).wait().expect("connect failed");
 
-    let msg = mqtt::Message::new(topic!("pub_qos2"), "hello qos2", mqtt::QOS_2);
+    let msg = mqtt::Message::new(topic!("pub_qos2"), "hello qos2", mqtt::QoS2);
     cli.publish(msg).wait().expect("publish qos2 failed");
 
     cli.disconnect(None).wait().expect("disconnect failed");
@@ -403,17 +403,17 @@ fn test_try_calls_round_trip() {
         .expect("connect failed");
     let rx = cli.start_consuming();
 
-    cli.try_subscribe(topic, mqtt::QOS_1)
+    cli.try_subscribe(topic, mqtt::QoS1)
         .expect("try_subscribe refused")
         .wait()
         .expect("subscribe failed");
-    cli.try_subscribe_many_same_qos(&topics, mqtt::QOS_1)
+    cli.try_subscribe_many_same_qos(&topics, mqtt::QoS1)
         .expect("try_subscribe_many_same_qos refused")
         .wait()
         .expect("subscribe many failed");
 
     for t in [topic, topics[0], topics[1]] {
-        cli.try_publish(mqtt::Message::new(t, "try", mqtt::QOS_1))
+        cli.try_publish(mqtt::Message::new(t, "try", mqtt::QoS1))
             .expect("try_publish refused")
             .wait()
             .expect("publish failed");
@@ -505,12 +505,12 @@ fn publish_bulk(cli: &mqtt::AsyncClient, topic: &str) {
     let mut last = None;
     for i in 0..BULK_N {
         let payload = (i as u32).to_be_bytes().to_vec();
-        last = Some(cli.publish(mqtt::Message::new(topic, payload, mqtt::QOS_0)));
+        last = Some(cli.publish(mqtt::Message::new(topic, payload, mqtt::QoS0)));
     }
     last.unwrap()
         .wait_for(Duration::from_secs(30))
         .expect("last QoS 0 publish failed");
-    cli.publish(mqtt::Message::new(topic, "end", mqtt::QOS_1))
+    cli.publish(mqtt::Message::new(topic, "end", mqtt::QoS1))
         .wait_for(Duration::from_secs(30))
         .expect("fence publish failed");
 }
@@ -528,7 +528,7 @@ fn bulk_through_broker(
     let sub = mqtt::AsyncClient::new(uri).unwrap();
     sub.connect(opts()).wait().expect("sub connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(topic, mqtt::QOS_1)
+    sub.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
 
@@ -600,7 +600,7 @@ fn publish_paced(cli: &mqtt::AsyncClient, topic: &str, n: u32, batch: u32) {
         let tok = cli.publish(mqtt::Message::new(
             topic,
             i.to_be_bytes().to_vec(),
-            mqtt::QOS_1,
+            mqtt::QoS1,
         ));
         if (i + 1) % batch == 0 {
             tok.wait_for(TIMEOUT).expect("publish");
@@ -635,7 +635,7 @@ fn test_callback_waiting_on_publish_does_not_deadlock() {
         let forwarded = forwarded.clone();
         fwd.set_message_callback(move |cli, msg| {
             if let Some(msg) = msg {
-                let out = mqtt::Message::new(dst, msg.payload().to_vec(), mqtt::QOS_1);
+                let out = mqtt::Message::new(dst, msg.payload().to_vec(), mqtt::QoS1);
                 cli.publish(out)
                     .wait_for(Duration::from_secs(30))
                     .expect("forward");
@@ -644,14 +644,14 @@ fn test_callback_waiting_on_publish_does_not_deadlock() {
         });
     }
     fwd.connect(None).wait().expect("fwd connect");
-    fwd.subscribe(src, mqtt::QOS_1)
+    fwd.subscribe(src, mqtt::QoS1)
         .wait()
         .expect("fwd subscribe");
 
     let sink = mqtt::AsyncClient::new(HOST).unwrap();
     sink.connect(None).wait().expect("sink connect");
     let rx = sink.start_consuming();
-    sink.subscribe(dst, mqtt::QOS_1)
+    sink.subscribe(dst, mqtt::QoS1)
         .wait()
         .expect("sink subscribe");
 
@@ -706,7 +706,7 @@ fn test_slow_consumer_receives_everything_in_order() {
         });
     }
     sub.connect(None).wait().expect("sub connect");
-    sub.subscribe(topic, mqtt::QOS_1).wait().expect("subscribe");
+    sub.subscribe(topic, mqtt::QoS1).wait().expect("subscribe");
 
     let pub_cli = mqtt::AsyncClient::new(HOST).unwrap();
     pub_cli.connect(None).wait().expect("pub connect");
@@ -860,7 +860,7 @@ fn test_subscribe_many() {
     sub.connect(None).wait().expect("connect failed");
     let rx = sub.start_consuming();
 
-    let qos = vec![mqtt::QOS_1; TOPICS.len()];
+    let qos = vec![mqtt::QoS1; TOPICS.len()];
     sub.subscribe_many(TOPICS, &qos)
         .wait()
         .expect("subscribe_many failed");
@@ -869,7 +869,7 @@ fn test_subscribe_many() {
     pub_cli.connect(None).wait().expect("pub connect failed");
 
     for topic in TOPICS {
-        let msg = mqtt::Message::new(*topic, *topic, mqtt::QOS_1);
+        let msg = mqtt::Message::new(*topic, *topic, mqtt::QoS1);
         pub_cli.publish(msg).wait().expect("publish failed");
     }
 
@@ -903,13 +903,13 @@ fn test_unsubscribe() {
     cli.connect(None).wait().expect("connect failed");
     let rx = cli.start_consuming();
 
-    cli.subscribe(topic, mqtt::QOS_1)
+    cli.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
     cli.unsubscribe(topic).wait().expect("unsubscribe failed");
 
     // Publish after unsubscribe — should not arrive
-    let msg = mqtt::Message::new(topic, "should not arrive", mqtt::QOS_1);
+    let msg = mqtt::Message::new(topic, "should not arrive", mqtt::QoS1);
     cli.publish(msg).wait().expect("publish failed");
 
     // A short wait confirms silence on the channel
@@ -934,7 +934,7 @@ fn test_wildcard_subscribe() {
     let sub = mqtt::AsyncClient::new(HOST).unwrap();
     sub.connect(None).wait().expect("connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(sub_filter, mqtt::QOS_1)
+    sub.subscribe(sub_filter, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
 
@@ -942,7 +942,7 @@ fn test_wildcard_subscribe() {
     pub_cli.connect(None).wait().expect("connect failed");
     for t in pub_topics {
         pub_cli
-            .publish(mqtt::Message::new(*t, "x", mqtt::QOS_1))
+            .publish(mqtt::Message::new(*t, "x", mqtt::QoS1))
             .wait()
             .expect("publish failed");
     }
@@ -971,7 +971,7 @@ fn test_retained_message() {
     let msg = mqtt::MessageBuilder::new()
         .topic(topic)
         .payload("retained-value")
-        .qos(mqtt::QOS_1)
+        .qos(mqtt::QoS1)
         .retain(true)
         .finalize();
     pub_cli
@@ -984,7 +984,7 @@ fn test_retained_message() {
     let sub = mqtt::AsyncClient::new(HOST).unwrap();
     sub.connect(None).wait().expect("connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(topic, mqtt::QOS_1)
+    sub.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
 
@@ -1000,7 +1000,7 @@ fn test_retained_message() {
     let clear = mqtt::MessageBuilder::new()
         .topic(topic)
         .payload("")
-        .qos(mqtt::QOS_1)
+        .qos(mqtt::QoS1)
         .retain(true)
         .finalize();
     sub.publish(clear).wait().ok();
@@ -1020,13 +1020,13 @@ fn test_lwt() {
     let sub = mqtt::AsyncClient::new(HOST).unwrap();
     sub.connect(None).wait().expect("sub connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(lwt_topic, mqtt::QOS_1)
+    sub.subscribe(lwt_topic, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
 
     // LWT client connects with a will, then drops without clean disconnect
     {
-        let lwt_msg = mqtt::Message::new(lwt_topic, lwt_payload, mqtt::QOS_1);
+        let lwt_msg = mqtt::Message::new(lwt_topic, lwt_payload, mqtt::QoS1);
         let conn_opts = mqtt::ConnectOptionsBuilder::new()
             .will_message(lwt_msg)
             .finalize();
@@ -1060,12 +1060,12 @@ fn test_lwt_v5_properties() {
         .wait()
         .expect("sub connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(lwt_topic, mqtt::QOS_1)
+    sub.subscribe(lwt_topic, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
 
     {
-        let mut will = mqtt::Message::new(lwt_topic, "gone", mqtt::QOS_1);
+        let mut will = mqtt::Message::new(lwt_topic, "gone", mqtt::QoS1);
         will.props
             .push(Property::UserProperty("cause".into(), "test".into()));
         will.props.push(Property::ContentType("text/plain".into()));
@@ -1101,7 +1101,7 @@ fn test_lwt_v5_properties() {
 #[test]
 fn test_lwt_props_need_v5() {
     use mqtt::Property;
-    let mut will = mqtt::Message::new(topic!("lwt-v3"), "gone", mqtt::QOS_0);
+    let mut will = mqtt::Message::new(topic!("lwt-v3"), "gone", mqtt::QoS0);
     will.props.push(Property::ContentType("text/plain".into()));
     let conn_opts = mqtt::ConnectOptionsBuilder::new_v3()
         .will_message(will)
@@ -1132,7 +1132,7 @@ fn test_disconnect_after_with_a_file_store() {
         .wait_for(TIMEOUT)
         .expect("connect failed");
 
-    let tok = cli.publish(mqtt::Message::new(topic!("drain-store"), "x", mqtt::QOS_1));
+    let tok = cli.publish(mqtt::Message::new(topic!("drain-store"), "x", mqtt::QoS1));
     let start = std::time::Instant::now();
     cli.disconnect_after(Duration::from_secs(5))
         .wait_for(TIMEOUT)
@@ -1350,12 +1350,12 @@ fn test_ack_error_codes_policy() {
         .expect("connect");
 
     // subscribe(): one filter → its error fails the token.
-    let res = cli.subscribe(topic!("denied"), mqtt::QOS_1).wait();
+    let res = cli.subscribe(topic!("denied"), mqtt::QoS1).wait();
     assert!(not_authorized(&res), "subscribe: {res:?}");
 
     // subscribe_many(): partial success is possible → always Ok with codes.
     let rsp = cli
-        .subscribe_many(&[topic!("a"), topic!("b")], &[mqtt::QOS_1, mqtt::QOS_0])
+        .subscribe_many(&[topic!("a"), topic!("b")], &[mqtt::QoS1, mqtt::QoS0])
         .wait()
         .expect("subscribe_many resolves Ok even when refused");
     assert_eq!(
@@ -1368,11 +1368,11 @@ fn test_ack_error_codes_policy() {
 
     // publish() QoS 1 → PUBACK error, QoS 2 → PUBREC error; both fail.
     let res = cli
-        .publish(mqtt::Message::new(topic!("denied"), "x", mqtt::QOS_1))
+        .publish(mqtt::Message::new(topic!("denied"), "x", mqtt::QoS1))
         .wait();
     assert!(not_authorized(&res), "publish qos1: {res:?}");
     let res = cli
-        .publish(mqtt::Message::new(topic!("denied"), "x", mqtt::QOS_2))
+        .publish(mqtt::Message::new(topic!("denied"), "x", mqtt::QoS2))
         .wait();
     assert!(not_authorized(&res), "publish qos2: {res:?}");
 
@@ -1445,7 +1445,7 @@ fn test_qos2_response_includes_pubrec() {
         .expect("connect");
 
     let rsp = cli
-        .publish(mqtt::Message::new(topic!("qos2"), "x", mqtt::QOS_2))
+        .publish(mqtt::Message::new(topic!("qos2"), "x", mqtt::QoS2))
         .wait_for(Duration::from_secs(5))
         .expect("publish");
     assert_eq!(rsp.reason_code, ReasonCode::NoMatchingSubscribers);
@@ -1503,13 +1503,9 @@ fn test_wss_connect_publish() {
         .expect("wss connect failed");
     assert!(cli.is_connected());
 
-    cli.publish(mqtt::Message::new(
-        topic!("wss"),
-        "over-tls-ws",
-        mqtt::QOS_1,
-    ))
-    .wait_for(Duration::from_secs(10))
-    .expect("wss publish failed");
+    cli.publish(mqtt::Message::new(topic!("wss"), "over-tls-ws", mqtt::QoS1))
+        .wait_for(Duration::from_secs(10))
+        .expect("wss publish failed");
 
     // The broker decoded real MQTT out of the WebSocket frames.
     let published: Vec<_> = broker
@@ -1792,7 +1788,7 @@ fn test_v5_server_publish_limits_are_honoured() {
     assert!(!rsp.retain_available());
 
     let refused = |res: mqtt::Result<mqtt::PublishResponse>, rc| matches!(res, Err(mqtt::Error::ReasonCode(c, _)) if c == rc);
-    let qos1 = cli.publish(mqtt::Message::new(topic!("limits"), "q1", mqtt::QOS_1));
+    let qos1 = cli.publish(mqtt::Message::new(topic!("limits"), "q1", mqtt::QoS1));
     assert!(refused(
         qos1.wait_for(TIMEOUT),
         mqtt::ReasonCode::QosNotSupported
@@ -1800,13 +1796,13 @@ fn test_v5_server_publish_limits_are_honoured() {
     let retained = cli.publish(mqtt::Message::new_retained(
         topic!("limits"),
         "r",
-        mqtt::QOS_0,
+        mqtt::QoS0,
     ));
     assert!(refused(
         retained.wait_for(TIMEOUT),
         mqtt::ReasonCode::RetainNotSupported
     ));
-    cli.publish(mqtt::Message::new(topic!("limits"), "ok", mqtt::QOS_0))
+    cli.publish(mqtt::Message::new(topic!("limits"), "ok", mqtt::QoS0))
         .wait_for(TIMEOUT)
         .expect("a QoS 0 publish goes out");
     assert!(cli.is_connected());
@@ -1850,7 +1846,7 @@ fn test_v5_receive_maximum_caps_inflight() {
         let _tok = cli.publish(mqtt::Message::new(
             topic!("recv-max"),
             format!("m{i}"),
-            mqtt::QOS_1,
+            mqtt::QoS1,
         ));
     }
     std::thread::sleep(Duration::from_millis(400));
@@ -1910,7 +1906,7 @@ fn test_outbound_packet_over_server_maximum_is_refused() {
     // Comfortably over the 128 bytes the broker said it would take.
     let big = "x".repeat(500);
     let res = cli
-        .publish(mqtt::Message::new(topic!("too-big"), big, mqtt::QOS_1))
+        .publish(mqtt::Message::new(topic!("too-big"), big, mqtt::QoS1))
         .wait();
     assert!(
         matches!(
@@ -1932,7 +1928,7 @@ fn test_outbound_packet_over_server_maximum_is_refused() {
     assert_eq!(publishes, 0, "nothing oversize should have gone out");
 
     // A small one still works.
-    cli.publish(mqtt::Message::new(topic!("small"), "ok", mqtt::QOS_0))
+    cli.publish(mqtt::Message::new(topic!("small"), "ok", mqtt::QoS0))
         .wait()
         .expect("a small publish should still go");
 
@@ -1961,7 +1957,7 @@ fn test_inbound_packet_over_our_maximum_is_rejected() {
         .properties(max_packet_props(256))
         .finalize();
     cli.connect(opts).wait().expect("connect failed");
-    cli.subscribe(topic!("huge"), mqtt::QOS_0).wait().ok();
+    cli.subscribe(topic!("huge"), mqtt::QoS0).wait().ok();
 
     let told = broker.wait_until(Duration::from_secs(5), |pkts| {
         pkts.iter().any(
@@ -2015,7 +2011,7 @@ fn test_ws_large_frame_and_message_arrive() {
         .wait()
         .expect("connect failed");
     let rx = cli.start_consuming();
-    cli.subscribe("ws/#", mqtt::QOS_0).wait().unwrap();
+    cli.subscribe("ws/#", mqtt::QoS0).wait().unwrap();
 
     for (topic, len) in [("ws/frame", FRAME), ("ws/message", MESSAGE)] {
         let msg = rx
@@ -2053,7 +2049,7 @@ fn test_ws_packet_over_our_maximum_is_rejected() {
         .properties(max_packet_props(1 << 20))
         .finalize();
     cli.connect(opts).wait().expect("connect failed");
-    cli.subscribe("ws/huge", mqtt::QOS_0).wait().ok();
+    cli.subscribe("ws/huge", mqtt::QoS0).wait().ok();
 
     let told = broker.wait_until(Duration::from_secs(5), |pkts| {
         pkts.iter().any(
@@ -2108,7 +2104,7 @@ fn test_ws_text_frame_ends_the_connection() {
     cli.connect(mqtt::ConnectOptionsBuilder::new_ws().finalize())
         .wait()
         .expect("connect failed");
-    cli.subscribe("ws/text", mqtt::QOS_0).wait().unwrap();
+    cli.subscribe("ws/text", mqtt::QoS0).wait().unwrap();
 
     let cause = causes
         .recv_timeout(Duration::from_secs(5))
@@ -2150,11 +2146,11 @@ fn test_v5_subscription_identifier() {
 
     let mut props = mqtt::Properties::new();
     props.push(Property::SubscriptionIdentifier(42));
-    cli.subscribe_with_options(topic!("subid"), mqtt::QOS_1, None, props)
+    cli.subscribe_with_options(topic!("subid"), mqtt::QoS1, None, props)
         .wait()
         .expect("subscribe failed");
 
-    cli.publish(mqtt::Message::new(topic!("subid"), "tagged", mqtt::QOS_1))
+    cli.publish(mqtt::Message::new(topic!("subid"), "tagged", mqtt::QoS1))
         .wait()
         .expect("publish failed");
 
@@ -2206,7 +2202,7 @@ fn test_v5_outbound_topic_alias_limits() {
         .expect("connect failed");
 
     let publish_with_alias = |alias: u16| {
-        let mut msg = mqtt::Message::new(topic!("alias"), "x", mqtt::QOS_0);
+        let mut msg = mqtt::Message::new(topic!("alias"), "x", mqtt::QoS0);
         msg.props.push(Property::TopicAlias(alias));
         cli.publish(msg).wait()
     };
@@ -2265,7 +2261,7 @@ fn test_v5_inbound_topic_alias_resolved() {
         .properties(alias_max_props(10))
         .finalize();
     cli.connect(opts).wait().expect("connect failed");
-    cli.subscribe(topic!("aliased"), mqtt::QOS_0)
+    cli.subscribe(topic!("aliased"), mqtt::QoS0)
         .wait()
         .expect("subscribe failed");
 
@@ -2311,7 +2307,7 @@ fn test_v5_inbound_topic_alias_out_of_range_disconnects() {
         .properties(alias_max_props(2))
         .finalize();
     cli.connect(opts).wait().expect("connect failed");
-    cli.subscribe(topic!("bad-alias"), mqtt::QOS_0).wait().ok();
+    cli.subscribe(topic!("bad-alias"), mqtt::QoS0).wait().ok();
 
     let told = broker.wait_until(Duration::from_secs(5), |pkts| {
         pkts.iter().any(|p| {
@@ -3608,7 +3604,7 @@ fn test_tcp_through_http_proxy() {
     cli.publish(mqtt::Message::new(
         topic!("proxy/tcp"),
         "through",
-        mqtt::QOS_1,
+        mqtt::QoS1,
     ))
     .wait_for(TIMEOUT)
     .expect("publish through the proxy failed");
@@ -3702,7 +3698,7 @@ fn test_tls_through_https_proxy() {
     cli.publish(mqtt::Message::new(
         topic!("proxy/tls"),
         "through",
-        mqtt::QOS_1,
+        mqtt::QoS1,
     ))
     .wait_for(TIMEOUT)
     .expect("publish through the proxy failed");
@@ -3740,10 +3736,10 @@ fn test_ws_through_http_proxy() {
 
     // Round-trip a message to prove the tunnel carries MQTT, not just bytes.
     let rx = cli.start_consuming();
-    cli.subscribe(topic!("proxy"), mqtt::QOS_1)
+    cli.subscribe(topic!("proxy"), mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
-    cli.publish(mqtt::Message::new(topic!("proxy"), "through", mqtt::QOS_1))
+    cli.publish(mqtt::Message::new(topic!("proxy"), "through", mqtt::QoS1))
         .wait()
         .expect("publish failed");
     let msg = rx
@@ -3918,7 +3914,7 @@ fn test_qos2_persists_pubrel_after_pubrec() {
         .wait()
         .expect("connect failed");
 
-    let _tok = cli.publish(mqtt::Message::new(topic!("qos2-rel"), "x", mqtt::QOS_2));
+    let _tok = cli.publish(mqtt::Message::new(topic!("qos2-rel"), "x", mqtt::QoS2));
 
     // Wait for the exchange to reach the PUBREL.
     let got = broker.wait_until(Duration::from_secs(5), |pkts| {
@@ -3982,7 +3978,7 @@ fn test_one_file_store_for_every_server() {
         .finalize();
     cli.connect(opts).wait().expect("connect failed");
 
-    let tok = cli.publish(mqtt::Message::new(topic!("one-store"), "x", mqtt::QOS_1));
+    let tok = cli.publish(mqtt::Message::new(topic!("one-store"), "x", mqtt::QoS1));
     tok.wait_for(Duration::from_secs(10))
         .expect("publish never completed on the second server");
     assert_eq!(
@@ -4109,8 +4105,8 @@ fn test_inflight_publish_survives_manual_reconnect() {
         let opts = durable_opts();
         cli.connect(opts.clone()).wait().expect("connect failed");
 
-        let mut tok = cli.publish(mqtt::Message::new(topic!("manual"), "x", mqtt::QOS_1));
-        let sub = cli.subscribe(topic!("manual/sub"), mqtt::QOS_1);
+        let mut tok = cli.publish(mqtt::Message::new(topic!("manual"), "x", mqtt::QoS1));
+        let sub = cli.subscribe(topic!("manual/sub"), mqtt::QoS1);
         assert!(broker.wait_until(TIMEOUT, |pkts| {
             pkts.iter().any(|p| matches!(p, Packet::Subscribe(_)))
         }));
@@ -4216,7 +4212,7 @@ fn test_session_that_ends_with_its_connection_is_discarded() {
         };
         cli.connect(opts(clean)).wait().expect("connect failed");
 
-        let mut tok = cli.publish(mqtt::Message::new(topic!("ends"), "x", mqtt::QOS_1));
+        let mut tok = cli.publish(mqtt::Message::new(topic!("ends"), "x", mqtt::QoS1));
         assert!(broker.wait_until(TIMEOUT, |pkts| {
             pkts.iter().any(|p| matches!(p, Packet::Publish(_)))
         }));
@@ -4293,7 +4289,7 @@ fn test_topic_alias_across_reconnect() {
     let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
     cli.connect(resuming_opts()).wait().expect("connect failed");
 
-    let mut topic = mqtt::Topic::new(&cli, "t/alias", mqtt::QOS_1);
+    let mut topic = mqtt::Topic::new(&cli, "t/alias", mqtt::QoS1);
     let t1 = topic.publish_with_alias(3, "m1");
     let t2 = topic.publish("m2");
     t1.wait_for(TIMEOUT).expect("m1 failed");
@@ -4380,7 +4376,7 @@ fn test_deferred_publishes_survive_a_lost_connection() {
             cli.publish(mqtt::Message::new(
                 topic!("deferred"),
                 format!("m{i}"),
-                mqtt::QOS_1,
+                mqtt::QoS1,
             ))
         })
         .collect();
@@ -4435,7 +4431,7 @@ fn test_inflight_qos1_resent_across_reconnect() {
 
     // The token stays pending across the reconnect and completes when the
     // re-sent copy is finally acknowledged.
-    let tok = cli.publish(mqtt::Message::new(topic!("resend"), "x", mqtt::QOS_1));
+    let tok = cli.publish(mqtt::Message::new(topic!("resend"), "x", mqtt::QoS1));
     tok.wait_for(Duration::from_secs(10))
         .expect("publish never completed across the reconnect");
 
@@ -4484,7 +4480,7 @@ fn test_inflight_qos2_resends_pubrel_across_reconnect() {
     let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
     cli.connect(resuming_opts()).wait().expect("connect failed");
 
-    let tok = cli.publish(mqtt::Message::new(topic!("qos2-resume"), "x", mqtt::QOS_2));
+    let tok = cli.publish(mqtt::Message::new(topic!("qos2-resume"), "x", mqtt::QoS2));
     tok.wait_for(Duration::from_secs(10))
         .expect("QoS 2 publish never completed across the reconnect");
 
@@ -4543,8 +4539,8 @@ fn test_unresumed_session_discards_qos1_and_qos2() {
     let cli = mqtt::AsyncClient::new(broker.uri.clone()).unwrap();
     cli.connect(resuming_opts()).wait().expect("connect failed");
 
-    let qos1 = cli.publish(mqtt::Message::new(topic!("unresumed-1"), "a", mqtt::QOS_1));
-    let qos2 = cli.publish(mqtt::Message::new(topic!("unresumed-2"), "b", mqtt::QOS_2));
+    let qos1 = cli.publish(mqtt::Message::new(topic!("unresumed-1"), "a", mqtt::QoS1));
+    let qos2 = cli.publish(mqtt::Message::new(topic!("unresumed-2"), "b", mqtt::QoS2));
 
     // Neither can be completed, and each says why.
     for (qos, tok) in [(1, qos1), (2, qos2)] {
@@ -4688,9 +4684,9 @@ fn test_unsent_publishes_survive_a_restart() {
         .finalize();
     assert!(cli.connect(opts).wait_for(TIMEOUT).is_err());
     let toks: Vec<_> = [
-        (topic!("first"), mqtt::QOS_1),
-        (topic!("second"), mqtt::QOS_0),
-        (topic!("third"), mqtt::QOS_2),
+        (topic!("first"), mqtt::QoS1),
+        (topic!("second"), mqtt::QoS0),
+        (topic!("third"), mqtt::QoS2),
     ]
     .into_iter()
     .map(|(t, qos)| cli.publish(mqtt::Message::new(t, "x", qos)))
@@ -4782,7 +4778,7 @@ fn test_unsent_publishes_discarded_without_restore() {
         .server_uris(&["tcp://127.0.0.1:1"])
         .finalize();
     assert!(cli.connect(opts).wait_for(TIMEOUT).is_err());
-    let _tok = cli.publish(mqtt::Message::new(topic!("lost"), "x", mqtt::QOS_1));
+    let _tok = cli.publish(mqtt::Message::new(topic!("lost"), "x", mqtt::QoS1));
     cli.disconnect(None).wait_for(TIMEOUT).unwrap();
     drop(cli);
     assert_eq!(
@@ -5276,7 +5272,7 @@ fn test_v5_publish_subscribe() {
         .wait()
         .expect("v5 connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(topic, mqtt::QOS_1)
+    sub.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("v5 subscribe failed");
 
@@ -5286,7 +5282,7 @@ fn test_v5_publish_subscribe() {
         .wait()
         .expect("v5 connect failed");
     pub_cli
-        .publish(mqtt::Message::new(topic, "v5-payload", mqtt::QOS_1))
+        .publish(mqtt::Message::new(topic, "v5-payload", mqtt::QoS1))
         .wait()
         .expect("v5 publish failed");
 
@@ -5312,7 +5308,7 @@ fn test_v5_user_properties() {
         .wait()
         .expect("v5 connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(topic, mqtt::QOS_1)
+    sub.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
 
@@ -5327,7 +5323,7 @@ fn test_v5_user_properties() {
     let msg = mqtt::MessageBuilder::new()
         .topic(topic)
         .payload("with-props")
-        .qos(mqtt::QOS_1)
+        .qos(mqtt::QoS1)
         .properties(props)
         .finalize();
     pub_cli
@@ -5374,7 +5370,7 @@ fn test_v5_message_expiry_interval() {
         .wait()
         .expect("connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(topic, mqtt::QOS_1)
+    sub.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
 
@@ -5389,7 +5385,7 @@ fn test_v5_message_expiry_interval() {
     let msg = mqtt::MessageBuilder::new()
         .topic(topic)
         .payload("expiry-payload")
-        .qos(mqtt::QOS_1)
+        .qos(mqtt::QoS1)
         .properties(props)
         .finalize();
     pub_cli.publish(msg).wait().expect("publish failed");
@@ -5424,12 +5420,12 @@ fn test_v5_no_local() {
     let rx = cli.start_consuming();
 
     let opts = mqtt::SubscribeOptions::with_no_local();
-    cli.subscribe_with_options(topic, mqtt::QOS_1, opts, None)
+    cli.subscribe_with_options(topic, mqtt::QoS1, opts, None)
         .wait()
         .expect("subscribe failed");
 
     // Publish from the same client — must not be echoed back
-    cli.publish(mqtt::Message::new(topic, "no-echo", mqtt::QOS_1))
+    cli.publish(mqtt::Message::new(topic, "no-echo", mqtt::QoS1))
         .wait()
         .expect("publish failed");
 
@@ -5462,7 +5458,7 @@ fn test_v5_retain_handling_do_not_send() {
     let retained_msg = mqtt::MessageBuilder::new()
         .topic(topic)
         .payload("retained")
-        .qos(mqtt::QOS_1)
+        .qos(mqtt::QoS1)
         .retain(true)
         .finalize();
     seed.publish(retained_msg)
@@ -5478,7 +5474,7 @@ fn test_v5_retain_handling_do_not_send() {
     let rx = sub.start_consuming();
 
     let opts = mqtt::SubscribeOptions::with_retain_handling(RetainHandling::DontSendRetained);
-    sub.subscribe_with_options(topic, mqtt::QOS_1, opts, None)
+    sub.subscribe_with_options(topic, mqtt::QoS1, opts, None)
         .wait()
         .expect("subscribe failed");
 
@@ -5495,7 +5491,7 @@ fn test_v5_retain_handling_do_not_send() {
     let clear = mqtt::MessageBuilder::new()
         .topic(topic)
         .payload("")
-        .qos(mqtt::QOS_1)
+        .qos(mqtt::QoS1)
         .retain(true)
         .finalize();
     sub.publish(clear).wait().ok();
@@ -5515,7 +5511,7 @@ fn test_v5_subscribe_reason_codes() {
         .expect("connect failed");
 
     let rsp = cli
-        .subscribe(topic, mqtt::QOS_1)
+        .subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
     assert_eq!(rsp.reason_codes.len(), 1);
@@ -5567,7 +5563,7 @@ fn test_session_persistence_v3() {
     cli.connect(opts_persist.clone())
         .wait()
         .expect("first connect failed");
-    cli.subscribe(topic!("session/v3"), mqtt::QOS_1)
+    cli.subscribe(topic!("session/v3"), mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
     cli.disconnect(None).wait().expect("disconnect failed");
@@ -5634,7 +5630,7 @@ fn test_session_persistence_v5() {
     cli.connect(opts_persist.clone())
         .wait()
         .expect("first connect failed");
-    cli.subscribe(topic!("session/v5"), mqtt::QOS_1)
+    cli.subscribe(topic!("session/v5"), mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
     cli.disconnect(None).wait().expect("disconnect failed");
@@ -5891,7 +5887,7 @@ fn test_send_while_disconnected() {
     let sub = mqtt::AsyncClient::new(HOST).unwrap();
     sub.connect(None).wait().expect("sub connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(BUF_TOPIC, mqtt::QOS_1)
+    sub.subscribe(BUF_TOPIC, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
 
@@ -5920,7 +5916,7 @@ fn test_send_while_disconnected() {
     // buffer and are NOT yet delivered
     let tokens: Vec<_> = (0..N_MSGS)
         .map(|i| {
-            let msg = mqtt::Message::new(BUF_TOPIC, format!("buf-{i}"), mqtt::QOS_1);
+            let msg = mqtt::Message::new(BUF_TOPIC, format!("buf-{i}"), mqtt::QoS1);
             pub_cli.publish(msg)
         })
         .collect();
@@ -5968,7 +5964,7 @@ fn test_max_inflight() {
     let sub = mqtt::AsyncClient::new(HOST).unwrap();
     sub.connect(None).wait().expect("sub connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(INFLIGHT_TOPIC, mqtt::QOS_1)
+    sub.subscribe(INFLIGHT_TOPIC, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
 
@@ -5981,7 +5977,7 @@ fn test_max_inflight() {
     // Fire all publishes at once; some will be deferred internally
     let tokens: Vec<_> = (0..N_MSGS)
         .map(|i| {
-            let msg = mqtt::Message::new(INFLIGHT_TOPIC, format!("msg-{i:02}"), mqtt::QOS_1);
+            let msg = mqtt::Message::new(INFLIGHT_TOPIC, format!("msg-{i:02}"), mqtt::QoS1);
             pub_cli.publish(msg)
         })
         .collect();
@@ -6137,14 +6133,14 @@ fn test_get_stream() {
     let mut sub = mqtt::AsyncClient::new(HOST).unwrap();
     let stream = sub.get_stream(Some(16));
     sub.connect(None).wait().expect("connect failed");
-    sub.subscribe(topic, mqtt::QOS_1)
+    sub.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
 
     let pub_cli = mqtt::AsyncClient::new(HOST).unwrap();
     pub_cli.connect(None).wait().expect("pub connect failed");
     pub_cli
-        .publish(mqtt::Message::new(topic, "stream-payload", mqtt::QOS_1))
+        .publish(mqtt::Message::new(topic, "stream-payload", mqtt::QoS1))
         .wait()
         .expect("publish failed");
 
@@ -6200,10 +6196,10 @@ fn test_disconnect_ends_the_message_streams() {
     let consumer = cli.start_consuming();
 
     cli.connect(None).wait().expect("connect failed");
-    cli.subscribe(topic, mqtt::QOS_1)
+    cli.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
-    cli.publish(mqtt::Message::new(topic, "before", mqtt::QOS_1))
+    cli.publish(mqtt::Message::new(topic, "before", mqtt::QoS1))
         .wait()
         .expect("publish failed");
 
@@ -6248,10 +6244,10 @@ fn test_disconnect_ends_the_message_streams() {
 
     // Still open: a new connection feeds the same stream.
     cli.connect(None).wait().expect("reconnect failed");
-    cli.subscribe(topic, mqtt::QOS_1)
+    cli.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("subscribe failed");
-    cli.publish(mqtt::Message::new(topic, "after", mqtt::QOS_1))
+    cli.publish(mqtt::Message::new(topic, "after", mqtt::QoS1))
         .wait()
         .expect("publish failed");
     let msg = stream_recv(&stream)
@@ -6292,12 +6288,12 @@ fn test_streams_and_callback_all_receive() {
     }
 
     sub.connect(None).wait().expect("connect");
-    sub.subscribe(topic, mqtt::QOS_1).wait().expect("subscribe");
+    sub.subscribe(topic, mqtt::QoS1).wait().expect("subscribe");
 
     let pub_cli = mqtt::AsyncClient::new(HOST).unwrap();
     pub_cli.connect(None).wait().expect("pub connect");
     pub_cli
-        .publish(mqtt::Message::new(topic, "fanned-out", mqtt::QOS_1))
+        .publish(mqtt::Message::new(topic, "fanned-out", mqtt::QoS1))
         .wait()
         .expect("publish");
 
@@ -6347,12 +6343,12 @@ fn test_callback_registration_does_not_close_a_stream() {
     sub.stop_consuming();
 
     sub.connect(None).wait().expect("connect");
-    sub.subscribe(topic, mqtt::QOS_1).wait().expect("subscribe");
+    sub.subscribe(topic, mqtt::QoS1).wait().expect("subscribe");
 
     let pub_cli = mqtt::AsyncClient::new(HOST).unwrap();
     pub_cli.connect(None).wait().expect("pub connect");
     pub_cli
-        .publish(mqtt::Message::new(topic, "still-here", mqtt::QOS_1))
+        .publish(mqtt::Message::new(topic, "still-here", mqtt::QoS1))
         .wait()
         .expect("publish");
 
@@ -6378,7 +6374,7 @@ fn test_full_stream_applies_backpressure_without_loss() {
     // Far smaller than the burst, so the stream is full almost at once.
     let stream = sub.get_stream(Some(4));
     sub.connect(None).wait().expect("connect");
-    sub.subscribe(topic, mqtt::QOS_1).wait().expect("subscribe");
+    sub.subscribe(topic, mqtt::QoS1).wait().expect("subscribe");
 
     let pub_cli = mqtt::AsyncClient::new(HOST).unwrap();
     pub_cli.connect(None).wait().expect("pub connect");
@@ -6387,7 +6383,7 @@ fn test_full_stream_applies_backpressure_without_loss() {
         last = Some(pub_cli.publish(mqtt::Message::new(
             topic,
             i.to_be_bytes().to_vec(),
-            mqtt::QOS_1,
+            mqtt::QoS1,
         )));
     }
     last.unwrap().wait_for(TIMEOUT).expect("publish");
@@ -6426,12 +6422,12 @@ fn test_sync_client() {
     let sub = mqtt::Client::new(HOST).unwrap();
     sub.connect(None).expect("sub connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(topic, mqtt::QOS_1).expect("subscribe failed");
+    sub.subscribe(topic, mqtt::QoS1).expect("subscribe failed");
 
     let pub_cli = mqtt::Client::new(HOST).unwrap();
     pub_cli.connect(None).expect("pub connect failed");
     pub_cli
-        .publish(mqtt::Message::new(topic, "sync-payload", mqtt::QOS_1))
+        .publish(mqtt::Message::new(topic, "sync-payload", mqtt::QoS1))
         .expect("publish failed");
 
     let msg = rx
@@ -6460,7 +6456,7 @@ fn test_sync_client_accessors() {
         .try_publish(mqtt::Message::new(
             topic!("sync/try_publish"),
             "tp",
-            mqtt::QOS_0,
+            mqtt::QoS0,
         ))
         .expect("try_publish failed");
     tok.wait().expect("try_publish token failed");
@@ -6492,7 +6488,7 @@ fn test_publish_subscribe_unix_socket() {
     let sub = mqtt::AsyncClient::new(UNIX_HOST).unwrap();
     sub.connect(None).wait().expect("unix sub connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(topic, mqtt::QOS_1)
+    sub.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("unix subscribe failed");
 
@@ -6502,7 +6498,7 @@ fn test_publish_subscribe_unix_socket() {
         .wait()
         .expect("unix pub connect failed");
     pub_cli
-        .publish(mqtt::Message::new(topic, "unix-payload", mqtt::QOS_1))
+        .publish(mqtt::Message::new(topic, "unix-payload", mqtt::QoS1))
         .wait()
         .expect("unix publish failed");
 
@@ -6535,7 +6531,7 @@ fn test_keepalive() {
 
     // Connection should still be alive
     assert!(cli.is_connected());
-    let msg = mqtt::Message::new(topic!("keepalive"), "still here", mqtt::QOS_0);
+    let msg = mqtt::Message::new(topic!("keepalive"), "still here", mqtt::QoS0);
     cli.publish(msg)
         .wait()
         .expect("publish after keepalive sleep failed");
@@ -6575,7 +6571,7 @@ fn test_ws_publish_subscribe() {
         .wait()
         .expect("ws sub connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(topic, mqtt::QOS_1)
+    sub.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("ws subscribe failed");
 
@@ -6585,7 +6581,7 @@ fn test_ws_publish_subscribe() {
         .wait()
         .expect("ws pub connect failed");
     pub_cli
-        .publish(mqtt::Message::new(topic, "ws-payload", mqtt::QOS_1))
+        .publish(mqtt::Message::new(topic, "ws-payload", mqtt::QoS1))
         .wait()
         .expect("ws publish failed");
 
@@ -6613,7 +6609,7 @@ fn test_ws_publish_subscribe_large() {
         .wait()
         .expect("ws sub connect failed");
     let rx = sub.start_consuming();
-    sub.subscribe(topic, mqtt::QOS_1)
+    sub.subscribe(topic, mqtt::QoS1)
         .wait()
         .expect("ws subscribe failed");
 
@@ -6623,7 +6619,7 @@ fn test_ws_publish_subscribe_large() {
         .wait()
         .expect("ws pub connect failed");
     pub_cli
-        .publish(mqtt::Message::new(topic, payload.clone(), mqtt::QOS_1))
+        .publish(mqtt::Message::new(topic, payload.clone(), mqtt::QoS1))
         .wait()
         .expect("ws publish failed");
 
@@ -6684,7 +6680,7 @@ fn test_tls_connect_publish() {
     cli.publish(mqtt::Message::new(
         topic!("tls/basic"),
         "tls-payload",
-        mqtt::QOS_1,
+        mqtt::QoS1,
     ))
     .wait_for(Duration::from_secs(10))
     .expect("tls publish failed");
@@ -6927,7 +6923,7 @@ fn test_operations_during_disconnect_fail_at_once() {
     cli.connect(mqtt::ConnectOptionsBuilder::new_v5().finalize())
         .wait()
         .expect("connect failed");
-    let _in_flight = cli.publish(mqtt::Message::new("drain/t", "1", mqtt::QOS_1));
+    let _in_flight = cli.publish(mqtt::Message::new("drain/t", "1", mqtt::QoS1));
 
     let drain = Duration::from_secs(2);
     let disc = cli.disconnect(mqtt::DisconnectOptions::with_timeout(drain));
@@ -6940,7 +6936,7 @@ fn test_operations_during_disconnect_fail_at_once() {
 
     let t = Instant::now();
     let res = cli
-        .publish(mqtt::Message::new("drain/t", "2", mqtt::QOS_1))
+        .publish(mqtt::Message::new("drain/t", "2", mqtt::QoS1))
         .wait_for(Duration::from_millis(500));
     assert!(matches!(res, Err(mqtt::Error::Disconnected)), "{res:?}");
     let res = cli

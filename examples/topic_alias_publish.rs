@@ -79,7 +79,7 @@ fn main() -> mqtt::Result<()> {
 
     // Create a topic and publish to it
     println!("Publishing messages on the 'test' topic");
-    let mut topic = mqtt::Topic::new(&cli, TOPIC_NAME, mqtt::QOS_1);
+    let mut topic = mqtt::Topic::new(&cli, TOPIC_NAME, mqtt::QoS1);
 
     // First, publish with the alias to set it on the server
     topic

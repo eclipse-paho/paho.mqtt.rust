@@ -27,14 +27,10 @@ mod async_start {
             .finalize();
 
         cli.connect(conn_opts).await?;
-        cli.subscribe("test/#", mqtt::QOS_1).await?;
+        cli.subscribe("test/#", mqtt::QoS1).await?;
 
-        cli.publish(mqtt::Message::new(
-            "test/hello",
-            "Hello world!",
-            mqtt::QOS_1,
-        ))
-        .await?;
+        cli.publish(mqtt::Message::new("test/hello", "Hello world!", mqtt::QoS1))
+            .await?;
 
         // `None` arrives if the connection drops; the client reconnects if
         // configured to, and the stream continues.
@@ -55,11 +51,7 @@ mod blocking_start {
         let cli = mqtt::Client::new("mqtt://localhost:1883")?;
 
         cli.connect(None)?;
-        cli.publish(mqtt::Message::new(
-            "test/hello",
-            "Hello world!",
-            mqtt::QOS_1,
-        ))?;
+        cli.publish(mqtt::Message::new("test/hello", "Hello world!", mqtt::QoS1))?;
         cli.disconnect(None)?;
         Ok(())
     }
@@ -69,7 +61,7 @@ mod blocking_start {
 mod fragments {
     use super::*;
     fn outer() -> mqtt::Result<()> {
-        let msg = mqtt::Message::new("t", "p", mqtt::QOS_1);
+        let msg = mqtt::Message::new("t", "p", mqtt::QoS1);
         let cli = mqtt::AsyncClient::new("mqtt://localhost:1883")?;
         let _f2 = || -> mqtt::Result<()> {
             let tok = cli.publish(msg); // already on its way
