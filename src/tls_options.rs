@@ -19,11 +19,11 @@
  *    Frank Pagliughi - initial implementation and documentation
  *******************************************************************************/
 
+use crate::connect_options::Redacted;
 use std::{
     fmt,
     path::{Path, PathBuf},
 };
-use crate::connect_options::Redacted;
 
 #[cfg(any(feature = "tokio", feature = "smol"))]
 use std::sync::Arc;
