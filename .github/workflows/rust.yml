@@ -44,6 +44,7 @@ jobs:
           - tokio
           - tokio,tls,websocket,serde,aws-lc
           - tokio,tls,websocket,ring
+          - tokio,tls,encrypted-keys,aws-lc
           - smol
           - smol,smol-tls,smol-websocket,serde,aws-lc
           - smol,smol-tls,smol-websocket,ring
@@ -90,6 +91,7 @@ jobs:
           - tokio
           - tokio,tls,websocket,serde,aws-lc
           - tokio,tls,websocket,ring
+          - tokio,tls,encrypted-keys,aws-lc
           - smol
           - smol,smol-tls,smol-websocket,serde,aws-lc
           - smol,smol-tls,smol-websocket,ring
@@ -124,6 +126,7 @@ jobs:
           - tokio
           - tokio,tls,websocket,serde,aws-lc
           - tokio,tls,websocket,ring
+          - tokio,tls,encrypted-keys,aws-lc
           - smol
           - smol,smol-tls,smol-websocket,serde,aws-lc
           - smol,smol-tls,smol-websocket,ring
@@ -154,6 +157,7 @@ jobs:
           - tokio
           - tokio,tls,websocket,serde,aws-lc
           - tokio,tls,websocket,ring
+          - tokio,tls,encrypted-keys,aws-lc
           - smol
           - smol,smol-tls,smol-websocket,serde,aws-lc
           - smol,smol-tls,smol-websocket,ring
@@ -327,9 +331,10 @@ jobs:
       fail-fast: false
       matrix:
         # The TLS tests bring their own broker and certificates; one rustls
-        # provider for each backend.
+        # provider for each backend, and `encrypted-keys` on one of them, as
+        # the encrypted key test checks both with and without it.
         features:
-          - tokio,tls,websocket,aws-lc
+          - tokio,tls,websocket,encrypted-keys,aws-lc
           - smol,smol-tls,smol-websocket,ring
     steps:
       - uses: actions/checkout@v6

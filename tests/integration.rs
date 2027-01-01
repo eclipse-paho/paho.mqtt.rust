@@ -1641,9 +1641,11 @@ fn test_mutual_tls_sends_the_certificate_chain() {
 }
 
 /// An encrypted PKCS#8 client key is decrypted with the private key password,
-/// with rustls as with OpenSSL. A missing or wrong password fails the connect
-/// with a TLS error before anything is sent, and so does the legacy OpenSSL
-/// key encryption with rustls, which cannot read it.
+/// by OpenSSL, and by rustls with the `encrypted-keys` feature. A missing or
+/// wrong password fails the connect with a TLS error before anything is sent,
+/// and so does the legacy OpenSSL key encryption with rustls, which cannot
+/// read it. rustls without the feature refuses every encrypted key, with an
+/// error that names the feature.
 #[cfg(any(feature = "tls", feature = "smol-tls", feature = "openssl"))]
 #[test]
 fn test_mutual_tls_encrypted_key() {
@@ -1691,6 +1693,24 @@ fn test_mutual_tls_encrypted_key() {
         Err(mqtt::Error::Tls(e)) => Some(e.kind()),
         _ => None,
     };
+
+    // rustls (which the tokio backend prefers to OpenSSL) decrypts keys only
+    // with the `encrypted-keys` feature. Without it, the key is refused
+    // before the connection is made (nothing listens on port 1), whatever
+    // the password.
+    if cfg!(all(
+        any(feature = "tls", feature = "smol-tls"),
+        not(feature = "encrypted-keys")
+    )) {
+        for password in ["secret", ""] {
+            let res = connect("ssl://127.0.0.1:1", &encrypted_file, password);
+            assert_eq!(kind(&res), Some(Unsupported), "no feature: {res:?}");
+            let msg = res.unwrap_err().to_string();
+            assert!(msg.contains("`encrypted-keys` feature"), "got: {msg}");
+            assert!(msg.contains("openssl pkcs8"), "got: {msg}");
+        }
+        return;
+    }
 
     // The right password, and the key in the key store file next to the
     // certificate.
