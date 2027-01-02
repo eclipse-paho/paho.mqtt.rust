@@ -32,9 +32,9 @@ use serde::{Deserialize, Serialize};
 /// Codes below 0x80 indicate success; 0x80 and above indicate an error.
 /// In MQTT v3, the connect return code is mapped to the nearest equivalent
 /// reason code.
-#[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[repr(u8)]
 pub enum ReasonCode {
     /// The operation completed successfully.
     /// Also used as `NormalDisconnection` and `GrantedQos0`.

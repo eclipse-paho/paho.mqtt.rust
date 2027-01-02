@@ -379,6 +379,12 @@ impl SubAck {
     }
 
     /// Decodes from the raw `payload` bytes for the given version, `ver`.
+    ///
+    /// On v3, a return code other than the four of
+    /// [`is_v3_return_code`](Self::is_v3_return_code) is
+    /// [`Error::MalformedPacket`], a reserved value; on v5, a reason code the
+    /// specification does not define is [`Error::ProtocolError`], as
+    /// [`ReasonCode::try_from`] gives.
     pub fn decode(mut payload: Bytes, ver: MqttVersion) -> Result<Self> {
         if payload.remaining() < 2 {
             return Err(Error::PacketTooShort);
@@ -389,12 +395,16 @@ impl SubAck {
             .iter()
             .copied()
             .map(|b| {
-                let rc = ReasonCode::try_from(b)?;
-                // v3 defines only 0x00–0x02 and 0x80; the rest are reserved.
-                if !ver.is_v5() && !Self::is_v3_return_code(rc) {
-                    return Err(Error::MalformedPacket);
+                if ver.is_v5() {
+                    return ReasonCode::try_from(b);
                 }
-                Ok(rc)
+                // v3 defines only 0x00–0x02 and 0x80; every other byte is
+                // reserved there and Malformed, whether or not v5 gives it
+                // a meaning, as for a CONNACK return code.
+                ReasonCode::try_from(b)
+                    .ok()
+                    .filter(|&rc| Self::is_v3_return_code(rc))
+                    .ok_or(Error::MalformedPacket)
             })
             .collect::<Result<Vec<_>>>()?;
         if reason_codes.is_empty() {
@@ -819,10 +829,11 @@ mod tests {
 
     #[test]
     fn test_suback_decode_unknown_reason_code_errors() {
-        // Second code (0x03) is undefined in both versions.
+        // Second code (0x03) is undefined in both versions: reserved, so
+        // Malformed, on v3; a Protocol Error on v5.
         assert_eq!(
             SubAck::decode(Bytes::from_static(&[0x00, 0x01, 0x00, 0x03]), v311()),
-            Err(Error::ProtocolError)
+            Err(Error::MalformedPacket)
         );
         assert_eq!(
             SubAck::decode(Bytes::from_static(&[0x00, 0x01, 0x00, 0x00, 0x03]), v5()),
@@ -947,6 +958,35 @@ mod tests {
         // 0x80 (Failure) is the v3 error code and stays accepted.
         let ok = SubAck::decode(Bytes::from_static(&[0x00, 0x01, 0x80]), v311()).unwrap();
         assert_eq!(ok.reason_codes, vec![ReasonCode::UnspecifiedError]);
+    }
+
+    #[test]
+    fn test_suback_v3_decode_rejects_every_reserved_byte_as_malformed() {
+        // On v3 every byte but the four return codes is reserved, so each is
+        // Malformed, whether v5 defines it (0x87) or not (0x03, 0xFF).
+        for ver in [MqttVersion::V3_1, v311()] {
+            for b in 0..=u8::MAX {
+                let body = Bytes::from(vec![0x00, 0x01, b]);
+                let res = SubAck::decode(body, ver);
+                if matches!(b, 0x00..=0x02 | 0x80) {
+                    assert!(res.is_ok(), "{ver} {b:#04x}");
+                } else {
+                    assert_eq!(res, Err(Error::MalformedPacket), "{ver} {b:#04x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_suback_v5_decode_undefined_code_is_protocol_error() {
+        // On v5 a byte the specification does not define is a Protocol Error
+        // (see `ReasonCode::try_from`), unlike the same byte on v3.
+        // id 1, no properties, code 0x03.
+        let bytes: &[u8] = &[0x00, 0x01, 0x00, 0x03];
+        assert_eq!(
+            SubAck::decode(Bytes::from_static(bytes), v5()),
+            Err(Error::ProtocolError)
+        );
     }
 
     #[test]

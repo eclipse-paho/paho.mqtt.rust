@@ -40,14 +40,44 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+/// Which side of a connection sends a packet.
+///
+/// Some packets, and some reason codes, may come from only one side: a
+/// CONNACK only from a server, a DISCONNECT saying "with Will Message" only
+/// from a client. The codec decodes and encodes them all, since it does not
+/// know which side it is on; [`PacketType::is_sent_by`] and
+/// [`ReasonCode::is_allowed_from`](crate::ReasonCode::is_allowed_from) let a
+/// client or a server check what it receives, and what it is about to
+/// send, against its own role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum Sender {
+    /// The client side.
+    Client,
+    /// The server side.
+    Server,
+}
+
+impl Sender {
+    /// The other side.
+    pub fn peer(self) -> Self {
+        match self {
+            Self::Client => Self::Server,
+            Self::Server => Self::Client,
+        }
+    }
+}
+
+/////////////////////////////////////////////////////////////////////////////
+
 /// The MQTT control packet types, as carried in the upper four bits of the
 /// fixed-header byte.
 ///
 /// Available from a [`RawPacket`] before it is parsed, so a receiver can
 /// dispatch on — or reject — a packet without decoding its body.
-#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[repr(u8)]
 pub enum PacketType {
     /// Client connection request.
     Connect = 1,
@@ -79,34 +109,6 @@ pub enum PacketType {
     Disconnect = 14,
     /// Extended authentication exchange (v5 only).
     Auth = 15,
-}
-
-/// Which side of a connection sends a packet.
-///
-/// Some packets, and some reason codes, may come from only one side: a
-/// CONNACK only from a server, a DISCONNECT saying "with Will Message" only
-/// from a client. The codec decodes and encodes them all, since it does not
-/// know which side it is on; [`PacketType::is_sent_by`] and
-/// [`ReasonCode::is_allowed_from`](crate::ReasonCode::is_allowed_from) let a
-/// client or a server check what it receives, and what it is about to
-/// send, against its own role.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub enum Sender {
-    /// The client side.
-    Client,
-    /// The server side.
-    Server,
-}
-
-impl Sender {
-    /// The other side.
-    pub fn peer(self) -> Self {
-        match self {
-            Self::Client => Self::Server,
-            Self::Server => Self::Client,
-        }
-    }
 }
 
 impl PacketType {
@@ -364,22 +366,23 @@ impl Packet {
     #[inline]
     pub fn packet_type(&self) -> PacketType {
         use Packet::*;
+        use PacketType as T;
         match self {
-            Connect(_) => PacketType::Connect,
-            ConnAck(_) => PacketType::ConnAck,
-            Publish(_) => PacketType::Publish,
-            PubAck(_) => PacketType::PubAck,
-            PubRec(_) => PacketType::PubRec,
-            PubRel(_) => PacketType::PubRel,
-            PubComp(_) => PacketType::PubComp,
-            Subscribe(_) => PacketType::Subscribe,
-            SubAck(_) => PacketType::SubAck,
-            Unsubscribe(_) => PacketType::Unsubscribe,
-            UnsubAck(_) => PacketType::UnsubAck,
-            PingReq => PacketType::PingReq,
-            PingResp => PacketType::PingResp,
-            Disconnect(_) => PacketType::Disconnect,
-            Auth(_) => PacketType::Auth,
+            Connect(_) => T::Connect,
+            ConnAck(_) => T::ConnAck,
+            Publish(_) => T::Publish,
+            PubAck(_) => T::PubAck,
+            PubRec(_) => T::PubRec,
+            PubRel(_) => T::PubRel,
+            PubComp(_) => T::PubComp,
+            Subscribe(_) => T::Subscribe,
+            SubAck(_) => T::SubAck,
+            Unsubscribe(_) => T::Unsubscribe,
+            UnsubAck(_) => T::UnsubAck,
+            PingReq => T::PingReq,
+            PingResp => T::PingResp,
+            Disconnect(_) => T::Disconnect,
+            Auth(_) => T::Auth,
         }
     }
 

@@ -45,7 +45,7 @@
 
 use crate::{
     Error, MqttVersion, PacketType, Result, String, Vec, varlen,
-    wire::{get_binary, get_utf8, put_binary, put_utf8},
+    wire::{check_binary, check_utf8, get_binary, get_utf8, put_binary, put_utf8},
 };
 use bytes::{Buf, BufMut, Bytes};
 use core::any::TypeId;
@@ -443,9 +443,44 @@ impl Property {
         1 + value
     }
 
-    /// Checks the value against the range the specification allows for this
-    /// identifier, the only validation a variant cannot express in its type.
+    /// Checks that the property can be encoded: that its value is in the
+    /// range the specification allows for its identifier, and that its
+    /// strings and binary data fit their fields. These are the only checks a
+    /// variant cannot express in its type.
+    ///
+    /// Returns [`Error::ProtocolError`] for a value out of range,
+    /// [`Error::StringTooLong`] or [`Error::BinaryTooLong`] for a field over
+    /// 65,535 bytes (§1.5.4, §1.5.6), and [`Error::MalformedPacket`] for a
+    /// string containing U+0000 (MQTT-1.5.4-2), the errors
+    /// [`encode`](Self::encode) would return for them.
     pub fn validate(&self) -> Result<()> {
+        self.check_range()?;
+        self.check_fields()
+    }
+
+    /// Checks that each string and binary field can be written.
+    ///
+    /// Not needed for a property read from the wire, whose fields
+    /// `get_utf8` and `get_binary` have already checked.
+    fn check_fields(&self) -> Result<()> {
+        use Property::*;
+        match self {
+            CorrelationData(b) | AuthenticationData(b) => check_binary(b).map(|_| ()),
+            ContentType(s)
+            | ResponseTopic(s)
+            | AssignedClientIdentifier(s)
+            | AuthenticationMethod(s)
+            | ResponseInformation(s)
+            | ServerReference(s)
+            | ReasonString(s) => check_utf8(s).map(|_| ()),
+            UserProperty(k, v) => check_utf8(k).and_then(|_| check_utf8(v)).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks the value against the range the specification allows for this
+    /// identifier.
+    fn check_range(&self) -> Result<()> {
         use Property::*;
         let ok = match self {
             PayloadFormatIndicator(v)
@@ -512,14 +547,15 @@ impl Property {
     /// Reads one property, identifier byte first.
     ///
     /// The identifier decides the variant, so the value's type is right by
-    /// construction and only its range needs checking.
+    /// construction, and reading a string or binary field checks it; only
+    /// the value's range is left to check.
     pub fn decode<B: Buf>(src: &mut B) -> Result<Self> {
         if !src.has_remaining() {
             return Err(Error::PacketTooShort);
         }
         let id = PropertyId::try_from(src.get_u8())?;
         let prop = Self::decode_value(id, src)?;
-        prop.validate()?;
+        prop.check_range()?;
         Ok(prop)
     }
 
@@ -715,10 +751,11 @@ impl Properties {
 
     /// Appends `prop` to the end of the list.
     ///
-    /// The property is checked here rather than on every encode: if its
-    /// value is out of range for its identifier (see [`Property::validate`])
-    /// or it repeats a non-repeatable identifier, the list is marked invalid
-    /// and [`encode`](Self::encode) will return [`Error::ProtocolError`].
+    /// The property is checked here rather than on every encode: if it
+    /// cannot be encoded (see [`Property::validate`]: a value out of range,
+    /// or a string or binary field too long or, for a string, containing
+    /// U+0000) or it repeats a non-repeatable identifier, the list is marked
+    /// invalid and [`encode`](Self::encode) will refuse it.
     pub fn push(&mut self, prop: Property) {
         if prop.validate().is_err() || self.seen.note(prop.property_id()).is_err() {
             self.seen.mark_invalid();
@@ -729,10 +766,13 @@ impl Properties {
 
     /// Adds `prop`, reporting what [`push`](Self::push) records silently.
     ///
-    /// Returns [`Error::ProtocolError`] and **leaves the collection
-    /// untouched** when the value is out of range for its identifier (see
-    /// [`Property::validate`]), or when the identifier is one the
-    /// specification forbids repeating and is already present. Nothing is
+    /// Returns an error and **leaves the collection untouched** when the
+    /// property cannot be encoded, with the error [`Property::validate`]
+    /// gives for it (`ProtocolError` for a value out of range,
+    /// `StringTooLong` or `BinaryTooLong` for a field over 65,535 bytes,
+    /// `MalformedPacket` for a string containing U+0000), or with
+    /// `ProtocolError` when the identifier is one the specification forbids
+    /// repeating and is already present. Nothing is
     /// added and the collection stays valid, so a caller can report the
     /// problem and carry on with what it has.
     ///
@@ -743,7 +783,7 @@ impl Properties {
     /// from the mistake.
     ///
     /// ```
-    /// use paho_mqtt_codec::{Properties, Property, PropertyId};
+    /// use paho_mqtt_codec::{Error, Properties, Property, PropertyId};
     ///
     /// let mut props = Properties::new();
     /// props.try_push(Property::TopicAlias(7)).unwrap();
@@ -753,7 +793,11 @@ impl Properties {
     /// // Nor may a second one appear.
     /// assert!(props.try_push(Property::TopicAlias(9)).is_err());
     ///
-    /// // Neither attempt changed anything.
+    /// // Nor may a string longer than its 16-bit length prefix allows.
+    /// let long = "x".repeat(70_000);
+    /// assert_eq!(props.try_push(Property::ContentType(long)), Err(Error::StringTooLong));
+    ///
+    /// // None of the attempts changed anything.
     /// assert_eq!(props.len(), 1);
     /// assert_eq!(props.get_u16(PropertyId::TopicAlias), Some(7));
     /// assert!(props.is_valid());
@@ -780,7 +824,7 @@ impl Properties {
     /// [`remove_user`](Self::remove_user) to replace them.
     ///
     /// So unlike `push`, it never makes the collection invalid by repeating
-    /// an identifier. A value out of range for its identifier (see
+    /// an identifier. A property that cannot be encoded (see
     /// [`Property::validate`]) still marks the collection invalid, as `push`
     /// does, and replacing the property that made it invalid with a valid
     /// one makes it valid again. If a list built with `push` already holds
@@ -831,8 +875,9 @@ impl Properties {
     }
 
     /// Returns `false` if the list holds a property the specification does
-    /// not allow on its own — a value out of range for its identifier, or a
-    /// repeat of an identifier that may not repeat.
+    /// not allow on its own — one that cannot be encoded (see
+    /// [`Property::validate`]), or a repeat of an identifier that may not
+    /// repeat.
     ///
     /// Such a list is refused by [`encode`](Self::encode), so this answers
     /// "will this encode?" without building the packet, for a caller that
@@ -1145,6 +1190,9 @@ impl Properties {
     /// take them out first with [`remove_user`](Self::remove_user) to leave
     /// just one.
     ///
+    /// A value that cannot be encoded (see [`Property::validate`]) marks the
+    /// collection invalid, as `push_user` does.
+    ///
     /// ```
     /// use paho_mqtt_codec::Properties;
     ///
@@ -1172,10 +1220,18 @@ impl Properties {
             self.push_user(key, value);
             return None;
         };
-        // A user property is always valid and sets no seen-identifier bit,
-        // so only the cached size changes.
+        // A user property sets no seen-identifier bit, so only the cached
+        // size and the validity of the value can change. As in `insert`, a
+        // valid value may have replaced the one that made the list invalid.
         self.payload_size = self.payload_size - old.len() + value.len();
-        Some(core::mem::replace(old, value))
+        let new_is_valid = check_utf8(&value).is_ok();
+        let old = core::mem::replace(old, value);
+        if !new_is_valid {
+            self.seen.mark_invalid();
+        } else if self.seen.is_invalid() {
+            self.rebuild_cache();
+        }
+        Some(old)
     }
 
     /// Iterates over the user properties as key/value pairs, in order.
@@ -1309,6 +1365,20 @@ impl Properties {
     /// along, and the invalid flag does not record which property set it. This
     /// means removing the offending property also clears that flag, which is
     /// the behaviour a caller fixing up a list would expect.
+    /// The error for the first property that made the list invalid, in
+    /// list order: what [`Property::validate`] reports for it, or
+    /// `ProtocolError` for a repeat. Walks the list, so it is for the error
+    /// path only.
+    fn first_error(&self) -> Error {
+        let mut seen = SeenIds::default();
+        for prop in &self.props {
+            if let Err(e) = prop.validate().and_then(|_| seen.note(prop.property_id())) {
+                return e;
+            }
+        }
+        Error::ProtocolError
+    }
+
     fn rebuild_cache(&mut self) {
         self.payload_size = self.props.iter().map(Property::encoded_size).sum();
         let mut seen = SeenIds::default();
@@ -1355,6 +1425,11 @@ impl Properties {
     /// Returns [`Error::VarLenOverflow`] if the list is longer than a
     /// variable-byte integer can describe ([`varlen::MAX_VARLEN`] bytes).
     ///
+    /// A list that is not [valid](Self::is_valid) is refused with the error
+    /// [`Property::validate`] gives for its first bad property, or
+    /// [`Error::ProtocolError`] for the first repeat of an identifier that
+    /// may not repeat, and nothing is written.
+    ///
     /// Properties do not exist before v5, so on a v3 connection an empty
     /// list writes nothing and a non-empty one is [`Error::ProtocolError`]:
     /// the caller built a packet the connection cannot carry, and dropping
@@ -1368,7 +1443,7 @@ impl Properties {
             };
         }
         if self.seen.is_invalid() {
-            return Err(Error::ProtocolError);
+            return Err(self.first_error());
         }
         // A list longer than a variable-byte integer can describe cannot be
         // encoded; casting would wrap and emit a length prefix that disagrees
@@ -4404,6 +4479,132 @@ mod tests {
         assert!(p.is_valid());
         let mut dst = BytesMut::new();
         p.encode(&mut dst, MqttVersion::V5).unwrap();
+    }
+
+    /// One property of each field type that can't be written, with the
+    /// error `encode` gives for it.
+    fn unencodable() -> Vec<(Property, Error)> {
+        let long = "x".repeat(usize::from(u16::MAX) + 1);
+        vec![
+            (Property::ContentType(long.clone()), Error::StringTooLong),
+            (
+                Property::ReasonString("a\0b".into()),
+                Error::MalformedPacket,
+            ),
+            (
+                Property::CorrelationData(Bytes::from(vec![0u8; usize::from(u16::MAX) + 1])),
+                Error::BinaryTooLong,
+            ),
+            (
+                Property::UserProperty(long.clone(), "v".into()),
+                Error::StringTooLong,
+            ),
+            (
+                Property::UserProperty("k".into(), long),
+                Error::StringTooLong,
+            ),
+            (
+                Property::UserProperty("k".into(), "\0".into()),
+                Error::MalformedPacket,
+            ),
+        ]
+    }
+
+    /// `validate` covers what `encode` would refuse in a string or binary
+    /// field, and at the 65,535-byte limit itself accepts.
+    #[test]
+    fn test_validate_checks_the_field_limits() {
+        for (prop, err) in unencodable() {
+            assert_eq!(prop.validate(), Err(err), "{:?}", prop.property_id());
+            let mut dst = BytesMut::new();
+            assert_eq!(prop.encode(&mut dst), Err(err), "{:?}", prop.property_id());
+        }
+        let max = "x".repeat(usize::from(u16::MAX));
+        assert!(Property::ContentType(max.clone()).validate().is_ok());
+        assert!(Property::UserProperty(max.clone(), max).validate().is_ok());
+        let max = Bytes::from(vec![0u8; usize::from(u16::MAX)]);
+        assert!(Property::AuthenticationData(max).validate().is_ok());
+    }
+
+    /// `try_push` refuses a field that can't be written, with the error
+    /// `encode` would give, and leaves the list as it was.
+    #[test]
+    fn test_try_push_rejects_an_unencodable_field() {
+        for (prop, err) in unencodable() {
+            let mut p = Properties::new();
+            p.try_push(Property::TopicAlias(7)).unwrap();
+            let before = p.clone();
+            assert_eq!(p.try_push(prop), Err(err));
+            assert_eq!(p, before);
+            assert!(p.is_valid());
+        }
+    }
+
+    /// `push` marks the list invalid for a field that can't be written, and
+    /// `encode` then reports that property's own error, not a generic one.
+    #[test]
+    fn test_push_of_an_unencodable_field_is_reported_by_encode() {
+        for (prop, err) in unencodable() {
+            let mut p = Properties::new();
+            p.push(Property::TopicAlias(7));
+            p.push(prop);
+            assert!(!p.is_valid());
+            let mut dst = BytesMut::new();
+            assert_eq!(p.encode(&mut dst, MqttVersion::V5), Err(err));
+            assert!(dst.is_empty(), "nothing is written for an invalid list");
+        }
+
+        // With several problems, encode reports the first in list order.
+        let mut p = Properties::new();
+        p.push(Property::ReasonString("\0".into()));
+        p.push(Property::TopicAlias(0));
+        let mut dst = BytesMut::new();
+        assert_eq!(
+            p.encode(&mut dst, MqttVersion::V5),
+            Err(Error::MalformedPacket)
+        );
+        let mut p = Properties::new();
+        p.push(Property::TopicAlias(1));
+        p.push(Property::TopicAlias(2));
+        p.push(Property::ReasonString("\0".into()));
+        assert_eq!(
+            p.encode(&mut dst, MqttVersion::V5),
+            Err(Error::ProtocolError),
+            "the repeat comes first"
+        );
+    }
+
+    /// `insert` and `insert_user` mark the list invalid for an unencodable
+    /// value, and replacing it with a good one makes the list valid again.
+    #[test]
+    fn test_insert_tracks_unencodable_fields() {
+        let mut p = Properties::new();
+        p.insert(Property::ContentType("a\0b".into()));
+        assert!(!p.is_valid());
+        p.insert(Property::ContentType("text/plain".into()));
+        assert!(p.is_valid());
+
+        let mut p = Properties::new();
+        p.insert_user("k", "v");
+        assert_eq!(p.insert_user("k", "\0"), Some("v".to_string()));
+        assert!(!p.is_valid());
+        let mut dst = BytesMut::new();
+        assert_eq!(
+            p.encode(&mut dst, MqttVersion::V5),
+            Err(Error::MalformedPacket)
+        );
+        assert_eq!(p.insert_user("k", "w"), Some("\0".to_string()));
+        assert!(p.is_valid());
+        p.encode(&mut dst, MqttVersion::V5).unwrap();
+    }
+
+    /// Serde builds the list through `push`, so an unencodable field that
+    /// arrives that way is caught too.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_deserialized_unencodable_field_marks_the_list_invalid() {
+        let p: Properties = serde_json::from_str(r#"[{"ReasonString":"a\u0000b"}]"#).unwrap();
+        assert!(!p.is_valid());
     }
 
     /// Validity is about the properties themselves, not the packet carrying

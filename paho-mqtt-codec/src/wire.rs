@@ -20,25 +20,41 @@
 
 //! Low-level wire-format primitives shared across packet modules.
 //!
-//! MQTT uses a handful of recurring encodings — length-prefixed UTF-8 strings,
-//! length-prefixed binary data — that every packet module needs. Centralising
-//! them here avoids duplication and keeps the per-packet modules focused on
-//! their own structure.
+//! MQTT uses a handful of recurring encodings, like length-prefixed UTF-8
+//! strings, length-prefixed binary data, etc, that every packet module
+//! needs.
 
 use crate::{Error, Result, String};
 use bytes::{Buf, BufMut, Bytes};
 
-/// Writes a 2-byte big-endian length prefix followed by the UTF-8 string
-/// bytes of `s`.
+/// Checks that `s` can be written as a UTF-8 string field, returning its
+/// length prefix.
 ///
 /// Returns [`Error::StringTooLong`] if `s` exceeds 65,535 bytes, or
 /// [`Error::MalformedPacket`] if it contains U+0000, which MQTT forbids in
 /// any string field (MQTT-1.5.4-2).
-pub(crate) fn put_utf8<B: BufMut>(s: &str, dst: &mut B) -> Result<()> {
+pub(crate) fn check_utf8(s: &str) -> Result<u16> {
     let len = u16::try_from(s.len()).map_err(|_| Error::StringTooLong)?;
     if s.as_bytes().contains(&0) {
         return Err(Error::MalformedPacket);
     }
+    Ok(len)
+}
+
+/// Checks that `b` can be written as a binary data field, returning its
+/// length prefix.
+///
+/// Returns [`Error::BinaryTooLong`] if `b` exceeds 65,535 bytes.
+pub(crate) fn check_binary(b: &[u8]) -> Result<u16> {
+    u16::try_from(b.len()).map_err(|_| Error::BinaryTooLong)
+}
+
+/// Writes a 2-byte big-endian length prefix followed by the UTF-8 string
+/// bytes of `s`.
+///
+/// Fails as [`check_utf8`] does, writing nothing.
+pub(crate) fn put_utf8<B: BufMut>(s: &str, dst: &mut B) -> Result<()> {
+    let len = check_utf8(s)?;
     dst.put_u16(len);
     dst.put_slice(s.as_bytes());
     Ok(())
@@ -46,9 +62,9 @@ pub(crate) fn put_utf8<B: BufMut>(s: &str, dst: &mut B) -> Result<()> {
 
 /// Writes a 2-byte big-endian length prefix followed by the raw bytes of `b`.
 ///
-/// Returns [`Error::BinaryTooLong`] if `b` exceeds 65,535 bytes.
+/// Fails as [`check_binary`] does, writing nothing.
 pub(crate) fn put_binary<B: BufMut>(b: &[u8], dst: &mut B) -> Result<()> {
-    let len = u16::try_from(b.len()).map_err(|_| Error::BinaryTooLong)?;
+    let len = check_binary(b)?;
     dst.put_u16(len);
     dst.put_slice(b);
     Ok(())

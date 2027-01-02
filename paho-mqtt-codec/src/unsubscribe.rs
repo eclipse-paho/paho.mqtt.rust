@@ -51,7 +51,8 @@ pub struct Unsubscribe {
 }
 
 impl Unsubscribe {
-    /// Creates an UNSUBSCRIBE with no properties, valid on any version.
+    /// Creates an UNSUBSCRIBE packet with no properties, valid on any
+    /// version.
     pub fn new(packet_id: u16, topic_filters: Vec<String>) -> Self {
         Self {
             packet_id,
@@ -60,7 +61,7 @@ impl Unsubscribe {
         }
     }
 
-    /// Creates an UNSUBSCRIBE carrying MQTT v5 properties.
+    /// Creates an UNSUBSCRIBE packet carrying MQTT v5 properties.
     ///
     /// v5 only.
     ///
