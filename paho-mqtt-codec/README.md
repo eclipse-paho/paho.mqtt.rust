@@ -38,7 +38,7 @@ The default behaviour can be altered by enabling or disabling the features:
 
 - _"default"_ - `[std]`
 - _"std"_ - Enables the standard library in this crate and its dependencies. Without it the crate builds against `core` and `alloc` only for `no_std` environments
-- _"serde"_ - Derives `Serialize` and `Deserialize` for the property and enumeration types, so they can be stored or forwarded through `serde`-based formats.
+- _"serde"_ - Derives `Serialize` and `Deserialize` for every public data type: each packet struct, `Packet` and `RawPacket`, `Will`, `Subscription`, `DecodeOptions`, and the property and enumeration types, so they can be stored or forwarded through `serde`-based formats.
 
 No feature pulls in any I/O or runtime dependency.
 

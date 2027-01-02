@@ -498,9 +498,15 @@ impl Packet {
     /// the fixed header and the remaining-length field.
     ///
     /// Returns [`Error::VarLenOverflow`] if the body exceeds the protocol
-    /// maximum ([`varlen::MAX_VARLEN`]).
+    /// maximum ([`varlen::MAX_VARLEN`]), and [`Error::ProtocolError`] for an
+    /// AUTH when `ver` is not v5, as [`encode`](Self::encode) does.
     pub fn encoded_size(&self, ver: MqttVersion) -> Result<usize> {
-        let (_, remaining) = self.header_and_remaining(self.packet_type(), ver);
+        let ty = self.packet_type();
+        // Packet type 15 is reserved before v5 (§2.1.2).
+        if ty == PacketType::Auth && ver != MqttVersion::V5 {
+            return Err(Error::ProtocolError);
+        }
+        let (_, remaining) = self.header_and_remaining(ty, ver);
         let remaining = Self::checked_remaining(remaining)?;
         Ok(1 + varlen::encoded_size(remaining) + remaining as usize)
     }
@@ -844,6 +850,21 @@ mod tests {
         }
         assert_eq!(c.peer(), s);
         assert_eq!(s.peer(), c);
+    }
+
+    /// `encoded_size` refuses an AUTH before v5, as `encode` does, rather
+    /// than sizing a packet that can't be sent.
+    #[test]
+    fn test_encoded_size_of_auth_needs_v5() {
+        let auth = Packet::Auth(Auth::default());
+        for ver in [MqttVersion::V3_1, MqttVersion::V3_1_1] {
+            assert_eq!(auth.encoded_size(ver), Err(Error::ProtocolError));
+            let mut buf = BytesMut::new();
+            assert_eq!(auth.encode(&mut buf, ver), Err(Error::ProtocolError));
+        }
+        let mut buf = BytesMut::new();
+        auth.encode(&mut buf, MqttVersion::V5).unwrap();
+        assert_eq!(auth.encoded_size(MqttVersion::V5), Ok(buf.len()));
     }
 
     #[test]

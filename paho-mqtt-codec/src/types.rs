@@ -20,11 +20,12 @@
 
 //! MQTT support types.
 //!
-//! Each concept is an enum ([`MqttVersion`], [`QoS`]). `QoS` also has a few
-//! named constants of the same type (`QoS0`, `QoS1`, `QoS2`) as a second
-//! spelling. The constants exist for compatibility with the Paho MQTT Rust
-//! client's earlier v1 API, whose values came from the Paho C library.
-//! New code should typically prefer the enum variants for safety.
+//! Each concept is an enum ([`MqttVersion`], [`QoS`]). `QoS` also has
+//! constants of the same type: the module-level [`QoS0`], [`QoS1`], and
+//! [`QoS2`], which name the variants without the `QoS::` prefix, and the
+//! associated [`QoS::AtMostOnce`], [`QoS::AtLeastOnce`], and
+//! [`QoS::ExactlyOnce`], which spell them by their meaning. All three
+//! spellings are the same values.
 
 use crate::error::Error;
 use core::fmt;
@@ -137,7 +138,7 @@ impl fmt::Display for MqttVersion {
 ///
 /// The [`AtMostOnce`](Self::AtMostOnce), [`AtLeastOnce`](Self::AtLeastOnce),
 /// and [`ExactlyOnce`](Self::ExactlyOnce) associated constants are a second
-/// spelling of the three variants, for application that prefer them.
+/// spelling of the three variants, for applications that prefer them.
 ///
 /// With the `serde` feature, a value serializes under the variant name:
 /// `"QoS0"`, `"QoS1"`, `"QoS2"`. It deserializes from more than that, so

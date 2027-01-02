@@ -44,9 +44,10 @@
 //!   [`UnsubAck::new`], and [`PubAck::new`] build the bare packets v3 can
 //!   express, and the reason code moves to `with_properties`.
 //! - [`Auth`], the one packet v5 introduced, takes properties directly in
-//!   `new` — there is no v3 caller to spare, and an AUTH without an
-//!   Authentication Method is meaningless. Its argument accepts a
-//!   [`Properties`] or `None`.
+//!   `new` — there is no v3 caller to spare, and every AUTH but the bare
+//!   `Success` carries at least an Authentication Method. Its argument
+//!   accepts a [`Properties`] or `None`; `Auth::new(ReasonCode::Success,
+//!   None)` is the shorthand AUTH with a Remaining Length of 0 (§3.15.2.1).
 //!
 //! Encoding a non-empty property set for a v3 connection is an error rather
 //! than a silent drop, so reaching for the wrong constructor is caught rather

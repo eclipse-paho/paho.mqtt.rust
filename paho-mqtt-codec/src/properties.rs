@@ -685,7 +685,8 @@ impl Property {
 /// ```
 ///
 /// Bit 63 is the "invalid" flag, kept here rather than in a separate field
-/// so [`Properties`] stays small enough to embed in error types.
+/// so that [`Properties`] stays at 40 bytes on a 64-bit target: a `Vec`, the
+/// cached payload size, and this mask.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct SeenIds(u64);
 
@@ -860,18 +861,22 @@ impl Properties {
     /// Sets `prop`, replacing the one already there with the same
     /// identifier, if any, and returning it.
     ///
-    /// For an identifier that may appear only once, a property already in
-    /// the collection is replaced in place, keeping its position, and is
-    /// returned; if there is none, `prop` is added at the end, as by
-    /// [`push`](Self::push), and `None` is returned. For one that may
-    /// repeat ([`PropertyId::is_repeatable`]: a user property, or a
-    /// Subscription Identifier, which repeats in a PUBLISH), `prop` is
-    /// always added at the end and `None` returned; take the others out
-    /// first with [`remove`](Self::remove) or
-    /// [`remove_user`](Self::remove_user) to replace them.
+    /// A property already in the collection with the same identifier is
+    /// replaced in place, keeping its position, and is returned; if there
+    /// is none, `prop` is added at the end, as by [`push`](Self::push), and
+    /// `None` is returned. A user property is the exception: it is always
+    /// added at the end, and `None` returned, since any number may be sent;
+    /// use [`insert_user`](Self::insert_user) to replace one by its key.
+    ///
+    /// A Subscription Identifier is replaced like the rest. It may repeat
+    /// only in a PUBLISH that a server forwards, one for each matching
+    /// subscription (MQTT v5 §3.3.2.3.8); everywhere else a second one is a
+    /// Protocol Error (§3.8.2.1.2). A server building that list adds each
+    /// with [`push`](Self::push).
     ///
     /// So unlike `push`, it never makes the collection invalid by repeating
-    /// an identifier. A property that cannot be encoded (see
+    /// an identifier, and never gives a SUBSCRIBE a second Subscription
+    /// Identifier. A property that cannot be encoded (see
     /// [`Property::validate`]) still marks the collection invalid, as `push`
     /// does, and replacing the property that made it invalid with a valid
     /// one makes it valid again. If a list built with `push` already holds
@@ -896,7 +901,7 @@ impl Properties {
     /// ```
     pub fn insert(&mut self, prop: Property) -> Option<Property> {
         let id = prop.property_id();
-        let pos = if id.is_repeatable() {
+        let pos = if id == PropertyId::UserProperty {
             None
         } else {
             self.props.iter().position(|p| p.property_id() == id)
@@ -4447,9 +4452,10 @@ mod tests {
         assert_eq!(p, fresh);
     }
 
-    /// An identifier that may repeat is always added at the end.
+    /// A user property is always added at the end; a Subscription
+    /// Identifier, which repeats only in a forwarded PUBLISH, is replaced.
     #[test]
-    fn test_insert_adds_the_repeatable_identifiers() {
+    fn test_insert_adds_only_user_properties() {
         let mut p = Properties::new();
         p.push_user("k", "1");
         assert_eq!(
@@ -4457,11 +4463,24 @@ mod tests {
             None
         );
         assert_eq!(p.insert(Property::SubscriptionIdentifier(1)), None);
-        assert_eq!(p.insert(Property::SubscriptionIdentifier(2)), None);
-        assert_eq!(p.len(), 4);
+        assert_eq!(
+            p.insert(Property::SubscriptionIdentifier(2)),
+            Some(Property::SubscriptionIdentifier(1))
+        );
+        assert_eq!(p.len(), 3);
         let users: Vec<_> = p.user_iter().collect();
         assert_eq!(users, [("k", "1"), ("k", "2")]);
+        assert_eq!(p.get_u32(PropertyId::SubscriptionIdentifier), Some(2));
         assert!(p.is_valid());
+        assert!(p.check_context(PacketType::Subscribe).is_ok());
+
+        // `push` still builds a forwarded PUBLISH's list.
+        p.push(Property::SubscriptionIdentifier(3));
+        assert!(p.check_context(PacketType::Publish).is_ok());
+        assert_eq!(
+            p.check_context(PacketType::Subscribe),
+            Err(Error::ProtocolError)
+        );
     }
 
     /// `insert_user` replaces the first value with the key, in place, and
@@ -5072,5 +5091,13 @@ mod tests {
             back.check_from(PacketType::Publish, Sender::Client)
                 .is_err()
         );
+    }
+
+    /// The invalid flag shares the `SeenIds` word, so the collection is a
+    /// `Vec`, a size, and one mask.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_properties_is_40_bytes() {
+        assert_eq!(core::mem::size_of::<Properties>(), 40);
     }
 }
