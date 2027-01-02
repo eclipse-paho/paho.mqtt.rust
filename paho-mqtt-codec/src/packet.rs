@@ -444,29 +444,21 @@ impl Packet {
         Ok(pkt)
     }
 
-    /// Checks that every reason code in this packet is one the specification
-    /// lists for this packet type (MQTT v5 §2.4); each acknowledgement has
-    /// its own allowed set. Returns [`Error::ProtocolError`] otherwise.
+    /// Checks that an acknowledgement's reason code is one the specification
+    /// lists for its own type (MQTT v5 §3.4.2.1, §3.5.2.1, §3.6.2.1,
+    /// §3.7.2.1). Returns [`Error::ProtocolError`] otherwise.
     ///
-    /// Not version-gated: on v3 the only codes that can be present are
-    /// the CONNACK return codes and SUBACK granted-QoS values, which are in
-    /// their respective sets.
+    /// PUBACK, PUBREC, PUBREL, and PUBCOMP share one struct, [`PubAck`],
+    /// whose own `encode` and `decode` can check only the codes that any of
+    /// the four may carry; the packet type, and so the exact set, is known
+    /// only here. Every other packet that carries a reason code knows its
+    /// type and checks its own set.
     #[inline]
     fn check_reason_codes(&self, ty: PacketType) -> Result<()> {
         use Packet::*;
-        let ok = match self {
-            ConnAck(a) => a.reason_code.is_allowed_in(ty),
-            PubAck(a) | PubRec(a) | PubRel(a) | PubComp(a) => a.reason_code.is_allowed_in(ty),
-            SubAck(a) => a.reason_codes.iter().all(|rc| rc.is_allowed_in(ty)),
-            UnsubAck(a) => a.reason_codes.iter().all(|rc| rc.is_allowed_in(ty)),
-            Disconnect(d) => d.reason_code.is_allowed_in(ty),
-            Auth(a) => a.reason_code.is_allowed_in(ty),
-            Connect(_) | Publish(_) | Subscribe(_) | Unsubscribe(_) | PingReq | PingResp => true,
-        };
-        if ok {
-            Ok(())
-        } else {
-            Err(Error::ProtocolError)
+        match self {
+            PubAck(a) | PubRec(a) | PubRel(a) | PubComp(a) => a.reason_code.check_allowed_in(ty),
+            _ => Ok(()),
         }
     }
 

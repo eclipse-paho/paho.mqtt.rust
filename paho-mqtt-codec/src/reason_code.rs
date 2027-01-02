@@ -174,6 +174,18 @@ impl ReasonCode {
         in_set(&ALLOWED[ty as usize], self)
     }
 
+    /// [`is_allowed_in`](Self::is_allowed_in) as a `Result`: the
+    /// [`Error::ProtocolError`] a packet's `encode` and `decode` give for a
+    /// code the specification doesn't list for it.
+    #[inline]
+    pub(crate) fn check_allowed_in(self, ty: PacketType) -> Result<(), Error> {
+        if self.is_allowed_in(ty) {
+            Ok(())
+        } else {
+            Err(Error::ProtocolError)
+        }
+    }
+
     /// Returns `true` if `sender` may send this code in a packet of type
     /// `ty`: [`is_allowed_in`](Self::is_allowed_in), and also the side the
     /// specification says sends it.

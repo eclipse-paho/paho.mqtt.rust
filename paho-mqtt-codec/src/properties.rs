@@ -508,6 +508,10 @@ impl Property {
     }
 
     /// Writes the property, identifier byte first.
+    ///
+    /// Returns the errors [`validate`](Self::validate) gives for a string or
+    /// binary field, having written the identifier byte, and does not check
+    /// the value's range; see [encoding errors](crate#encoding-errors).
     pub fn encode<B: BufMut>(&self, dst: &mut B) -> Result<()> {
         use Property::*;
         dst.put_u8(self.property_id() as u8);

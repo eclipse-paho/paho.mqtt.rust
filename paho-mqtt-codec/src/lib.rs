@@ -88,6 +88,25 @@
 //!
 //! Neither case is ever silently dropped.
 //!
+//! # Encoding errors
+//!
+//! [`Packet::encode`], [`Packet::encode_split`], and
+//! [`Packet::encode_to_bytes`] are all-or-nothing: on an error nothing is
+//! left in the destination. The `encode` methods of the individual packet
+//! structs, and [`Publish::encode_header`] and [`Property::encode`], are not.
+//! They write each field as they go, and a check that fails part way, such
+//! as a Will topic with a wildcard in it, can leave the start of a packet
+//! in the destination. Encode through [`Packet`] where a failure must leave
+//! the buffer as it was, or note its length first and truncate back to it
+//! on an error. [`Properties::encode`] checks everything before it writes,
+//! so it leaves nothing either.
+//!
+//! The packet structs' `encode` and `decode` methods apply the same checks
+//! as [`Packet`], with one exception: [`PubAck`] stands for PUBACK, PUBREC,
+//! PUBREL, and PUBCOMP, so it can check only the reason codes that any of
+//! the four may carry. The exact set for the packet's type is checked by
+//! [`Packet::encode`] and [`Packet::from_raw`], which know the type.
+//!
 //! # Panics
 //!
 //! The `encode` methods write through [`bytes::BufMut`], which panics rather

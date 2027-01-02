@@ -94,6 +94,9 @@ impl Unsubscribe {
     ///
     /// Returns [`Error::ProtocolError`] if `packet_id` is 0 or
     /// `topic_filters` is empty (MQTT-3.10.3-2).
+    ///
+    /// On error `dst` may hold part of the packet; see
+    /// [encoding errors](crate#encoding-errors).
     pub fn encode<B: BufMut>(&self, dst: &mut B, ver: MqttVersion) -> Result<()> {
         if self.topic_filters.is_empty() {
             return Err(Error::ProtocolError);
@@ -210,10 +213,18 @@ impl UnsubAck {
     /// Returns [`Error::ProtocolError`] if `packet_id` is 0, if `ver` is v5
     /// and `reason_codes` is empty (§3.11.3), or if `ver` is v3 and
     /// `reason_codes` is *not* empty — a v3 UNSUBACK cannot carry them, and
-    /// dropping them silently would hide a caller's mistake.
+    /// dropping them silently would hide a caller's mistake. Also
+    /// [`Error::ProtocolError`] for a code an UNSUBACK may not carry
+    /// (§3.11.3; see [`ReasonCode::is_allowed_in`]).
+    ///
+    /// On error `dst` may hold part of the packet; see
+    /// [encoding errors](crate#encoding-errors).
     pub fn encode<B: BufMut>(&self, dst: &mut B, ver: MqttVersion) -> Result<()> {
         if (ver == MqttVersion::V5) == self.reason_codes.is_empty() {
             return Err(Error::ProtocolError);
+        }
+        for &rc in &self.reason_codes {
+            rc.check_allowed_in(PacketType::UnsubAck)?;
         }
         dst.put_u16(check_packet_id(self.packet_id)?);
         self.properties.check_context(PacketType::UnsubAck)?;
@@ -227,6 +238,9 @@ impl UnsubAck {
     }
 
     /// Decodes from the raw `payload` bytes for the given version, `ver`.
+    ///
+    /// On v5, a reason code the specification does not define, or one an
+    /// UNSUBACK may not carry (§3.11.3), is [`Error::ProtocolError`].
     pub fn decode(mut payload: Bytes, ver: MqttVersion) -> Result<Self> {
         if payload.remaining() < 2 {
             return Err(Error::PacketTooShort);
@@ -241,6 +255,9 @@ impl UnsubAck {
                 .collect::<Result<Vec<_>>>()?;
             if codes.is_empty() {
                 return Err(Error::ProtocolError); // one code per filter (§3.11.3)
+            }
+            for &rc in &codes {
+                rc.check_allowed_in(PacketType::UnsubAck)?;
             }
             codes
         } else {
@@ -739,5 +756,21 @@ mod tests {
         let ack = UnsubAck::with_properties(1, vec![ReasonCode::Success], props);
         let mut dst = BytesMut::new();
         assert_eq!(ack.encode(&mut dst, v5()), Err(Error::MalformedPacket));
+    }
+
+    // ---- the UNSUBACK's reason-code set, checked by the struct itself ----
+
+    #[test]
+    fn test_unsuback_rejects_a_code_not_allowed_in_unsuback() {
+        // GrantedQos1 is a SUBACK code (§3.11.3).
+        let ack = UnsubAck::with_properties(1, vec![ReasonCode::GrantedQos1], None);
+        let mut dst = BytesMut::new();
+        assert_eq!(ack.encode(&mut dst, v5()), Err(Error::ProtocolError));
+
+        let bytes: &[u8] = &[0x00, 0x01, 0x00, 0x01];
+        assert_eq!(
+            UnsubAck::decode(Bytes::from_static(bytes), v5()),
+            Err(Error::ProtocolError)
+        );
     }
 }

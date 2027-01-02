@@ -118,9 +118,14 @@ impl Auth {
     /// shorthand form (see [`Auth`]).
     ///
     /// Otherwise returns [`Error::ProtocolError`] if the properties do not
-    /// name an `AuthenticationMethod` (§3.15.2.2.2), or if any property is
-    /// not allowed in an AUTH.
+    /// name an `AuthenticationMethod` (§3.15.2.2.2), if any property is
+    /// not allowed in an AUTH, or if the reason code is not one an AUTH may
+    /// carry (§3.15.2.1; see [`ReasonCode::is_allowed_in`]).
+    ///
+    /// On error `dst` may hold part of the packet; see
+    /// [encoding errors](crate#encoding-errors).
     pub fn encode<B: BufMut>(&self, dst: &mut B) -> Result<()> {
+        self.reason_code.check_allowed_in(PacketType::Auth)?;
         if self.is_shorthand() {
             return Ok(());
         }
@@ -139,7 +144,8 @@ impl Auth {
     /// must be there — only the shorthand omits them, and only together —
     /// so a reason code alone is [`Error::PacketTooShort`]; and the
     /// properties must name an `AuthenticationMethod`, without which it is
-    /// an [`Error::ProtocolError`] (§3.15.2.2.2).
+    /// an [`Error::ProtocolError`] (§3.15.2.2.2). So is a reason code an
+    /// AUTH may not carry (§3.15.2.1).
     pub fn decode(mut payload: Bytes) -> Result<Self> {
         if payload.is_empty() {
             return Ok(Self::default());
@@ -147,6 +153,7 @@ impl Auth {
         let reason_code = ReasonCode::try_from(payload.get_u8())?;
         let properties = Properties::decode_in(&mut payload, MqttVersion::V5, PacketType::Auth)?;
         expect_end(&payload)?;
+        reason_code.check_allowed_in(PacketType::Auth)?;
 
         let auth = Self::new(reason_code, properties);
         if !auth.has_method() {
@@ -394,5 +401,22 @@ mod tests {
         let mut props = method_props("SCRAM-SHA-1");
         props.push(Property::AuthenticationData(Bytes::from_static(b"tok")));
         round_trip(Auth::new(ReasonCode::ContinueAuthentication, props));
+    }
+
+    // ---- the AUTH's reason-code set, checked by the struct itself ----
+
+    #[test]
+    fn test_auth_rejects_a_code_not_allowed_in_auth() {
+        // Only Success, Continue authentication, and Re-authenticate (§3.15.2.1).
+        let a = Auth::new(ReasonCode::UnspecifiedError, method_props("SCRAM"));
+        let mut dst = BytesMut::new();
+        assert_eq!(a.encode(&mut dst), Err(Error::ProtocolError));
+
+        let mut body = BytesMut::new();
+        body.put_u8(0x80);
+        method_props("SCRAM")
+            .encode(&mut body, MqttVersion::V5)
+            .unwrap();
+        assert_eq!(Auth::decode(body.freeze()), Err(Error::ProtocolError));
     }
 }

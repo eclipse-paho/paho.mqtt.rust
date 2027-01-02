@@ -139,7 +139,14 @@ impl Disconnect {
     /// other than `NormalDisconnection` and a non-empty `properties` are
     /// [`Error::ProtocolError`] — neither has
     /// anywhere to go. See the crate documentation on version mismatches.
+    ///
+    /// A reason code a DISCONNECT may not carry (§3.14.2.1; see
+    /// [`ReasonCode::is_allowed_in`]) is also [`Error::ProtocolError`].
+    ///
+    /// On error `dst` may hold part of the packet; see
+    /// [encoding errors](crate#encoding-errors).
     pub fn encode<B: BufMut>(&self, dst: &mut B, ver: MqttVersion) -> Result<()> {
+        self.reason_code.check_allowed_in(PacketType::Disconnect)?;
         if ver != MqttVersion::V5 {
             // A v3 DISCONNECT is the fixed header and nothing else; a reason
             // code or properties cannot be expressed.
@@ -163,7 +170,9 @@ impl Disconnect {
     /// Decodes from the raw `payload` bytes for the given version, `ver`.
     ///
     /// A v3 DISCONNECT has no body; any payload at all is
-    /// [`MalformedPacket`](crate::Error::MalformedPacket).
+    /// [`MalformedPacket`](crate::Error::MalformedPacket). On v5, a reason
+    /// code a DISCONNECT may not carry (§3.14.2.1) is a
+    /// [`ProtocolError`](crate::Error::ProtocolError).
     pub fn decode(mut payload: Bytes, ver: MqttVersion) -> Result<Self> {
         if ver != MqttVersion::V5 {
             expect_end(&payload)?;
@@ -182,6 +191,7 @@ impl Disconnect {
             Properties::decode_in(&mut payload, ver, PacketType::Disconnect)?
         };
         expect_end(&payload)?;
+        reason_code.check_allowed_in(PacketType::Disconnect)?;
 
         Ok(Self {
             reason_code,
@@ -581,5 +591,20 @@ mod tests {
             [Property::SessionExpiryInterval(60)],
         );
         assert_eq!(d.session_expiry_interval(), Some(60));
+    }
+
+    // ---- the DISCONNECT's reason-code set, checked by the struct itself ----
+
+    #[test]
+    fn test_disconnect_rejects_a_code_not_allowed_in_disconnect() {
+        // GrantedQos1 is a SUBACK code (§3.14.2.1).
+        let d = Disconnect::with_properties(ReasonCode::GrantedQos1, None);
+        let mut dst = BytesMut::new();
+        assert_eq!(d.encode(&mut dst, v5()), Err(Error::ProtocolError));
+
+        assert_eq!(
+            Disconnect::decode(Bytes::from_static(&[0x01]), v5()),
+            Err(Error::ProtocolError)
+        );
     }
 }

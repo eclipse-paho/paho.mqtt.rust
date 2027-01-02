@@ -203,6 +203,9 @@ impl Subscribe {
     /// Returns [`Error::ProtocolError`] if `packet_id` is 0 or
     /// `subscriptions` is empty (MQTT-3.8.3-2) — the same rules decode
     /// applies.
+    ///
+    /// On error `dst` may hold part of the packet; see
+    /// [encoding errors](crate#encoding-errors).
     pub fn encode<B: BufMut>(&self, dst: &mut B, ver: MqttVersion) -> Result<()> {
         if self.subscriptions.is_empty() {
             return Err(Error::ProtocolError);
@@ -349,9 +352,18 @@ impl SubAck {
     /// `reason_codes` is empty (MQTT-3.9.3-1), and
     /// [`Error::MalformedPacket`] if `ver` is v3 and a code is not one of the
     /// four v3 return codes (see [`is_v3_return_code`](Self::is_v3_return_code)).
+    /// A code a SUBACK may not carry at all (§3.9.3; see
+    /// [`ReasonCode::is_allowed_in`]) is [`Error::ProtocolError`] on either
+    /// version.
+    ///
+    /// On error `dst` may hold part of the packet; see
+    /// [encoding errors](crate#encoding-errors).
     pub fn encode<B: BufMut>(&self, dst: &mut B, ver: MqttVersion) -> Result<()> {
         if self.reason_codes.is_empty() {
             return Err(Error::ProtocolError);
+        }
+        for &rc in &self.reason_codes {
+            rc.check_allowed_in(PacketType::SubAck)?;
         }
         dst.put_u16(check_packet_id(self.packet_id)?);
         self.properties.check_context(PacketType::SubAck)?;
@@ -383,8 +395,8 @@ impl SubAck {
     /// On v3, a return code other than the four of
     /// [`is_v3_return_code`](Self::is_v3_return_code) is
     /// [`Error::MalformedPacket`], a reserved value; on v5, a reason code the
-    /// specification does not define is [`Error::ProtocolError`], as
-    /// [`ReasonCode::try_from`] gives.
+    /// specification does not define, or one a SUBACK may not carry (§3.9.3),
+    /// is [`Error::ProtocolError`].
     pub fn decode(mut payload: Bytes, ver: MqttVersion) -> Result<Self> {
         if payload.remaining() < 2 {
             return Err(Error::PacketTooShort);
@@ -409,6 +421,9 @@ impl SubAck {
             .collect::<Result<Vec<_>>>()?;
         if reason_codes.is_empty() {
             return Err(Error::ProtocolError); // one code per filter (MQTT-3.9.3-1)
+        }
+        for &rc in &reason_codes {
+            rc.check_allowed_in(PacketType::SubAck)?;
         }
         Ok(Self {
             packet_id,
@@ -1141,5 +1156,24 @@ mod tests {
         let ack = SubAck::with_properties(1, vec![ReasonCode::GrantedQos0], props);
         let mut dst = BytesMut::new();
         assert_eq!(ack.encode(&mut dst, v5()), Err(Error::MalformedPacket));
+    }
+
+    // ---- the SUBACK's reason-code set, checked by the struct itself ----
+
+    #[test]
+    fn test_suback_rejects_a_code_not_allowed_in_suback() {
+        // 0x86 Bad User Name or Password is a CONNACK code (§3.9.3).
+        let ack = SubAck::new(
+            1,
+            vec![ReasonCode::GrantedQos0, ReasonCode::BadUserNameOrPassword],
+        );
+        let mut dst = BytesMut::new();
+        assert_eq!(ack.encode(&mut dst, v5()), Err(Error::ProtocolError));
+
+        let bytes: &[u8] = &[0x00, 0x01, 0x00, 0x00, 0x86];
+        assert_eq!(
+            SubAck::decode(Bytes::from_static(bytes), v5()),
+            Err(Error::ProtocolError)
+        );
     }
 }

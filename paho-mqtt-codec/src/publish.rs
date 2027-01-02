@@ -102,6 +102,9 @@ impl Publish {
     /// payload directly to the output stream.
     ///
     /// Returns the same errors as [`encode_header`](Self::encode_header).
+    ///
+    /// On error `dst` may hold part of the packet; see
+    /// [encoding errors](crate#encoding-errors).
     pub fn encode<B: BufMut>(&self, dst: &mut B, ver: MqttVersion) -> Result<()> {
         self.encode_header(dst, ver)?;
         dst.put_slice(&self.payload);
@@ -115,6 +118,9 @@ impl Publish {
     /// Returns [`Error::ProtocolError`] if `qos > 0` but `packet_id` is `None`
     /// or `Some(0)`, if `qos == 0` and `packet_id` is set, or if `dup` is set
     /// on a QoS 0 message.
+    ///
+    /// On error `dst` may hold part of the packet; see
+    /// [encoding errors](crate#encoding-errors).
     pub fn encode_header<B: BufMut>(&self, dst: &mut B, ver: MqttVersion) -> Result<()> {
         // DUP is meaningless without an acknowledgement (MQTT-3.3.1-2), and
         // the flag lives in the fixed header that `Packet::encode` writes, so
@@ -395,7 +401,20 @@ impl PubAck {
     /// and either `reason_code` is not `Success` or `properties` is not empty:
     /// a v3 acknowledgement is exactly the packet identifier, so neither field
     /// has anywhere to go. See the crate documentation on version mismatches.
+    ///
+    /// Returns [`Error::ProtocolError`] for a reason code none of the four
+    /// acknowledgements may carry (see [`is_ack_code`](Self::is_ack_code)).
+    /// The struct doesn't know which of the four it is, so a code that is
+    /// allowed in one of them but not in this one, such as
+    /// `PacketIdentifierNotFound` in a PUBACK, is caught only by
+    /// [`Packet::encode`](crate::Packet::encode), which knows the type.
+    ///
+    /// On error `dst` may hold part of the packet; see
+    /// [encoding errors](crate#encoding-errors).
     pub fn encode<B: BufMut>(&self, dst: &mut B, ver: MqttVersion) -> Result<()> {
+        if !Self::is_ack_code(self.reason_code) {
+            return Err(Error::ProtocolError);
+        }
         if ver != MqttVersion::V5 && self.reason_code != ReasonCode::Success {
             return Err(Error::ProtocolError);
         }
@@ -416,7 +435,19 @@ impl PubAck {
         Ok(())
     }
 
+    /// Returns `true` if at least one of PUBACK, PUBREC, PUBREL, and PUBCOMP
+    /// may carry `rc` (§3.4.2.1, §3.5.2.1, §3.6.2.1, §3.7.2.1): the set the
+    /// struct's own `encode` and `decode` can check.
+    pub fn is_ack_code(rc: ReasonCode) -> bool {
+        rc.is_allowed_in(PacketType::PubAck) || rc.is_allowed_in(PacketType::PubRel)
+    }
+
     /// Decodes from the raw `payload` bytes for the given version, `ver`.
+    ///
+    /// A reason code none of the four acknowledgements may carry is an
+    /// [`Error::ProtocolError`]. As with [`encode`](Self::encode), one
+    /// allowed in another of the four but not in this one is caught only by
+    /// [`Packet::from_raw`](crate::Packet::from_raw).
     pub fn decode(mut payload: Bytes, ver: MqttVersion) -> Result<Self> {
         if payload.remaining() < 2 {
             return Err(Error::PacketTooShort);
@@ -442,6 +473,9 @@ impl PubAck {
             _ => (ReasonCode::Success, Properties::new()),
         };
         expect_end(&payload)?;
+        if !Self::is_ack_code(reason_code) {
+            return Err(Error::ProtocolError);
+        }
 
         Ok(Self::with_properties(packet_id, reason_code, properties))
     }
@@ -1407,5 +1441,61 @@ mod tests {
         p.packet_id = None;
         let mut dst = BytesMut::new();
         assert!(p.encode(&mut dst, v5()).is_ok());
+    }
+
+    // ---- the acknowledgements' reason codes, checked by the struct ----
+
+    #[test]
+    fn test_is_ack_code() {
+        assert!(PubAck::is_ack_code(ReasonCode::Success));
+        assert!(PubAck::is_ack_code(ReasonCode::NoMatchingSubscribers));
+        assert!(PubAck::is_ack_code(ReasonCode::PacketIdentifierNotFound));
+        assert!(!PubAck::is_ack_code(ReasonCode::SessionTakenOver));
+        assert!(!PubAck::is_ack_code(ReasonCode::GrantedQos1));
+    }
+
+    #[test]
+    fn test_puback_rejects_a_code_no_acknowledgement_may_carry() {
+        let ack = PubAck::with_properties(1, ReasonCode::SessionTakenOver, None);
+        let mut dst = BytesMut::new();
+        assert_eq!(ack.encode(&mut dst, v5()), Err(Error::ProtocolError));
+
+        // id 1, code 0x8E (Session taken over).
+        let bytes: &[u8] = &[0x00, 0x01, 0x8E];
+        assert_eq!(
+            PubAck::decode(Bytes::from_static(bytes), v5()),
+            Err(Error::ProtocolError)
+        );
+    }
+
+    /// A code one acknowledgement may carry but another may not passes the
+    /// struct, which doesn't know its type, and is caught by `Packet`.
+    #[test]
+    fn test_puback_code_of_another_acknowledgement_is_caught_by_packet() {
+        use crate::{Packet, RawPacket};
+
+        // id 1, code 0x92 (Packet Identifier not found): a PUBREL code.
+        let body = Bytes::from_static(&[0x00, 0x01, 0x92]);
+        assert!(PubAck::decode(body.clone(), v5()).is_ok());
+        let as_pubrel = RawPacket {
+            header: 0x62,
+            payload: body.clone(),
+        };
+        assert!(Packet::from_raw(as_pubrel, v5()).is_ok());
+        let as_puback = RawPacket {
+            header: 0x40,
+            payload: body,
+        };
+        assert_eq!(Packet::from_raw(as_puback, v5()), Err(Error::ProtocolError));
+
+        let ack = PubAck::with_properties(1, ReasonCode::PacketIdentifierNotFound, None);
+        let mut dst = BytesMut::new();
+        assert!(ack.encode(&mut dst, v5()).is_ok());
+        let mut dst = BytesMut::new();
+        assert_eq!(
+            Packet::PubAck(ack).encode(&mut dst, v5()),
+            Err(Error::ProtocolError)
+        );
+        assert!(dst.is_empty());
     }
 }

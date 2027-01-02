@@ -209,6 +209,9 @@ impl Connect {
 
     /// Encodes the CONNECT variable header and payload into `dst`, using
     /// the protocol version in [`version`](Self::version).
+    ///
+    /// On error `dst` may hold part of the packet; see
+    /// [encoding errors](crate#encoding-errors).
     pub fn encode<B: BufMut>(&self, dst: &mut B) -> Result<()> {
         let ver = self.version;
         // v3.1 and v3.1.1 require a username whenever a password is present
@@ -582,7 +585,15 @@ impl ConnAck {
     /// refused connection: a server must clear it whenever the reason code
     /// is not Success (v5 [MQTT-3.2.2-6], v3.1.1 [MQTT-3.2.2-4]). The decoder
     /// in strict mode rejects the same packet.
+    ///
+    /// Returns [`Error::ProtocolError`] for a reason code a CONNACK may not
+    /// carry (§3.2.2.2; see [`ReasonCode::is_allowed_in`]), and
+    /// [`Error::MalformedPacket`] on v3 for one with no v3 return code.
+    ///
+    /// On error `dst` may hold part of the packet; see
+    /// [encoding errors](crate#encoding-errors).
     pub fn encode<B: BufMut>(&self, dst: &mut B, ver: MqttVersion) -> Result<()> {
+        self.reason_code.check_allowed_in(PacketType::ConnAck)?;
         if self.session_present
             && (ver == MqttVersion::V3_1 || self.reason_code != ReasonCode::Success)
         {
@@ -604,6 +615,10 @@ impl ConnAck {
 
     /// Decodes a CONNACK from the raw `payload` bytes (i.e. the bytes after
     /// the remaining-length field) for the given version, `ver`.
+    ///
+    /// A v5 reason code a CONNACK may not carry (§3.2.2.2) is an
+    /// [`Error::ProtocolError`]. A v3 return code outside 0–5 is an
+    /// [`Error::MalformedPacket`].
     pub fn decode(payload: Bytes, ver: MqttVersion) -> Result<Self> {
         Self::decode_with(payload, ver, DecodeOptions::LENIENT)
     }
@@ -637,6 +652,7 @@ impl ConnAck {
         };
         let properties = Properties::decode_in(&mut payload, ver, PacketType::ConnAck)?;
         expect_end(&payload)?;
+        reason_code.check_allowed_in(PacketType::ConnAck)?;
 
         // A server must clear Session Present on a refused connection
         // (MQTT-3.2.2-4). If one doesn't, the flag is meaningless anyway;
@@ -1930,5 +1946,31 @@ mod tests {
             .finalize();
         let mut dst = BytesMut::new();
         assert_eq!(c.encode(&mut dst), Err(Error::ProtocolError));
+    }
+
+    // ---- the CONNACK's reason-code set, checked by the struct itself ----
+
+    #[test]
+    fn test_connack_encode_rejects_a_code_not_allowed_in_connack() {
+        // GrantedQos1 is a SUBACK code, not a CONNACK one (§3.2.2.2).
+        let ack = ConnAck::new(false, ReasonCode::GrantedQos1);
+        for ver in [v5(), v311()] {
+            let mut dst = BytesMut::new();
+            assert_eq!(
+                ack.encode(&mut dst, ver),
+                Err(Error::ProtocolError),
+                "{ver}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_connack_decode_rejects_a_code_not_allowed_in_connack() {
+        // No session, code 0x01, no properties.
+        let bytes: &[u8] = &[0x00, 0x01, 0x00];
+        assert_eq!(
+            ConnAck::decode(Bytes::from_static(bytes), v5()),
+            Err(Error::ProtocolError)
+        );
     }
 }
