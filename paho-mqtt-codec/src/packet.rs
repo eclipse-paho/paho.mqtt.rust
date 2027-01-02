@@ -42,13 +42,16 @@ use serde::{Deserialize, Serialize};
 
 /// Which side of a connection sends a packet.
 ///
-/// Some packets, and some reason codes, may come from only one side: a
-/// CONNACK only from a server, a DISCONNECT saying "with Will Message" only
-/// from a client. The codec decodes and encodes them all, since it does not
-/// know which side it is on; [`PacketType::is_sent_by`] and
-/// [`ReasonCode::is_allowed_from`](crate::ReasonCode::is_allowed_from) let a
-/// client or a server check what it receives, and what it is about to
-/// send, against its own role.
+/// Some packets, some reason codes, and some properties may come from only
+/// one side: a CONNACK only from a server, a DISCONNECT saying "with Will
+/// Message" only from a client, a Subscription Identifier in a PUBLISH only
+/// from a server. The codec decodes and encodes them all, since it does not
+/// know which side it is on; [`PacketType::is_sent_by`],
+/// [`ReasonCode::is_allowed_from`](crate::ReasonCode::is_allowed_from), and
+/// [`PropertyId::is_allowed_from`](crate::PropertyId::is_allowed_from) (with
+/// [`Properties::check_from`](crate::Properties::check_from) for a whole
+/// list) let a client or a server check what it receives, and what it is
+/// about to send, against its own role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Sender {

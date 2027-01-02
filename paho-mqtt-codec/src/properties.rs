@@ -44,7 +44,7 @@
 //! is an error rather than a silent drop.
 
 use crate::{
-    Error, MqttVersion, PacketType, Result, String, Vec, varlen,
+    Error, MqttVersion, PacketType, Result, Sender, String, Vec, varlen,
     wire::{check_binary, check_utf8, get_binary, get_utf8, put_binary, put_utf8},
 };
 use bytes::{Buf, BufMut, Bytes};
@@ -134,6 +134,49 @@ impl PropertyId {
     #[inline]
     pub fn is_allowed_in(self, ctx: impl Into<PropertyContext>) -> bool {
         ctx.into().allowed_ids() & (1 << (self as u8)) != 0
+    }
+
+    /// Returns `true` if `sender` may send this property in `ctx`:
+    /// [`is_allowed_in`](Self::is_allowed_in), and also the side the
+    /// specification lets send it.
+    ///
+    /// Two properties are barred from one side in a packet either side
+    /// sends. A PUBLISH from a client to a server must not carry a
+    /// Subscription Identifier \[MQTT-3.3.4-6\]; the server adds those when
+    /// it forwards the message. A DISCONNECT from a server must not carry a
+    /// Session Expiry Interval \[MQTT-3.14.2-2\]; only the client may change
+    /// it. Sending either is a Protocol Error. Every other property is either
+    /// side's wherever it is allowed.
+    ///
+    /// The codec's encoding and decoding stay role-neutral, since the codec
+    /// doesn't know which side it is on; this, with
+    /// [`Properties::check_from`] for a whole list, lets a client or a server
+    /// check what it receives, and what it is about to send. It does not ask
+    /// whether `sender` may send the packet at all (a CONNACK from a client);
+    /// see [`PacketType::is_sent_by`].
+    #[inline]
+    pub fn is_allowed_from(self, ctx: impl Into<PropertyContext>, sender: Sender) -> bool {
+        let ctx = ctx.into();
+        self.is_allowed_in(ctx) && !self.is_barred_from(ctx, sender)
+    }
+
+    /// The two sender rules of [`is_allowed_from`](Self::is_allowed_from).
+    #[inline]
+    fn is_barred_from(self, ctx: PropertyContext, sender: Sender) -> bool {
+        use PacketType as T;
+        use PropertyContext::Packet;
+        matches!(
+            (self, ctx, sender),
+            (
+                Self::SubscriptionIdentifier,
+                Packet(T::Publish),
+                Sender::Client
+            ) | (
+                Self::SessionExpiryInterval,
+                Packet(T::Disconnect),
+                Sender::Server
+            )
+        )
     }
 }
 
@@ -1505,6 +1548,47 @@ impl Properties {
             }
         }
         if sub_ids > 1 && !PropertyId::SubscriptionIdentifier.is_repeatable_in(ctx) {
+            return Err(Error::ProtocolError);
+        }
+        Ok(())
+    }
+
+    /// Checks the list as [`check_context`](Self::check_context) does, and
+    /// also that `sender` may send every property in it
+    /// ([`PropertyId::is_allowed_from`]): no Subscription Identifier in a
+    /// PUBLISH from a client \[MQTT-3.3.4-6\], and no Session Expiry
+    /// Interval in a DISCONNECT from a server \[MQTT-3.14.2-2\].
+    ///
+    /// Returns what `check_context` returns, and otherwise
+    /// [`Error::ProtocolError`] for a property `sender` may not send.
+    ///
+    /// Neither encoding nor decoding calls this, since the codec doesn't know
+    /// which side it is on. A server calls it with [`Sender::Client`] on the
+    /// properties of a packet it has decoded, and a client with
+    /// [`Sender::Server`]; either can call it with its own side before
+    /// sending.
+    ///
+    /// ```
+    /// use paho_mqtt_codec::{Error, PacketType, Properties, Property, Sender};
+    ///
+    /// let props = Properties::from([Property::SubscriptionIdentifier(7)]);
+    ///
+    /// // A server forwarding a PUBLISH may tag it with the subscription...
+    /// assert!(props.check_from(PacketType::Publish, Sender::Server).is_ok());
+    /// // ...but a client publishing may not.
+    /// assert_eq!(
+    ///     props.check_from(PacketType::Publish, Sender::Client),
+    ///     Err(Error::ProtocolError)
+    /// );
+    /// ```
+    pub fn check_from(&self, ctx: impl Into<PropertyContext>, sender: Sender) -> Result<()> {
+        let ctx = ctx.into();
+        self.check_context(ctx)?;
+        if self
+            .props
+            .iter()
+            .any(|p| p.property_id().is_barred_from(ctx, sender))
+        {
             return Err(Error::ProtocolError);
         }
         Ok(())
@@ -4881,5 +4965,112 @@ mod tests {
             Err(Error::ProtocolError)
         );
         assert_eq!(p.get_session_expiry(), Some(Duration::from_secs(60)));
+    }
+
+    // ---- sender rules (MQTT-3.3.4-6, MQTT-3.14.2-2) ----
+
+    fn all_contexts() -> Vec<PropertyContext> {
+        let mut v: Vec<_> = (1..=15u8)
+            .map(|t| PropertyContext::from(PacketType::try_from(t).unwrap()))
+            .collect();
+        v.push(PropertyContext::Will);
+        v
+    }
+
+    fn all_ids() -> Vec<PropertyId> {
+        (0..=u8::MAX).filter_map(PropertyId::from_repr).collect()
+    }
+
+    /// Exactly two (property, packet) pairs depend on the sender, and each
+    /// is barred from the side the specification names.
+    #[test]
+    fn test_is_allowed_from_differs_by_sender_in_two_places() {
+        use Sender::{Client, Server};
+        let mut differ = Vec::new();
+        for ctx in all_contexts() {
+            for id in all_ids() {
+                let (c, s) = (
+                    id.is_allowed_from(ctx, Client),
+                    id.is_allowed_from(ctx, Server),
+                );
+                // Never allowed from a side where it isn't allowed at all.
+                assert!(!(c || s) || id.is_allowed_in(ctx), "{id:?} in {ctx:?}");
+                if c != s {
+                    differ.push((id, ctx, c, s));
+                }
+            }
+        }
+        assert_eq!(
+            differ,
+            [
+                (
+                    PropertyId::SubscriptionIdentifier,
+                    PropertyContext::Packet(PacketType::Publish),
+                    false,
+                    true
+                ),
+                (
+                    PropertyId::SessionExpiryInterval,
+                    PropertyContext::Packet(PacketType::Disconnect),
+                    true,
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_check_from() {
+        use Sender::{Client, Server};
+
+        let sub_id = Properties::from([Property::SubscriptionIdentifier(7)]);
+        assert!(sub_id.check_from(PacketType::Publish, Server).is_ok());
+        assert_eq!(
+            sub_id.check_from(PacketType::Publish, Client),
+            Err(Error::ProtocolError)
+        );
+        // A SUBSCRIBE is where a client sends one.
+        assert!(sub_id.check_from(PacketType::Subscribe, Client).is_ok());
+
+        let expiry = Properties::from([
+            Property::ReasonString("bye".into()),
+            Property::SessionExpiryInterval(60),
+        ]);
+        assert!(expiry.check_from(PacketType::Disconnect, Client).is_ok());
+        assert_eq!(
+            expiry.check_from(PacketType::Disconnect, Server),
+            Err(Error::ProtocolError)
+        );
+        // The rule is DISCONNECT's alone: a server's CONNACK may carry it.
+        assert!(expiry.check_from(PacketType::ConnAck, Server).is_ok());
+
+        // What `check_context` refuses comes first, whoever the sender.
+        let misplaced = Properties::from([Property::TopicAlias(1)]);
+        for sender in [Client, Server] {
+            assert_eq!(
+                misplaced.check_from(PacketType::Disconnect, sender),
+                Err(Error::MalformedPacket)
+            );
+        }
+        assert!(
+            Properties::new()
+                .check_from(PacketType::Publish, Client)
+                .is_ok()
+        );
+    }
+
+    /// Decoding stays role-neutral: a PUBLISH's Subscription Identifier
+    /// decodes, and only `check_from` says a client may not send it.
+    #[test]
+    fn test_decode_ignores_the_sender_rules() {
+        let props = Properties::from([Property::SubscriptionIdentifier(7)]);
+        let mut wire = BytesMut::new();
+        props.encode(&mut wire, v5()).unwrap();
+        let back = Properties::decode_in(&mut wire.freeze(), v5(), PacketType::Publish).unwrap();
+        assert_eq!(back, props);
+        assert!(
+            back.check_from(PacketType::Publish, Sender::Client)
+                .is_err()
+        );
     }
 }
