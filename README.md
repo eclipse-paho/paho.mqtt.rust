@@ -116,6 +116,7 @@ Default: `tokio`, `aws-lc`. [doc/build_features.md](doc/build_features.md) descr
 |---|---|
 | `tokio` *(default)* | Tokio-based internal async runtime |
 | `tls` | TLS via [rustls](https://docs.rs/rustls); implies `tokio` |
+| `encrypted-keys` | Password-protected (encrypted PKCS#8) client keys with rustls; for `tls` here and `smol-tls` below. OpenSSL reads them without it |
 | `openssl` | TLS via the system OpenSSL; implies `tokio` |
 | `openssl-vendored` | As `openssl`, but builds OpenSSL from source; implies `openssl` |
 | `websocket` | WebSocket transport; implies `tokio` |
@@ -209,7 +210,7 @@ let conn_opts = mqtt::ConnectOptionsBuilder::new()
 - `enable_server_cert_auth` — whether the certificate chain is verified at all. Leave it on.
 - `verify` — whether the certificate must name the host you connected to. Turning it off keeps the chain check and waives only the identity check, for a broker reached by IP address or through a tunnel.
 
-The `openssl` feature swaps in the system OpenSSL with the same `TlsOptions` API. It exists for environments that require an organisation-supplied TLS stack, or OpenSSL 3's own FIPS provider, which is configured in OpenSSL rather than in this crate. For a FIPS build with rustls, use the `fips` feature. Password-protected private keys work only with OpenSSL; rustls cannot decrypt them.
+The `openssl` feature swaps in the system OpenSSL with the same `TlsOptions` API. It exists for environments that require an organisation-supplied TLS stack, or OpenSSL 3's own FIPS provider, which is configured in OpenSSL rather than in this crate. For a FIPS build with rustls, use the `fips` feature. Password-protected private keys work with both: OpenSSL reads every format it knows. rustls needs the opt-in `encrypted-keys` feature, which decrypts the key with the RustCrypto `pkcs8` crate — crypto code outside the TLS crypto provider, so leave it off where only validated crypto may run. It takes encrypted PKCS#8 (`ENCRYPTED PRIVATE KEY`, PBES2 with AES-CBC or 3DES-CBC) but not the legacy `Proc-Type: 4,ENCRYPTED` keys, which `openssl pkcs8 -topk8 -v2 aes-256-cbc` converts. Without the feature, rustls refuses an encrypted key with an error that names it.
 
 ## MQTT v5
 

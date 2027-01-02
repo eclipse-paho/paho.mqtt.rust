@@ -49,6 +49,7 @@ FEATURE_SETS=(
     "tokio"
     "tokio,tls,websocket,serde,aws-lc"
     "tokio,tls,websocket,ring"
+    "tokio,tls,encrypted-keys,aws-lc"
     "openssl,websocket"
     "openssl,websocket,serde"
     "smol"
@@ -277,8 +278,10 @@ fi
 if [[ ${INTEGRATION} == 1 ]]; then
     step "Integration tests against localhost broker"
     # The TLS tests bring their own broker and certificates, so the TLS
-    # features cost nothing more than the build; one provider for each backend.
-    for FEATURES in "tokio,tls,websocket,aws-lc" "smol,smol-tls,smol-websocket,ring"; do
+    # features cost nothing more than the build; one provider for each
+    # backend, and `encrypted-keys` on one, as the encrypted key test checks
+    # both with and without it.
+    for FEATURES in "tokio,tls,websocket,encrypted-keys,aws-lc" "smol,smol-tls,smol-websocket,ring"; do
         run cargo test --test integration --no-default-features --features "${FEATURES}" --no-fail-fast
     done
 fi

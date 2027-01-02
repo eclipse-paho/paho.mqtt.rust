@@ -66,6 +66,7 @@ Two rules cover most surprises:
 | `smol-tls` | no | `smol` | TLS through rustls, for smol |
 | `openssl` | no | `tokio` | TLS through the system OpenSSL |
 | `openssl-vendored` | no | `openssl` | As `openssl`, with OpenSSL built from source |
+| `encrypted-keys` | no | — | Password-protected (encrypted PKCS#8) client keys with `tls` or `smol-tls` |
 | `websocket` | no | `tokio` | The `ws://` transport, and `wss://` with a TLS feature |
 | `smol-websocket` | no | `smol` | The `ws://` transport for smol, and `wss://` with `smol-tls` |
 | `aws-lc` | yes | — | aws-lc-rs as the crypto provider for rustls |
@@ -115,13 +116,13 @@ TLS through [rustls](https://docs.rs/rustls), for tokio and smol respectively. T
 
 The provider builds its C and assembly sources with the C compiler Cargo finds. There are no system libraries to install.
 
-rustls cannot decrypt a password-protected private key, so such a key fails the connect with an error under these features. A `TlsOptions::private_key_password` set for a key that isn't encrypted is ignored, as with OpenSSL. TLS 1.0 and 1.1 are not supported; asking for them gives TLS 1.2 as the minimum, with a warning.
+rustls takes only plaintext private keys, so a password-protected one fails the connect with an error unless the `encrypted-keys` feature is on as well. With it, the library decrypts the key with the RustCrypto `pkcs8` crate, which is crypto code outside the crypto provider, so leave it off where only validated crypto may run, as with `fips`. The key must be encrypted PKCS#8 (`ENCRYPTED PRIVATE KEY`, PBES2 with AES-CBC or 3DES-CBC); the legacy `Proc-Type: 4,ENCRYPTED` format fails the connect with an error, and `openssl pkcs8 -topk8 -v2 aes-256-cbc` converts it. A `TlsOptions::private_key_password` set for a key that isn't encrypted is ignored, as with OpenSSL. TLS 1.0 and 1.1 are not supported; asking for them gives TLS 1.2 as the minimum, with a warning.
 
 ### `openssl` and `openssl-vendored`
 
 TLS through OpenSSL, for tokio only. Both need OpenSSL 1.1.1 or later, the first release with TLS 1.3; an older one doesn't build. `openssl` links the system's OpenSSL, which needs its development headers to build. `openssl-vendored` builds OpenSSL from source instead, which needs a C compiler and Perl, and suits targets without a system OpenSSL, such as Windows, macOS, and the static musl builds [described below](#static-builds-with-musl).
 
-OpenSSL is the choice for password-protected private keys, for an organisation-supplied TLS stack, or for OpenSSL 3's own FIPS provider. That provider is configured in OpenSSL, not in this crate.
+OpenSSL is the choice for private keys in the legacy `Proc-Type: 4,ENCRYPTED` format, for an organisation-supplied TLS stack, or for OpenSSL 3's own FIPS provider. That provider is configured in OpenSSL, not in this crate.
 
 The crypto provider features (`aws-lc`, `ring`, `fips`) do nothing for OpenSSL.
 

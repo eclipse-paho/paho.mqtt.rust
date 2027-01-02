@@ -106,8 +106,13 @@ pub type SslVersion = TlsVersion;
 /// [`Default`] and set the public fields, rather than writing a struct
 /// literal.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
 #[derive(Clone)]
+//
+// The `serde` defaults are given field by field, and not for the struct from
+// `Default`: that would move fields out of a default value, which `Drop`
+// (it wipes the password) rules out. A field with no default would be
+// required in the input, so each new field needs one; the tests deserialize
+// `{}` to catch one that is missing.
 #[non_exhaustive]
 pub struct TlsOptions {
     /// File name of the trust store, if any.
@@ -115,25 +120,38 @@ pub struct TlsOptions {
     /// This and the other file names, and the password, are `None` when not
     /// set. [`check`](Self::check) refuses `Some` holding an empty value;
     /// the builder's setters turn an empty one into `None`.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub trust_store: Option<PathBuf>,
     /// File name of the client's certificate chain, leaf first, if any; see
     /// [`TlsOptionsBuilder::key_store`].
+    #[cfg_attr(feature = "serde", serde(default))]
     pub key_store: Option<PathBuf>,
     /// File name for the private key, if not in key store.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub private_key: Option<PathBuf>,
     /// Password for the private key, if any; see
     /// [`TlsOptionsBuilder::private_key_password`].
+    ///
+    /// Wiped from memory when the options are dropped, as is each clone's
+    /// copy. That shortens how long the password stays in memory, no more:
+    /// the string it was set from is the application's to wipe, and the
+    /// client keeps a copy of the options for as long as it may reconnect.
+    /// With `serde`, the password is serialized as it is.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub private_key_password: Option<String>,
     /// The cipher suites the client offers, empty for the backend's
     /// defaults; see [`TlsOptionsBuilder::enabled_cipher_suites`].
+    #[cfg_attr(feature = "serde", serde(default))]
     pub enabled_cipher_suites: String,
     /// Whether to enable verification of the server certificate.
     ///
     /// Defaults to `true`. Turning it off accepts *any* certificate from
     /// *any* issuer, which also makes [`verify`](Self::verify) irrelevant;
     /// it exists for test rigs, not for production.
+    #[cfg_attr(feature = "serde", serde(default = "enabled"))]
     pub enable_server_cert_auth: bool,
     /// The lowest TLS version to use; see [`TlsVersion`].
+    #[cfg_attr(feature = "serde", serde(default))]
     pub version: TlsVersion,
     /// Whether the broker's certificate must name the host connected to.
     ///
@@ -145,9 +163,11 @@ pub struct TlsOptions {
     ///
     /// Defaults to `true`. Turning it off is a real weakening: any host
     /// holding any certificate from a trusted CA is then accepted.
+    #[cfg_attr(feature = "serde", serde(default = "enabled"))]
     pub verify: bool,
     /// A directory of CA certificates, if specified; see
     /// [`TlsOptionsBuilder::ca_path`].
+    #[cfg_attr(feature = "serde", serde(default))]
     pub ca_path: Option<PathBuf>,
     /// The TLS error callback.
     ///
@@ -184,9 +204,18 @@ pub struct TlsOptions {
     // rustls, the default backend, does not expose external PSKs at all;
     // implementing them for OpenSSL alone would mean an option that silently
     // does nothing on the backend most builds use. Deferred past 2.0.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub disable_default_trust_store: bool,
     /// The list of ALPN protocols available to be negotiated.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub protos: Vec<String>,
+}
+
+/// The `serde` default of the two verification switches: on. A field left
+/// out of the input must not turn verification off.
+#[cfg(feature = "serde")]
+fn enabled() -> bool {
+    true
 }
 
 impl Default for TlsOptions {
@@ -341,6 +370,14 @@ impl TlsOptions {
     }
 }
 
+impl Drop for TlsOptions {
+    /// Wipes the private key password.
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.private_key_password.zeroize();
+    }
+}
+
 impl fmt::Debug for TlsOptions {
     /// Written by hand to leave out the callback, and to keep the private
     /// key password out of logs: it shows as `<redacted>` when set and `""`
@@ -463,18 +500,32 @@ impl TlsOptionsBuilder {
 
     /// The password to load the client's private key if it's encrypted.
     ///
-    /// Only the OpenSSL backend can read an encrypted key; with rustls, an
-    /// encrypted key makes `connect()` fail with an
-    /// [`Error::Tls`](crate::Error) of kind `Unsupported`, whether or not a
-    /// password is set. With OpenSSL, an encrypted key and no password fails
-    /// the connect with an [`Error::Tls`](crate::Error) saying so: the
-    /// client never asks for one on the terminal. With either backend, a
-    /// password set for a key that isn't encrypted is ignored, so the same
-    /// options work with both. OpenSSL takes passwords of up to 1024 bytes.
+    /// With rustls, decrypting the key takes the `encrypted-keys` build
+    /// feature; without it an encrypted key makes `connect()` fail with an
+    /// [`Error::Tls`](crate::Error) of kind
+    /// [`Unsupported`](crate::TlsErrorKind::Unsupported), whether or not a
+    /// password is set. The key must be encrypted PKCS#8
+    /// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, PBES2 with AES-CBC or
+    /// 3DES-CBC); the legacy OpenSSL encryption (`Proc-Type: 4,ENCRYPTED`)
+    /// is `Unsupported` as well, and can be converted with
+    /// `openssl pkcs8 -topk8 -v2 aes-256-cbc`. OpenSSL reads both, with no
+    /// extra feature.
+    ///
+    /// With either backend, an encrypted key and no password fails the
+    /// connect with an [`Error::Tls`](crate::Error) saying so: the client
+    /// never asks for one on the terminal. A password set for a key that
+    /// isn't encrypted is ignored, so the same options work with both.
+    /// OpenSSL takes passwords of up to 1024 bytes.
+    ///
+    /// The password protects the key file, not the running process: once
+    /// decrypted, the key is in the process's memory like any other client
+    /// key, and is not wiped when the client is dropped.
     pub fn private_key_password<S>(&mut self, private_key_password: S) -> &mut Self
     where
         S: Into<String>,
     {
+        // Wiped first: an assignment would free the old password as it is.
+        zeroize::Zeroize::zeroize(&mut self.0.private_key_password);
         let password = private_key_password.into();
         self.0.private_key_password = (!password.is_empty()).then_some(password);
         self
@@ -739,10 +790,8 @@ mod tests {
             set(&mut opts, empty.clone());
             assert!(refused(opts, name), "{name}");
         }
-        let opts = TlsOptions {
-            private_key_password: Some(String::new()),
-            ..TlsOptions::default()
-        };
+        let mut opts = TlsOptions::new();
+        opts.private_key_password = Some(String::new());
         assert!(refused(opts, "password"));
     }
 
