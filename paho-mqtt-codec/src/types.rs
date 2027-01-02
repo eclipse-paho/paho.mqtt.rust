@@ -41,8 +41,17 @@ use serde::{Deserialize, Serialize};
 /// `MQIsdp` and level 3 instead of `MQTT` and level 4 — and in having no
 /// Session Present flag in CONNACK. Every other packet is identical on the
 /// wire, so the two are handled alike everywhere else.
+///
+/// With the `serde` feature, a value serializes under the variant name:
+/// `"V3_1"`, `"V3_1_1"`, `"V5"`. A human-readable format such as JSON,
+/// TOML, or YAML may also give the protocol level as an integer, `3`, `4`,
+/// or `5`, as other MQTT libraries and most configuration files write it. A
+/// compact format such as bincode or postcard reads the variant as written.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, strum_macros::VariantArray, strum_macros::VariantNames)
+)]
 #[repr(u8)]
 pub enum MqttVersion {
     /// Version 3.1 (protocol byte 3, protocol name `MQIsdp`).
@@ -91,6 +100,29 @@ impl TryFrom<u8> for MqttVersion {
     }
 }
 
+/// An `MqttVersion` also reads from its protocol level.
+#[cfg(feature = "serde")]
+impl crate::serde_enum::WireEnum for MqttVersion {
+    const NAME: &'static str = "MqttVersion";
+    const VARIANTS: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
+    const VARIANT_NAMES: &'static [&'static str] = <Self as strum::VariantNames>::VARIANTS;
+    const EXPECTING: &'static str =
+        "an MQTT version: the protocol level 3, 4, or 5, or a name such as \"V3_1_1\"";
+
+    fn from_wire(v: u64) -> Option<Self> {
+        u8::try_from(v).ok().and_then(|v| Self::try_from(v).ok())
+    }
+}
+
+/// Written by hand so that a human-readable format may also give the
+/// protocol level; see the type's documentation.
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for MqttVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::serde_enum::deserialize(d)
+    }
+}
+
 impl fmt::Display for MqttVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -116,7 +148,10 @@ impl fmt::Display for MqttVersion {
 /// bincode or postcard reads the variant as written, by its index, which is
 /// the QoS level.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, strum_macros::VariantArray, strum_macros::VariantNames)
+)]
 #[repr(u8)]
 pub enum QoS {
     /// At most once (fire and forget).
@@ -128,89 +163,44 @@ pub enum QoS {
     QoS2 = 2,
 }
 
-/// The names a `QoS` deserializes from: the variants, then the word forms.
+/// A `QoS` also reads from its word form, and from its level, which is also
+/// its variant index.
 #[cfg(feature = "serde")]
-const QOS_NAMES: &[&str] = &[
-    "QoS0",
-    "QoS1",
-    "QoS2",
-    "AtMostOnce",
-    "AtLeastOnce",
-    "ExactlyOnce",
-];
+impl crate::serde_enum::WireEnum for QoS {
+    const NAME: &'static str = "QoS";
+    const VARIANTS: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
+    const VARIANT_NAMES: &'static [&'static str] = <Self as strum::VariantNames>::VARIANTS;
+    const ACCEPTED_NAMES: &'static [&'static str] = &[
+        "QoS0",
+        "QoS1",
+        "QoS2",
+        "AtMostOnce",
+        "AtLeastOnce",
+        "ExactlyOnce",
+    ];
+    const EXPECTING: &'static str =
+        "a QoS: 0, 1, or 2, or a name such as \"QoS1\" or \"AtLeastOnce\"";
 
-/// Reads a `QoS` from a name or an integer, whichever the format offers.
-#[cfg(feature = "serde")]
-struct QoSVisitor;
-
-#[cfg(feature = "serde")]
-impl<'de> serde::de::Visitor<'de> for QoSVisitor {
-    type Value = QoS;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a QoS: 0, 1, or 2, or a name such as \"QoS1\" or \"AtLeastOnce\"")
+    fn from_wire(v: u64) -> Option<Self> {
+        u8::try_from(v).ok().and_then(|v| Self::try_from(v).ok())
     }
 
-    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<QoS, E> {
-        u8::try_from(v)
-            .ok()
-            .and_then(|v| QoS::try_from(v).ok())
-            .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Unsigned(v), &self))
-    }
-
-    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<QoS, E> {
-        u64::try_from(v)
-            .map_err(|_| E::invalid_value(serde::de::Unexpected::Signed(v), &self))
-            .and_then(|v| self.visit_u64(v))
-    }
-
-    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<QoS, E> {
-        match v {
-            "QoS0" | "AtMostOnce" => Ok(QoS::QoS0),
-            "QoS1" | "AtLeastOnce" => Ok(QoS::QoS1),
-            "QoS2" | "ExactlyOnce" => Ok(QoS::QoS2),
-            _ => Err(E::unknown_variant(v, QOS_NAMES)),
+    fn from_alias(name: &str) -> Option<Self> {
+        match name {
+            "AtMostOnce" => Some(Self::QoS0),
+            "AtLeastOnce" => Some(Self::QoS1),
+            "ExactlyOnce" => Some(Self::QoS2),
+            _ => None,
         }
-    }
-
-    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<QoS, E> {
-        match core::str::from_utf8(v) {
-            Ok(s) => self.visit_str(s),
-            Err(_) => Err(E::invalid_value(serde::de::Unexpected::Bytes(v), &self)),
-        }
-    }
-
-    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<QoS, A::Error> {
-        use serde::de::VariantAccess;
-        let (QoSVariant(qos), variant) = data.variant()?;
-        variant.unit_variant()?;
-        Ok(qos)
     }
 }
 
-/// A variant identifier: a name, or an index, which for `QoS` is the level.
-#[cfg(feature = "serde")]
-struct QoSVariant(QoS);
-
-#[cfg(feature = "serde")]
-impl<'de> Deserialize<'de> for QoSVariant {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_identifier(QoSVisitor).map(QoSVariant)
-    }
-}
-
-/// Written by hand so that a human-readable format may also give an integer,
-/// which a derived implementation can't accept alongside the names. A
-/// compact format can't say what comes next, so it is read as the derived
-/// implementation would, as an enum variant.
+/// Written by hand so that a human-readable format may also give an integer
+/// or a word form; see the type's documentation.
 #[cfg(feature = "serde")]
 impl<'de> Deserialize<'de> for QoS {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        if d.is_human_readable() {
-            d.deserialize_any(QoSVisitor)
-        } else {
-            d.deserialize_enum("QoS", &QOS_NAMES[..3], QoSVisitor)
-        }
+        crate::serde_enum::deserialize(d)
     }
 }
 

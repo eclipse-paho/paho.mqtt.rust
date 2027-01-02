@@ -136,6 +136,8 @@ pub mod packet;
 pub mod properties;
 pub mod publish;
 pub mod reason_code;
+#[cfg(feature = "serde")]
+mod serde_enum;
 pub mod subscribe;
 pub mod topic;
 pub mod types;

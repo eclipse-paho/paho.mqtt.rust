@@ -32,8 +32,19 @@ use serde::{Deserialize, Serialize};
 /// Codes below 0x80 indicate success; 0x80 and above indicate an error.
 /// In MQTT v3, the connect return code is mapped to the nearest equivalent
 /// reason code.
+///
+/// With the `serde` feature, a value serializes under the variant name, such
+/// as `"NotAuthorized"`. A human-readable format such as JSON, TOML, or YAML
+/// may also give the aliases `"NormalDisconnection"` and `"GrantedQos0"`, or
+/// the reason code's byte value as an integer, such as `135`, as broker logs
+/// and other MQTT tools often write it; a byte the specification doesn't
+/// define is refused. A compact format such as bincode or postcard reads the
+/// variant as written.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, strum_macros::VariantArray, strum_macros::VariantNames)
+)]
 #[repr(u8)]
 pub enum ReasonCode {
     /// The operation completed successfully.
@@ -358,6 +369,36 @@ const ALLOWED: [CodeSet; 16] = {
     t[PacketType::Auth as usize] = code_set(&[Success, ContinueAuthentication, ReAuthenticate]);
     t
 };
+
+/// A `ReasonCode` also reads from its byte value and its two aliases.
+#[cfg(feature = "serde")]
+impl crate::serde_enum::WireEnum for ReasonCode {
+    const NAME: &'static str = "ReasonCode";
+    const VARIANTS: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
+    const VARIANT_NAMES: &'static [&'static str] = <Self as strum::VariantNames>::VARIANTS;
+    const EXPECTING: &'static str =
+        "an MQTT reason code: its byte value, such as 135, or a name such as \"NotAuthorized\"";
+
+    fn from_wire(v: u64) -> Option<Self> {
+        u8::try_from(v).ok().and_then(|v| Self::try_from(v).ok())
+    }
+
+    fn from_alias(name: &str) -> Option<Self> {
+        match name {
+            "NormalDisconnection" | "GrantedQos0" => Some(Self::Success),
+            _ => None,
+        }
+    }
+}
+
+/// Written by hand so that a human-readable format may also give the byte
+/// value or an alias; see the type's documentation.
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for ReasonCode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::serde_enum::deserialize(d)
+    }
+}
 
 impl TryFrom<u8> for ReasonCode {
     type Error = Error;
